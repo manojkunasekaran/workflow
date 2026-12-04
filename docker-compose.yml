@@ -5,8 +5,8 @@ services:
   rabbitmq:
     image: rabbitmq:3-management
     ports:
-      - "5672:5672" # AMQP
-      - "15672:15672" # Management UI  →  http://localhost:15672  (guest / guest)
+      - "127.0.0.1:5672:5672" # AMQP
+      - "127.0.0.1:15672:15672" # Management UI  →  http://localhost:15672  (guest / guest)
     environment:
       RABBITMQ_DEFAULT_USER: guest
       RABBITMQ_DEFAULT_PASS: guest
@@ -23,7 +23,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     restart: unless-stopped
     volumes:
       - redis_data:/data
@@ -40,7 +40,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile.dev
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     environment:
       - VITE_API_TARGET=http://api:8080
     volumes:
@@ -71,9 +71,9 @@ services:
       args:
         APP_MODULE: core
     ports:
-      - "8081:8081" # Spring Boot HTTP / Actuator
-      - "9090:9090" # gRPC server
-      - "9000:9000" # JVM remote debug
+      - "127.0.0.1:8081:8081" # Spring Boot HTTP / Actuator
+      - "127.0.0.1:9090:9090" # gRPC server
+      - "127.0.0.1:9000:9000" # JVM remote debug
     env_file:
       - backend/.env
     environment:
@@ -105,8 +105,8 @@ services:
       args:
         APP_MODULE: api
     ports:
-      - "8080:8080" # Spring Boot HTTP / REST
-      - "8000:8000" # JVM remote debug
+      - "127.0.0.1:8080:8080" # Spring Boot HTTP / REST
+      - "127.0.0.1:8000:8000" # JVM remote debug
     env_file:
       - backend/.env
     environment:
