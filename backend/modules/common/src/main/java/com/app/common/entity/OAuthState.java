@@ -32,6 +32,12 @@ public class OAuthState {
     private String organizationId;
 
     /**
+     * Hex id of the user who started the flow. The callback must present a session of the same user,
+     * otherwise an attacker could make a victim complete the attacker's authorization (login CSRF).
+     */
+    private String initiatingUserId;
+
+    /**
      * Optional — where the frontend should navigate after a successful OAuth
      * exchange (defaults to /credentials on the frontend).
      */

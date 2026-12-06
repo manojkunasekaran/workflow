@@ -5,20 +5,19 @@ import com.app.common.entity.AuthSession;
 import com.app.common.entity.UserAccount;
 import com.app.common.exception.UnauthorizedException;
 import com.app.persistence.repository.AuthSessionRepository;
-import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.bson.types.ObjectId;
-import org.springframework.http.ResponseCookie;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.Arrays;
 import java.util.Optional;
 
-@Slf4j
+/**
+ * Server-side sessions. The browser holds a random token in an HttpOnly cookie; the database stores only
+ * the SHA-256 of that token as the document {@code _id}, so a leaked collection cannot be replayed.
+ */
 @Service
 @RequiredArgsConstructor
 public class AuthSessionService {
@@ -27,31 +26,53 @@ public class AuthSessionService {
     private final AuthProperties authProperties;
     private final OrganizationMembershipService membershipService;
 
-    public AuthSession createSession(UserAccount user, String activeOrganizationId) {
+    /**
+     * Starts a session after a successful sign-in. A session already presented by this browser is revoked
+     * and a fresh token is issued, so a pre-sign-in session identifier never becomes valid (session fixation).
+     */
+    public AuthSession startSession(
+            HttpServletRequest request, HttpServletResponse response, UserAccount user, String activeOrganizationId) {
+        readSessionTokenFromCookie(request).ifPresent(this::revokeSession);
+
+        String token = AuthTokens.newToken();
         AuthSession session = new AuthSession();
-        session.setId(new ObjectId());
+        session.setId(AuthTokens.sha256Hex(token));
         session.setUserId(user.getId());
         session.setActiveOrganizationId(activeOrganizationId);
         session.setExpiresAt(Instant.now().plus(authProperties.getSessionTtl()));
-        return sessionRepository.save(session);
+        AuthSession saved = sessionRepository.save(session);
+
+        writeSessionCookie(response, token);
+        return saved;
     }
 
-    public Optional<AuthSession> findValidSession(ObjectId sessionId) {
-        if (sessionId == null) {
+    public Optional<AuthSession> findValidSession(String token) {
+        if (token == null || token.isBlank()) {
             return Optional.empty();
         }
-        return sessionRepository.findById(sessionId).filter(this::isActive);
+        return sessionRepository.findById(AuthTokens.sha256Hex(token)).filter(this::isActive);
     }
 
-    public AuthSession requireValidSession(ObjectId sessionId) {
-        return findValidSession(sessionId)
+    public AuthSession requireValidSession(String token) {
+        return findValidSession(token)
                 .orElseThrow(() -> new UnauthorizedException("Session is invalid or expired."));
     }
 
-    public void revokeSession(ObjectId sessionId) {
-        if (sessionId != null) {
-            sessionRepository.deleteById(sessionId);
+    /** Deletes the session identified by the raw cookie token (sign-out). */
+    public void revokeSession(String token) {
+        if (token != null && !token.isBlank()) {
+            sessionRepository.deleteById(AuthTokens.sha256Hex(token));
         }
+    }
+
+    /**
+     * Revokes every session of a user ("sign out everywhere"). Call this on password change, role change
+     * or any other privilege change.
+     *
+     * @return number of sessions deleted
+     */
+    public long revokeAllSessionsForUser(ObjectId userId) {
+        return sessionRepository.deleteByUserId(userId);
     }
 
     public AuthSession switchActiveOrganization(
@@ -61,57 +82,22 @@ public class AuthSessionService {
         return sessionRepository.save(session);
     }
 
-    public void writeSessionCookie(HttpServletResponse response, ObjectId sessionId) {
-        ResponseCookie cookie = ResponseCookie.from(authProperties.getSessionCookieName(), sessionId.toHexString())
-                .httpOnly(true)
-                .path("/")
-                .sameSite("Lax")
-                .maxAge(authProperties.getSessionTtl())
-                .build();
-        response.addHeader("Set-Cookie", cookie.toString());
+    /** Writes the session cookie. The value is the raw token, never the stored hash. */
+    public void writeSessionCookie(HttpServletResponse response, String token) {
+        AuthCookies.write(response, authProperties, authProperties.getSessionCookieName(), token,
+                authProperties.getSessionTtl());
     }
 
     public void clearSessionCookie(HttpServletResponse response) {
-        ResponseCookie cookie = ResponseCookie.from(authProperties.getSessionCookieName(), "")
-                .httpOnly(true)
-                .path("/")
-                .sameSite("Lax")
-                .maxAge(0)
-                .build();
-        response.addHeader("Set-Cookie", cookie.toString());
+        AuthCookies.clear(response, authProperties, authProperties.getSessionCookieName());
     }
 
-    public Optional<ObjectId> readSessionIdFromCookie(HttpServletRequest request) {
-        Cookie[] cookies = request.getCookies();
-        if (cookies == null) {
-            log.debug("readSessionIdFromCookie: request has no cookies (cookies array is null)");
-            return Optional.empty();
-        }
-        String primaryName = authProperties.getSessionCookieName();
-        for (Cookie c : cookies) {
-            if (primaryName.equals(c.getName()) && c.getValue() != null && !c.getValue().isBlank()) {
-                Optional<ObjectId> id = parseObjectId(c.getValue());
-                if (id.isPresent()) {
-                    log.debug("readSessionIdFromCookie: resolved valid sessionId from primary cookie '{}'", primaryName);
-                    return id;
-                }
-            }
-        }
-        log.warn("readSessionIdFromCookie: no valid session cookie found among incoming cookies: {}",
-                Arrays.stream(cookies).map(Cookie::getName).toList());
-        return Optional.empty();
-    }
-
-    private Optional<ObjectId> parseObjectId(String hex) {
-        try {
-            return Optional.of(new ObjectId(hex.trim()));
-        } catch (IllegalArgumentException ex) {
-            return Optional.empty();
-        }
+    /** Returns the raw session token from the cookie, if present. */
+    public Optional<String> readSessionTokenFromCookie(HttpServletRequest request) {
+        return AuthCookies.read(request, authProperties.getSessionCookieName());
     }
 
     private boolean isActive(AuthSession session) {
         return session.getExpiresAt() != null && session.getExpiresAt().isAfter(Instant.now());
     }
-
 }

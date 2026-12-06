@@ -4,12 +4,13 @@ import com.app.api.config.AuthProperties;
 import com.app.common.exception.ValidationException;
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.env.Environment;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
@@ -18,12 +19,16 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
+import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.Map;
-import java.util.UUID;
 
 /**
- * OAuth 2.0 / OpenID sign-in (provider credentials from configuration).
+ * OAuth 2.0 / OpenID Connect sign-in (authorization code flow with PKCE, RFC 7636).
+ *
+ * <p>Threat controls: a random {@code state} bound to the browser by a cookie (login CSRF), a PKCE
+ * code_verifier kept in an HttpOnly cookie (authorization code interception), the access token sent as a
+ * Bearer header (never in a URL), and {@code email_verified} checked before an email can grant rights.
  */
 @Service
 @RequiredArgsConstructor
@@ -41,16 +46,20 @@ public class OAuthSignInService {
         if (!authProperties.isOauthSignInAvailable()) {
             throw new ValidationException("Account sign-in is not available.");
         }
-        String state = UUID.randomUUID().toString();
-        writeOauthStateCookie(response, state);
+        String state = AuthTokens.newToken();
+        String codeVerifier = AuthTokens.newToken();
+        Duration ttl = authProperties.getOauthStateTtl();
+        AuthCookies.write(response, authProperties, authProperties.getOauthStateCookieName(), state, ttl);
+        AuthCookies.write(response, authProperties, authProperties.getOauthPkceCookieName(), codeVerifier, ttl);
 
-        String redirectUri = getCallbackUrl();
         return UriComponentsBuilder.fromUriString(AUTHORIZATION_URL)
                 .queryParam("client_id", authProperties.getOauth().getClientId())
-                .queryParam("redirect_uri", redirectUri)
+                .queryParam("redirect_uri", getCallbackUrl())
                 .queryParam("response_type", "code")
                 .queryParam("scope", urlEncode("openid email profile"))
                 .queryParam("state", state)
+                .queryParam("code_challenge", AuthTokens.s256Challenge(codeVerifier))
+                .queryParam("code_challenge_method", "S256")
                 .queryParam("access_type", "online")
                 .queryParam("prompt", "select_account")
                 .build(true)
@@ -59,15 +68,15 @@ public class OAuthSignInService {
 
     public OAuthUserProfile exchangeCodeAndFetchProfile(
             String code, String state, HttpServletRequest request, HttpServletResponse response) {
-        validateState(state, request, response);
+        String codeVerifier = validateState(state, request, response);
 
-        String redirectUri = getCallbackUrl();
         Map<String, String> tokenBody = Map.of(
                 "code", code,
                 "client_id", authProperties.getOauth().getClientId(),
                 "client_secret", authProperties.getOauth().getClientSecret(),
-                "redirect_uri", redirectUri,
-                "grant_type", "authorization_code");
+                "redirect_uri", getCallbackUrl(),
+                "grant_type", "authorization_code",
+                "code_verifier", codeVerifier);
 
         @SuppressWarnings("unchecked")
         ResponseEntity<Map> tokenResponse = restTemplate.exchange(
@@ -78,11 +87,10 @@ public class OAuthSignInService {
         }
         String accessToken = String.valueOf(tokenMap.get("access_token"));
 
+        HttpHeaders headers = new HttpHeaders();
+        headers.setBearerAuth(accessToken);
         ResponseEntity<OAuthUserProfile> userResponse = restTemplate.exchange(
-                USERINFO_URL + "?access_token=" + urlEncode(accessToken),
-                HttpMethod.GET,
-                null,
-                OAuthUserProfile.class);
+                USERINFO_URL, HttpMethod.GET, new HttpEntity<>(headers), OAuthUserProfile.class);
         OAuthUserProfile profile = userResponse.getBody();
         if (profile == null || profile.getSub() == null || profile.getSub().isBlank()) {
             throw new ValidationException("Sign-in could not be completed. Please try again.");
@@ -99,39 +107,22 @@ public class OAuthSignInService {
         return environment.getProperty("workflow.frontend.base-url", "http://localhost:5173");
     }
 
-    private void validateState(String state, HttpServletRequest request, HttpServletResponse response) {
-        String expected = readOauthStateCookie(request).orElse(null);
-        clearOauthStateCookie(response);
-        if (expected == null || state == null || !expected.equals(state)) {
+    /**
+     * Checks the state against the cookie in constant time and returns the PKCE verifier.
+     * Both cookies are single use and are cleared whatever the outcome.
+     */
+    private String validateState(String state, HttpServletRequest request, HttpServletResponse response) {
+        String expectedState = AuthCookies.read(request, authProperties.getOauthStateCookieName()).orElse(null);
+        String codeVerifier = AuthCookies.read(request, authProperties.getOauthPkceCookieName()).orElse(null);
+        AuthCookies.clear(response, authProperties, authProperties.getOauthStateCookieName());
+        AuthCookies.clear(response, authProperties, authProperties.getOauthPkceCookieName());
+
+        if (expectedState == null || codeVerifier == null || state == null
+                || !MessageDigest.isEqual(
+                        expectedState.getBytes(StandardCharsets.UTF_8), state.getBytes(StandardCharsets.UTF_8))) {
             throw new ValidationException("Sign-in session expired. Please try again.");
         }
-    }
-
-    private void writeOauthStateCookie(HttpServletResponse response, String state) {
-        Cookie cookie = new Cookie(authProperties.getOauthStateCookieName(), state);
-        cookie.setHttpOnly(true);
-        cookie.setPath("/");
-        cookie.setMaxAge(600);
-        response.addCookie(cookie);
-    }
-
-    private void clearOauthStateCookie(HttpServletResponse response) {
-        Cookie cookie = new Cookie(authProperties.getOauthStateCookieName(), "");
-        cookie.setHttpOnly(true);
-        cookie.setPath("/");
-        cookie.setMaxAge(0);
-        response.addCookie(cookie);
-    }
-
-    private java.util.Optional<String> readOauthStateCookie(HttpServletRequest request) {
-        Cookie[] cookies = request.getCookies();
-        if (cookies == null) {
-            return java.util.Optional.empty();
-        }
-        return Arrays.stream(cookies)
-                .filter(c -> authProperties.getOauthStateCookieName().equals(c.getName()))
-                .map(Cookie::getValue)
-                .findFirst();
+        return codeVerifier;
     }
 
     private static String urlEncode(String value) {
@@ -147,5 +138,9 @@ public class OAuthSignInService {
 
         @JsonProperty("picture")
         private String pictureUrl;
+
+        /** The provider's email_verified claim. A missing claim counts as not verified. */
+        @JsonProperty("email_verified")
+        private boolean emailVerified;
     }
 }

@@ -12,8 +12,8 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import org.bson.types.ObjectId;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.MediaType;
@@ -22,6 +22,7 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 /**
  * Security filter that runs at the highest precedence.
@@ -43,6 +44,8 @@ import java.nio.charset.StandardCharsets;
 @RequiredArgsConstructor
 public class SessionOrganizationContextFilter extends OncePerRequestFilter {
 
+    private static final ObjectMapper JSON = new ObjectMapper();
+
     private final AuthSessionService authSessionService;
     private final UserAuthService userAuthService;
     private final OrganizationMembershipService membershipService;
@@ -56,7 +59,7 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
         String path = stripContextPath(request);
         return path.startsWith("/actuator")
                 || path.startsWith("/forms/public")
-                || path.startsWith("/webhooks")
+                || path.startsWith("/webhook-events")
                 || path.startsWith("/mcp")
                 || "/oauth/callback".equals(path);
     }
@@ -77,8 +80,8 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
             }
 
             // Resolve session and user for all other routes
-            ObjectId sessionId = authSessionService.readSessionIdFromCookie(request).orElse(null);
-            if (sessionId == null) {
+            String sessionToken = authSessionService.readSessionTokenFromCookie(request).orElse(null);
+            if (sessionToken == null) {
                 writeError(response, HttpServletResponse.SC_UNAUTHORIZED, "Sign in required.");
                 return;
             }
@@ -86,7 +89,7 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
             AuthSession session;
             UserAccount user;
             try {
-                session = authSessionService.requireValidSession(sessionId);
+                session = authSessionService.requireValidSession(sessionToken);
                 user = userAuthService.requireUser(session.getUserId());
             } catch (UnauthorizedException ex) {
                 writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ex.getMessage());
@@ -184,7 +187,6 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
         response.setStatus(status);
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-        String body = "{\"message\":\"" + message.replace("\"", "\\\"") + "\"}";
-        response.getWriter().write(body);
+        response.getWriter().write(JSON.writeValueAsString(Collections.singletonMap("message", message)));
     }
 }

@@ -13,11 +13,18 @@ import java.time.Instant;
 @Data
 @Document(collection = CollectionNames.AUTH_SESSIONS)
 public class AuthSession {
+
+    /**
+     * Lower-case hex SHA-256 of the session token that is sent in the cookie. The raw token is never stored,
+     * so a database leak does not yield usable sessions. Lookups use the built-in {@code _id} index.
+     */
     @Id
-    private ObjectId id;
+    private String id;
 
     private ObjectId userId;
     private String activeOrganizationId;
+
+    /** Expiry instant. A TTL index on this field may be added in the future (intentionally not indexed today). */
     private Instant expiresAt;
 
     @CreatedDate

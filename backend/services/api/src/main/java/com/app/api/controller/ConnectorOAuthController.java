@@ -1,6 +1,8 @@
 package com.app.api.controller;
 
+import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
+import com.app.api.service.auth.AuthSessionService;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.dto.OAuthAuthorizeRequest;
 import com.app.api.dto.OAuthAuthorizeResponse;
@@ -9,6 +11,7 @@ import com.app.api.oauth.OAuthHttpForm;
 import com.app.api.service.ConnectorOAuthPlatformService;
 import com.app.api.service.IntegrationCredentialService;
 import com.app.common.connector.ConnectorManifest;
+import com.app.common.entity.AuthSession;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.OAuthState;
 import com.app.common.exception.ResourceNotFoundException;
@@ -22,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.view.RedirectView;
@@ -49,6 +53,7 @@ public class ConnectorOAuthController {
     private final RestTemplate restTemplate;
     private final EncryptionService encryptionService;
     private final OrganizationAccess organizationAccess;
+    private final AuthSessionService authSessionService;
 
     @GetMapping("/{connectorId}/authorize")
     public RedirectView authorizeGet(
@@ -83,16 +88,26 @@ public class ConnectorOAuthController {
     }
 
     @GetMapping("/callback")
-    public RedirectView callback(@RequestParam String code, @RequestParam String state) {
+    public RedirectView callback(
+            @RequestParam String code, @RequestParam String state, HttpServletRequest request) {
         OAuthState oauthState = stateRepository.findById(state).orElse(null);
 
         if (oauthState == null || oauthState.getExpiresAt().isBefore(Instant.now())) {
-            log.warn("OAuth2 callback received with invalid or expired state: {}", state);
+            log.warn("OAuth2 callback received with invalid or expired state");
             stateRepository.deleteById(state);
             return buildErrorRedirect("State token is invalid or expired. Please try connecting again.");
         }
 
+        // State is single use: consume it before any further check.
         stateRepository.deleteById(state);
+
+        // Login CSRF defence: the browser completing the callback must hold a session of the user who started it.
+        // The callback path is excluded from SessionOrganizationContextFilter, so the session is resolved here.
+        if (!isInitiatingUserSession(oauthState, request)) {
+            log.warn("OAuth2 callback rejected: session does not match the user who started connector {}",
+                    oauthState.getConnectorId());
+            return buildErrorRedirect("Connection could not be verified. Please start the connection again from this browser.");
+        }
 
         String orgId = oauthState.getOrganizationId();
         ConnectorManifest manifest = connectorRegistry
@@ -162,6 +177,22 @@ public class ConnectorOAuthController {
         }
     }
 
+    /**
+     * True only when the request carries a valid session belonging to the user who started the flow.
+     * States created before this binding existed have no initiating user and fail closed.
+     */
+    private boolean isInitiatingUserSession(OAuthState oauthState, HttpServletRequest request) {
+        String initiatingUserId = oauthState.getInitiatingUserId();
+        if (initiatingUserId == null || initiatingUserId.isBlank()) {
+            return false;
+        }
+        return authSessionService.readSessionTokenFromCookie(request)
+                .flatMap(authSessionService::findValidSession)
+                .map(AuthSession::getUserId)
+                .map(userId -> initiatingUserId.equals(userId.toHexString()))
+                .orElse(false);
+    }
+
     private String resolveOrganizationId(String organizationId) {
         if (organizationId != null && !organizationId.isBlank()) {
             return organizationId.trim();
@@ -206,6 +237,7 @@ public class ConnectorOAuthController {
         state.setId(UUID.randomUUID().toString());
         state.setConnectorId(connectorId);
         state.setOrganizationId(orgId);
+        state.setInitiatingUserId(AuthContext.requireUserId().toHexString());
         state.setExpiresAt(Instant.now().plusSeconds(600));
         if (clientId != null && !clientId.isEmpty()) {
             state.setCustomClientId(clientId);

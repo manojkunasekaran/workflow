@@ -9,7 +9,7 @@ public final class AuthContext {
     private AuthContext() {
     }
 
-    public static void set(ObjectId userId, ObjectId sessionId, boolean platformAdmin) {
+    public static void set(ObjectId userId, String sessionId, boolean platformAdmin) {
         CURRENT.set(new Holder(userId, sessionId, platformAdmin));
     }
 
@@ -21,7 +21,7 @@ public final class AuthContext {
         return holder.userId();
     }
 
-    public static ObjectId getSessionId() {
+    public static String getSessionId() {
         Holder holder = CURRENT.get();
         return holder != null ? holder.sessionId() : null;
     }
@@ -35,6 +35,6 @@ public final class AuthContext {
         CURRENT.remove();
     }
 
-    private record Holder(ObjectId userId, ObjectId sessionId, boolean platformAdmin) {
+    private record Holder(ObjectId userId, String sessionId, boolean platformAdmin) {
     }
 }
