@@ -69,6 +69,18 @@
             <scope>test</scope>
         </dependency>
         
+        <!-- Policy-layer rate limiting: token bucket (Bucket4j) with a bounded Caffeine cache.
+             Caffeine's version is managed by the Spring Boot BOM. -->
+        <dependency>
+            <groupId>com.bucket4j</groupId>
+            <artifactId>bucket4j_jdk17-core</artifactId>
+            <version>8.10.1</version>
+        </dependency>
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
+
         <!-- ShedLock for distributed scheduling -->
         <dependency>
             <groupId>net.javacrumbs.shedlock</groupId>
