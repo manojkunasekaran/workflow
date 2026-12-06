@@ -1,39 +1,58 @@
 package com.app.api.service.webhook;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.common.entity.TriggerRegistration;
+import com.app.crypto.util.EncryptionService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.when;
 
+@ExtendWith(MockitoExtension.class)
 class WebhookUrlBuilderTest {
 
-    @Test
-    void buildCallbackUrl_appendsWorkflowIdToPublicBase() {
-        WorkflowApiProperties properties = new WorkflowApiProperties();
-        properties.getWebhook().setPublicBaseUrl("https://api.example.com/rest");
-        WebhookUrlBuilder builder = new WebhookUrlBuilder(properties);
-
-        assertEquals(
-                "https://api.example.com/rest/webhook-events/wf-123",
-                builder.buildCallbackUrl("wf-123"));
-    }
+    @Mock
+    private EncryptionService encryptionService;
 
     @Test
-    void buildCallbackUrl_stripsTrailingSlashFromBase() {
+    void buildCallbackUrl_usesTokenInPathAndStripsTrailingSlash() {
         WorkflowApiProperties properties = new WorkflowApiProperties();
         properties.getWebhook().setPublicBaseUrl("https://api.example.com/rest/");
-        WebhookUrlBuilder builder = new WebhookUrlBuilder(properties);
+        WebhookCallbackTokens tokens = new WebhookCallbackTokens(encryptionService, properties);
+        WebhookUrlBuilder builder = new WebhookUrlBuilder(properties, tokens);
+        TriggerRegistration registration = TriggerRegistration.builder()
+                .callbackTokenEncrypted("enc-token").build();
+        when(encryptionService.decrypt("enc-token")).thenReturn("tok-abc");
 
-        assertEquals(
-                "https://api.example.com/rest/webhook-events/wf-123",
-                builder.buildCallbackUrl("wf-123"));
+        Optional<String> url = builder.buildCallbackUrl(registration);
+
+        assertEquals(Optional.of("https://api.example.com/rest/webhook-events/tok-abc"), url);
     }
 
     @Test
-    void buildCallbackUrl_rejectsBlankWorkflowId() {
-        WebhookUrlBuilder builder = new WebhookUrlBuilder(new WorkflowApiProperties());
+    void buildCallbackUrl_returnsEmptyForLegacyRegistrationWithoutToken() {
+        WorkflowApiProperties properties = new WorkflowApiProperties();
+        WebhookUrlBuilder builder = new WebhookUrlBuilder(
+                properties, new WebhookCallbackTokens(encryptionService, properties));
 
-        assertThrows(IllegalArgumentException.class, () -> builder.buildCallbackUrl(" "));
+        Optional<String> url = builder.buildCallbackUrl(TriggerRegistration.builder().id("reg-1").build());
+
+        assertFalse(url.isPresent());
+    }
+
+    @Test
+    void publicUrlFor_rejectsBlankToken() {
+        WorkflowApiProperties properties = new WorkflowApiProperties();
+        WebhookUrlBuilder builder = new WebhookUrlBuilder(
+                properties, new WebhookCallbackTokens(encryptionService, properties));
+
+        assertThrows(IllegalArgumentException.class, () -> builder.publicUrlFor(" "));
     }
 }

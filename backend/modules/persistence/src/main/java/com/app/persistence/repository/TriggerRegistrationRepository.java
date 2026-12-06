@@ -14,6 +14,8 @@ public interface TriggerRegistrationRepository extends MongoRepository<TriggerRe
 
     Optional<TriggerRegistration> findByWorkflowDefinitionId(String workflowDefinitionId);
 
+    Optional<TriggerRegistration> findByCallbackTokenHash(String callbackTokenHash);
+
     List<TriggerRegistration> findByTriggerTypeAndStatus(TriggerType triggerType, TriggerRegistrationStatus status);
 
     Optional<TriggerRegistration> findByMcpToolNameAndStatus(String mcpToolName, TriggerRegistrationStatus status);

@@ -74,8 +74,8 @@ class WebhookSubscribeServiceTest {
         WorkflowDefinition definition = subscribeDefinition();
         TriggerRegistration registration = registration("reg-1", null, null);
 
-        when(webhookUrlBuilder.buildCallbackUrl("def-1"))
-                .thenReturn("https://api.example.com/rest/webhook-events/def-1");
+        when(webhookUrlBuilder.buildCallbackUrl(any()))
+                .thenReturn(java.util.Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
         when(httpExecutor.execute(any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
@@ -102,8 +102,8 @@ class WebhookSubscribeServiceTest {
         WorkflowDefinition definition = subscribeDefinition();
         TriggerRegistration registration = registration("reg-1", null, null);
 
-        when(webhookUrlBuilder.buildCallbackUrl("def-1"))
-                .thenReturn("https://api.example.com/rest/webhook-events/def-1");
+        when(webhookUrlBuilder.buildCallbackUrl(any()))
+                .thenReturn(java.util.Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
         when(httpExecutor.execute(any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
@@ -128,8 +128,8 @@ class WebhookSubscribeServiceTest {
         TriggerRegistration registration = registration("reg-1", "vendor-sub-99", "fp-1");
 
         when(definitionRepository.findById("def-1")).thenReturn(Optional.of(definition));
-        when(webhookUrlBuilder.buildCallbackUrl("def-1"))
-                .thenReturn("https://api.example.com/rest/webhook-events/def-1");
+        when(webhookUrlBuilder.buildCallbackUrl(any()))
+                .thenReturn(java.util.Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
         when(httpExecutor.execute(any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)

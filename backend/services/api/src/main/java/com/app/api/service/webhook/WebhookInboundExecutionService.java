@@ -111,7 +111,7 @@ public class WebhookInboundExecutionService {
 
         return WebhookStateResponse.builder()
                 .registrationId(registration.getId())
-                .webhookUrl(webhookUrlBuilder.buildCallbackUrl(registration.getWorkflowDefinitionId()))
+                .webhookUrl(webhookUrlBuilder.buildCallbackUrl(registration).orElse(null))
                 .status(registration.getStatus().name())
                 .lastInboundAt(registration.getLastInboundAt())
                 .consecutiveFailures(registration.getConsecutiveFailures())

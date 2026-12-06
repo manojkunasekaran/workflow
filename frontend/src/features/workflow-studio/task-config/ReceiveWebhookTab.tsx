@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy, Loader2 } from 'lucide-react';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import { webhookTriggerApi } from '@/api/webhookTriggerApi';
+import { orgWebhookSettingsApi } from '@/api/orgWebhookSettingsApi';
 import { WebhookActivityPanel } from '@/features/workflow-studio/task-config/WebhookActivityPanel';
 import {
     createDefaultSubscribeWebhookConfig,
@@ -38,7 +39,7 @@ export function createDefaultWebhookConfig(): WebhookConfig {
         active: false,
         method: 'POST',
         inbound: {
-            verificationMode: 'HEADER_SECRET',
+            verificationMode: 'HMAC_SHA256',
             ignoreDuplicates: true,
         },
     };
@@ -63,6 +64,23 @@ export function ReceiveWebhookTab({
     const [isSaving, setIsSaving] = useState(false);
     const [webhookUrl, setWebhookUrl] = useState<string | null>(null);
     const [urlLoading, setUrlLoading] = useState(false);
+    // Fails closed: until the organization setting is known (or if it cannot be read), open mode is off.
+    const [openWebhooksAllowed, setOpenWebhooksAllowed] = useState(false);
+
+    useEffect(() => {
+        let cancelled = false;
+        orgWebhookSettingsApi
+            .get()
+            .then((settings) => {
+                if (!cancelled) setOpenWebhooksAllowed(settings.allowOpenWebhooks);
+            })
+            .catch(() => {
+                if (!cancelled) setOpenWebhooksAllowed(false);
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, []);
 
     const inbound = webhook.inbound ?? {};
     const canLoadUrl = !!workflowId && workflowId !== 'NEW_WORKFLOW';
@@ -109,7 +127,7 @@ export function ReceiveWebhookTab({
         }
     };
 
-    const verificationMode = inbound.verificationMode ?? 'NONE';
+    const verificationMode = inbound.verificationMode ?? 'HMAC_SHA256';
     const deliveryMode = webhook.deliveryMode ?? 'PASSIVE';
 
     const setDeliveryMode = (mode: WebhookDeliveryMode) => {
@@ -168,6 +186,18 @@ export function ReceiveWebhookTab({
     return (
         <div className="space-y-5 py-4 min-w-0">
             {deliveryModeSelector}
+            {verificationMode === 'NONE' && (
+                <div role="alert" className={CALLOUT_WARNING_SM}>
+                    <p className="font-medium">
+                        This webhook is open: anyone who has the URL can trigger it. Keep the URL confidential.
+                    </p>
+                    {!openWebhooksAllowed && (
+                        <p className="mt-1">
+                            Events are refused while open webhooks are off for your organization. Choose a verified mode.
+                        </p>
+                    )}
+                </div>
+            )}
             <div className="flex items-center justify-between">
                 <Label htmlFor="webhook-active" className="text-base font-medium">
                     Accept incoming events
@@ -271,27 +301,38 @@ export function ReceiveWebhookTab({
                     <div className="space-y-3 pb-2">
                         <Label>Verify events are genuine</Label>
                         <div className="space-y-2">
-                            {VERIFICATION_OPTIONS.map((option) => (
-                                <label key={option.value} className="flex items-start gap-2 text-sm cursor-pointer">
-                                    <input
-                                        type="radio"
-                                        name="webhook-verification"
-                                        checked={verificationMode === option.value}
-                                        onChange={() => updateInbound({ verificationMode: option.value })}
-                                        className="accent-primary mt-0.5"
-                                    />
-                                    <span>
-                                        <span className="font-medium">{option.label}</span>
-                                        <span className="block text-xs text-muted-foreground">{option.description}</span>
-                                    </span>
-                                </label>
-                            ))}
+                            {VERIFICATION_OPTIONS.map((option) => {
+                                const openDisabled = option.value === 'NONE' && !openWebhooksAllowed;
+                                return (
+                                    <label
+                                        key={option.value}
+                                        className={cn(
+                                            'flex items-start gap-2 text-sm',
+                                            openDisabled ? 'cursor-not-allowed opacity-70' : 'cursor-pointer',
+                                        )}
+                                    >
+                                        <input
+                                            type="radio"
+                                            name="webhook-verification"
+                                            checked={verificationMode === option.value}
+                                            disabled={openDisabled}
+                                            onChange={() => updateInbound({ verificationMode: option.value })}
+                                            className="accent-primary mt-0.5"
+                                        />
+                                        <span>
+                                            <span className="font-medium">{option.label}</span>
+                                            <span className="block text-xs text-muted-foreground">{option.description}</span>
+                                            {openDisabled && (
+                                                <span className="block text-xs text-warning">
+                                                    Turned off for your organization. An organization administrator can
+                                                    allow open webhooks in organization settings.
+                                                </span>
+                                            )}
+                                        </span>
+                                    </label>
+                                );
+                            })}
                         </div>
-                        {verificationMode === 'NONE' && (
-                            <p className={CALLOUT_WARNING_SM}>
-                                Without verification, anyone who knows the URL can trigger this workflow.
-                            </p>
-                        )}
                         {(verificationMode === 'HEADER_SECRET' || verificationMode === 'HMAC_SHA256') && (
                             <div className="space-y-2 pl-1">
                                 <div className="space-y-2">

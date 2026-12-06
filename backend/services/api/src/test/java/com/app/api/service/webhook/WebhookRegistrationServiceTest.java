@@ -36,13 +36,15 @@ class WebhookRegistrationServiceTest {
     private EncryptionService encryptionService;
     @Mock
     private WebhookSubscribeLifecycle subscribeLifecycle;
+    @Mock
+    private WebhookCallbackTokens callbackTokens;
 
     private WebhookRegistrationService service;
 
     @BeforeEach
     void setUp() {
         service = new WebhookRegistrationService(
-                registrationRepository, definitionRepository, encryptionService, subscribeLifecycle);
+                registrationRepository, definitionRepository, encryptionService, callbackTokens, subscribeLifecycle);
     }
 
     @Test

@@ -33,6 +33,7 @@ public class WebhookRegistrationService {
     private final TriggerRegistrationRepository registrationRepository;
     private final WorkflowDefinitionRepository definitionRepository;
     private final EncryptionService encryptionService;
+    private final WebhookCallbackTokens callbackTokens;
     private final WebhookSubscribeLifecycle subscribeLifecycle;
     private final SecureRandom secureRandom = new SecureRandom();
 
@@ -85,6 +86,7 @@ public class WebhookRegistrationService {
         }
 
         ensureSigningSecret(registration);
+        callbackTokens.ensureToken(registration);
 
         return registrationRepository.save(registration);
     }

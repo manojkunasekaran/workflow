@@ -92,8 +92,21 @@ public class WorkflowApiProperties {
         /** Public API base URL used to build callback URLs (e.g. https://api.example.com/rest). */
         private String publicBaseUrl = "http://localhost:8080/rest";
 
-        /** Number of random bytes encoded into each callback token. */
+        /** Number of random bytes encoded into each callback token (base64url, no padding). */
         private int tokenLength = 32;
+
+        /**
+         * Accept {@code /webhook-events/{workflowId}} for registrations that were created before
+         * tokenized URLs and have not been re-synced yet. Never applies to open (NONE) webhooks.
+         * Keep false once every workflow has been re-saved.
+         */
+        private boolean allowLegacyWorkflowIdUrls = false;
+
+        /** Maximum inbound request body size in bytes. Larger bodies are rejected with 413. */
+        private long maxBodyBytes = 1_048_576L;
+
+        /** Allowed clock skew in seconds between the signed timestamp and the server clock. */
+        private long replayToleranceSeconds = 300L;
 
         /** Retention window for inbound event deduplication records. */
         private int dedupTtlDays = 7;

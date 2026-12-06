@@ -11,12 +11,14 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Public inbound webhook entry point for passive receive and managed subscribe triggers.
+ *
+ * <p>The path segment is the unguessable callback token. Every request goes through the same
+ * resolver and verifier, and every verification failure is recorded on the registration.
  */
 @Slf4j
 @RestController
@@ -28,21 +30,20 @@ public class WebhookEventController {
     private final WebhookEventVerifier eventVerifier;
     private final WebhookInboundExecutionService inboundExecutionService;
 
-    @GetMapping("/{workflowId}")
-    public ResponseEntity<String> handleGet(@PathVariable String workflowId, HttpServletRequest request) {
-        WebhookInboundResolver.ResolvedWebhookInbound resolved = inboundResolver.resolve(workflowId);
+    @GetMapping("/{callbackToken}")
+    public ResponseEntity<String> handleGet(@PathVariable String callbackToken, HttpServletRequest request) {
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = inboundResolver.resolve(callbackToken);
         return eventVerifier.handleChallengeGet(request, resolved.getInbound());
     }
 
-    @PostMapping("/{workflowId}")
-    public ResponseEntity<Void> handlePost(
-            @PathVariable String workflowId,
-            @RequestBody(required = false) byte[] rawBody,
-            HttpServletRequest request) {
-        WebhookInboundResolver.ResolvedWebhookInbound resolved = inboundResolver.resolve(workflowId);
+    @PostMapping("/{callbackToken}")
+    public ResponseEntity<Void> handlePost(@PathVariable String callbackToken, HttpServletRequest request) {
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = inboundResolver.resolve(callbackToken);
 
+        byte[] rawBody;
         try {
-            eventVerifier.verifyPost(request, rawBody, resolved.getRegistration(), resolved.getInbound());
+            rawBody = eventVerifier.readBody(request);
+            eventVerifier.verifyPost(request, rawBody, resolved);
         } catch (WebhookInboundException ex) {
             inboundExecutionService.recordVerificationFailure(resolved.getRegistration(), ex.getMessage());
             throw ex;

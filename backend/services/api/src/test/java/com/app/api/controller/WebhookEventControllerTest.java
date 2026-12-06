@@ -8,9 +8,7 @@ import com.app.api.service.webhook.WebhookInboundResolver;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
-import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
-import com.app.common.model.trigger.WebhookConfig;
 import com.app.common.model.trigger.WebhookInboundConfig;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -22,11 +20,15 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.web.servlet.MockMvc;
 
+import java.nio.charset.StandardCharsets;
+
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -40,50 +42,83 @@ class WebhookEventControllerTest {
 
     @MockBean
     private WebhookInboundResolver inboundResolver;
+
     @MockBean
     private WebhookEventVerifier eventVerifier;
+
     @MockBean
     private WebhookInboundExecutionService inboundExecutionService;
 
     @Test
-    void handlePost_returns200OnSuccess() throws Exception {
-        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("def-1");
-        when(inboundResolver.resolve("def-1")).thenReturn(resolved);
-        when(inboundExecutionService.processInbound(resolved, "{\"id\":\"evt-1\"}".getBytes()))
-                .thenReturn(WebhookInboundExecutionService.InboundProcessResult.triggered());
+    void postWithValidToken_verifiesAndProcessesEvent() throws Exception {
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
 
-        mockMvc.perform(post("/webhook-events/def-1")
+        mockMvc.perform(post("/webhook-events/tok-1")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"id\":\"evt-1\"}"))
+                        .content("{}".getBytes(StandardCharsets.UTF_8)))
                 .andExpect(status().isOk());
 
-        verify(eventVerifier).verifyPost(any(), any(), eq(resolved.getRegistration()), eq(resolved.getInbound()));
-        verify(inboundExecutionService).processInbound(eq(resolved), any(byte[].class));
+        verify(eventVerifier).verifyPost(any(), any(), eq(resolved));
+        verify(inboundExecutionService).processInbound(eq(resolved), any());
     }
 
     @Test
-    void handlePost_returns401OnVerificationFailure() throws Exception {
-        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("def-bad");
-        when(inboundResolver.resolve("def-bad")).thenReturn(resolved);
-        doThrow(new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed"))
-                .when(eventVerifier)
-                .verifyPost(any(), any(), eq(resolved.getRegistration()), eq(resolved.getInbound()));
+    void postWithInvalidSignature_recordsFailureAndReturnsForbidden() throws Exception {
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        doThrow(new WebhookInboundException(HttpStatus.FORBIDDEN, "Webhook verification failed"))
+                .when(eventVerifier).verifyPost(any(), any(), any());
 
-        mockMvc.perform(post("/webhook-events/def-bad")
+        mockMvc.perform(post("/webhook-events/tok-1")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
-                .andExpect(status().isUnauthorized());
+                .andExpect(status().isForbidden());
 
         verify(inboundExecutionService).recordVerificationFailure(
                 eq(resolved.getRegistration()), eq("Webhook verification failed"));
+        verify(inboundExecutionService, never()).processInbound(any(), any());
     }
 
     @Test
-    void legacyWebhookPath_returns404() throws Exception {
-        mockMvc.perform(post("/webhooks/def-old")
+    void postOverBodyLimit_recordsFailureAndReturns413() throws Exception {
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(eventVerifier.readBody(any()))
+                .thenThrow(new WebhookInboundException(HttpStatus.PAYLOAD_TOO_LARGE, "Webhook payload too large"));
+
+        mockMvc.perform(post("/webhook-events/tok-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}"))
+                .andExpect(status().isPayloadTooLarge());
+
+        verify(inboundExecutionService).recordVerificationFailure(
+                eq(resolved.getRegistration()), eq("Webhook payload too large"));
+        verify(inboundExecutionService, never()).processInbound(any(), any());
+    }
+
+    @Test
+    void unknownToken_returnsNotFoundWithoutProcessing() throws Exception {
+        when(inboundResolver.resolve("unknown"))
+                .thenThrow(new WebhookInboundException(HttpStatus.NOT_FOUND, "Webhook not found"));
+
+        mockMvc.perform(post("/webhook-events/unknown")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{}"))
                 .andExpect(status().isNotFound());
+
+        verify(inboundExecutionService, never()).recordVerificationFailure(any(), any());
+        verify(inboundExecutionService, never()).processInbound(any(), any());
+    }
+
+    @Test
+    void getChallengeUsesToken() throws Exception {
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
+                .thenReturn(org.springframework.http.ResponseEntity.ok("echo"));
+
+        mockMvc.perform(get("/webhook-events/tok-1")).andExpect(status().isOk());
     }
 
     private WebhookInboundResolver.ResolvedWebhookInbound resolvedWebhook(String workflowId) {
@@ -93,19 +128,13 @@ class WebhookEventControllerTest {
                 .triggerType(TriggerType.WEBHOOK)
                 .status(TriggerRegistrationStatus.ACTIVE)
                 .build();
-        WorkflowDefinition definition = WorkflowDefinition.builder()
-                .id(workflowId)
-                .trigger(TriggerConfig.builder()
-                        .type(TriggerType.WEBHOOK)
-                        .webhook(WebhookConfig.builder().active(true).build())
-                        .build())
-                .build();
-        WebhookInboundConfig inbound = WebhookInboundConfig.builder().build();
+        WorkflowDefinition definition = new WorkflowDefinition();
+        definition.setId(workflowId);
         return WebhookInboundResolver.ResolvedWebhookInbound.builder()
                 .registration(registration)
                 .definition(definition)
                 .triggerType(TriggerType.WEBHOOK)
-                .inbound(inbound)
+                .inbound(WebhookInboundConfig.builder().build())
                 .build();
     }
 }

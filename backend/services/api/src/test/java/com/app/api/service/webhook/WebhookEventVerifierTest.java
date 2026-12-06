@@ -1,151 +1,239 @@
 package com.app.api.service.webhook;
 
+import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.exception.WebhookInboundException;
-import com.app.common.constant.TriggerRegistrationStatus;
+import com.app.api.service.settings.OrgWebhookSettingsService;
 import com.app.common.entity.TriggerRegistration;
+import com.app.common.entity.WorkflowDefinition;
 import com.app.common.model.trigger.WebhookInboundConfig;
 import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.crypto.util.EncryptionService;
-import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+import org.springframework.mock.web.MockHttpServletRequest;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.HexFormat;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class WebhookEventVerifierTest {
 
+    private static final String SECRET = "test-secret";
+    private static final String ORG_ID = "org-1";
+    private static final byte[] BODY = "{\"id\":\"evt-1\"}".getBytes(StandardCharsets.UTF_8);
+
     @Mock
     private EncryptionService encryptionService;
 
     @Mock
-    private HttpServletRequest request;
+    private OrgWebhookSettingsService orgWebhookSettingsService;
 
+    private WorkflowApiProperties properties;
     private WebhookEventVerifier verifier;
 
     @BeforeEach
     void setUp() {
-        verifier = new WebhookEventVerifier(encryptionService);
+        properties = new WorkflowApiProperties();
+        verifier = new WebhookEventVerifier(encryptionService, orgWebhookSettingsService, properties);
     }
 
     @Test
-    void verifyPost_headerSecret_acceptsMatchingHeader() {
-        TriggerRegistration registration = registrationWithEncryptedSecret("platform-secret");
-        WebhookInboundConfig inbound = WebhookInboundConfig.builder()
-                .verificationMode(WebhookVerificationMode.HEADER_SECRET)
-                .headerName("X-Webhook-Secret")
-                .build();
+    void headerSecret_acceptsMatchingHeader() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Webhook-Secret", SECRET);
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HEADER_SECRET)
+                .headerName("X-Webhook-Secret").secret(SECRET).build();
 
-        when(encryptionService.decrypt("enc_secret")).thenReturn("platform-secret");
-        when(request.getHeader("X-Webhook-Secret")).thenReturn("platform-secret");
-
-        verifier.verifyPost(request, "{}".getBytes(StandardCharsets.UTF_8), registration, inbound);
+        verifier.verifyPost(request, BODY, resolved(inbound));
     }
 
     @Test
-    void verifyPost_headerSecret_rejectsMismatch() {
-        TriggerRegistration registration = registrationWithEncryptedSecret("platform-secret");
-        WebhookInboundConfig inbound = WebhookInboundConfig.builder()
-                .verificationMode(WebhookVerificationMode.HEADER_SECRET)
-                .headerName("X-Webhook-Secret")
-                .build();
+    void headerSecret_rejectsMismatchWithGenericMessage() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Webhook-Secret", "wrong");
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HEADER_SECRET)
+                .headerName("X-Webhook-Secret").secret(SECRET).build();
 
-        when(encryptionService.decrypt("enc_secret")).thenReturn("platform-secret");
-        when(request.getHeader("X-Webhook-Secret")).thenReturn("wrong-secret");
-
-        WebhookInboundException ex = assertThrows(WebhookInboundException.class, () ->
-                verifier.verifyPost(request, "{}".getBytes(StandardCharsets.UTF_8), registration, inbound));
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(request, BODY, resolved(inbound)));
         assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
+        assertEquals(WebhookEventVerifier.VERIFICATION_FAILED, ex.getMessage());
     }
 
     @Test
-    void verifyPost_hmacSha256_acceptsValidSignature() {
-        byte[] body = "{\"id\":\"evt-1\"}".getBytes(StandardCharsets.UTF_8);
-        String secret = "hmac-secret";
-        String signature = "sha256=" + hmacHex(body, secret);
+    void hmac_acceptsValidSignatureWithoutTimestampHeader() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Signature", "sha256=" + hmac(SECRET, BODY));
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                .headerName("X-Signature").secret(SECRET).build();
 
-        TriggerRegistration registration = registrationWithEncryptedSecret(secret);
-        WebhookInboundConfig inbound = WebhookInboundConfig.builder()
-                .verificationMode(WebhookVerificationMode.HMAC_SHA256)
-                .headerName("X-Signature")
-                .build();
-
-        when(encryptionService.decrypt("enc_secret")).thenReturn(secret);
-        when(request.getHeader("X-Signature")).thenReturn(signature);
-
-        verifier.verifyPost(request, body, registration, inbound);
+        verifier.verifyPost(request, BODY, resolved(inbound));
     }
 
     @Test
-    void verifyPost_hmacSha256_rejectsInvalidSignature() {
-        byte[] body = "{\"id\":\"evt-1\"}".getBytes(StandardCharsets.UTF_8);
-        String secret = "hmac-secret";
+    void hmac_rejectsInvalidSignature() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Signature", "sha256=" + hmac("other", BODY));
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                .headerName("X-Signature").secret(SECRET).build();
 
-        TriggerRegistration registration = registrationWithEncryptedSecret(secret);
-        WebhookInboundConfig inbound = WebhookInboundConfig.builder()
-                .verificationMode(WebhookVerificationMode.HMAC_SHA256)
-                .headerName("X-Signature")
-                .build();
-
-        when(encryptionService.decrypt("enc_secret")).thenReturn(secret);
-        when(request.getHeader("X-Signature")).thenReturn("sha256=deadbeef");
-
-        WebhookInboundException ex = assertThrows(WebhookInboundException.class, () ->
-                verifier.verifyPost(request, body, registration, inbound));
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(request, BODY, resolved(inbound)));
         assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
     }
 
     @Test
-    void handleChallengeGet_echoesQueryParam() {
-        WebhookInboundConfig inbound = WebhookInboundConfig.builder()
-                .verificationMode(WebhookVerificationMode.CHALLENGE)
-                .challengeQueryParam("challenge")
-                .build();
+    void hmac_withTimestamp_acceptsFreshSignedTimestamp() {
+        String timestamp = String.valueOf(Instant.now().getEpochSecond());
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Timestamp", timestamp);
+        request.addHeader("X-Signature", hmac(SECRET, (timestamp + ".").getBytes(StandardCharsets.UTF_8), BODY));
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                .headerName("X-Signature").timestampHeaderName("X-Timestamp").secret(SECRET).build();
 
-        when(request.getParameter("challenge")).thenReturn("verify-me");
-
-        ResponseEntity<String> response = verifier.handleChallengeGet(request, inbound);
-
-        assertEquals(HttpStatus.OK, response.getStatusCode());
-        assertEquals("verify-me", response.getBody());
+        verifier.verifyPost(request, BODY, resolved(inbound));
     }
 
-    private TriggerRegistration registrationWithEncryptedSecret(String plainSecret) {
-        return TriggerRegistration.builder()
+    @Test
+    void hmac_withTimestamp_rejectsTimestampOutsideReplayWindow() {
+        String stale = String.valueOf(Instant.now().getEpochSecond() - 301);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Timestamp", stale);
+        request.addHeader("X-Signature", hmac(SECRET, (stale + ".").getBytes(StandardCharsets.UTF_8), BODY));
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                .headerName("X-Signature").timestampHeaderName("X-Timestamp").secret(SECRET).build();
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(request, BODY, resolved(inbound)));
+        assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
+        assertEquals(WebhookEventVerifier.VERIFICATION_FAILED, ex.getMessage());
+    }
+
+    @Test
+    void hmac_withTimestamp_rejectsSignatureOverBodyOnly() {
+        String timestamp = String.valueOf(Instant.now().getEpochSecond());
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Timestamp", timestamp);
+        request.addHeader("X-Signature", "sha256=" + hmac(SECRET, BODY));
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                .headerName("X-Signature").timestampHeaderName("X-Timestamp").secret(SECRET).build();
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(request, BODY, resolved(inbound)));
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
+    }
+
+    @Test
+    void none_rejectedWhenOrganizationDisallowsOpenWebhooks() {
+        when(orgWebhookSettingsService.isOpenWebhooksAllowed(ORG_ID)).thenReturn(false);
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE)
+                .openAcceptedBy("user-1").openAcceptedAt(Instant.now()).build();
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound)));
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
+        assertEquals(WebhookEventVerifier.VERIFICATION_FAILED, ex.getMessage());
+    }
+
+    @Test
+    void none_rejectedWithoutRecordedAcceptance() {
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE).build();
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound)));
+        assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
+        verifyNoInteractions(orgWebhookSettingsService);
+    }
+
+    @Test
+    void none_acceptedWhenOrganizationAllowsAndAcceptanceRecorded() {
+        when(orgWebhookSettingsService.isOpenWebhooksAllowed(ORG_ID)).thenReturn(true);
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE)
+                .openAcceptedBy("user-1").openAcceptedAt(Instant.now()).build();
+
+        verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound));
+    }
+
+    @Test
+    void challenge_isNotAcceptedOnPost() {
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.CHALLENGE).build();
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound)));
+        assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
+    }
+
+    @Test
+    void readBody_returnsBodyWithinLimit() {
+        properties.getWebhook().setMaxBodyBytes(16);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setContent(BODY);
+
+        assertArrayEquals(BODY, verifier.readBody(request));
+    }
+
+    @Test
+    void readBody_rejectsBodyOverLimitWith413() {
+        properties.getWebhook().setMaxBodyBytes(4);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setContent(BODY);
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.readBody(request));
+        assertEquals(HttpStatus.PAYLOAD_TOO_LARGE, ex.getStatus());
+    }
+
+    @Test
+    void defaultsMatchConfigurationKeys() {
+        assertEquals(1_048_576L, properties.getWebhook().getMaxBodyBytes());
+        assertEquals(300L, properties.getWebhook().getReplayToleranceSeconds());
+        assertEquals(false, properties.getWebhook().isAllowLegacyWorkflowIdUrls());
+    }
+
+    private WebhookInboundConfig.WebhookInboundConfigBuilder inbound(WebhookVerificationMode mode) {
+        return WebhookInboundConfig.builder().verificationMode(mode);
+    }
+
+    private WebhookInboundResolver.ResolvedWebhookInbound resolved(WebhookInboundConfig inbound) {
+        WorkflowDefinition definition = new WorkflowDefinition();
+        definition.setId("wf-1");
+        definition.setOrganizationId(ORG_ID);
+        TriggerRegistration registration = TriggerRegistration.builder()
                 .id("reg-1")
-                .workflowDefinitionId("def-1")
-                .status(TriggerRegistrationStatus.ACTIVE)
-                .signingSecret("enc_secret")
+                .workflowDefinitionId("wf-1")
+                .build();
+        return WebhookInboundResolver.ResolvedWebhookInbound.builder()
+                .registration(registration)
+                .definition(definition)
+                .inbound(inbound)
                 .build();
     }
 
-    private String hmacHex(byte[] body, String secret) {
+    private static String hmac(String secret, byte[] body) {
+        return hmac(secret, new byte[0], body);
+    }
+
+    private static String hmac(String secret, byte[] prefix, byte[] body) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            byte[] hash = mac.doFinal(body);
-            StringBuilder hex = new StringBuilder(2 * hash.length);
-            for (byte value : hash) {
-                String part = Integer.toHexString(0xff & value);
-                if (part.length() == 1) {
-                    hex.append('0');
-                }
-                hex.append(part);
-            }
-            return hex.toString();
+            mac.update(prefix);
+            return HexFormat.of().formatHex(mac.doFinal(body));
         } catch (Exception e) {
-            throw new RuntimeException(e);
+            throw new IllegalStateException(e);
         }
     }
 }

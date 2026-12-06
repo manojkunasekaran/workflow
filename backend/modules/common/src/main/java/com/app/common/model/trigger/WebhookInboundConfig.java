@@ -5,6 +5,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.time.Instant;
+
 /**
  * Shared inbound settings for passive {@link WebhookConfig} and managed
  * webhook triggers (passive and subscribe delivery modes).
@@ -15,11 +17,19 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class WebhookInboundConfig {
 
+    /** New and unset webhooks are verified with HMAC; NONE is an explicit opt-in. */
     @Builder.Default
-    private WebhookVerificationMode verificationMode = WebhookVerificationMode.NONE;
+    private WebhookVerificationMode verificationMode = WebhookVerificationMode.HMAC_SHA256;
 
     /** Header name for {@link WebhookVerificationMode#HEADER_SECRET} or signature header for HMAC. */
     private String headerName;
+
+    /**
+     * Optional header carrying a Unix epoch-seconds timestamp for HMAC. When set, the signature
+     * must cover {@code timestamp + "." + body} and the timestamp must lie within the configured
+     * replay tolerance. When blank, the signature covers the body only (legacy scheme).
+     */
+    private String timestampHeaderName;
 
     /** Optional user-provided secret; platform may also store an encrypted secret on registration. */
     private String secret;
@@ -38,4 +48,18 @@ public class WebhookInboundConfig {
 
     /** Response field or body template for challenge echo (CHALLENGE mode). */
     private String challengeResponseField;
+
+    /** User id (hex) who accepted open (NONE) delivery. Set server-side only. */
+    private String openAcceptedBy;
+
+    /** When open (NONE) delivery was accepted. Set server-side only. */
+    private Instant openAcceptedAt;
+
+    /**
+     * Mode to enforce. A missing mode fails closed to HMAC rather than open delivery.
+     * Not a bean property (no {@code get} prefix), so Jackson does not serialize it.
+     */
+    public WebhookVerificationMode effectiveVerificationMode() {
+        return verificationMode != null ? verificationMode : WebhookVerificationMode.HMAC_SHA256;
+    }
 }

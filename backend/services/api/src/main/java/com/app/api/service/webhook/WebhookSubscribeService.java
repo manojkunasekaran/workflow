@@ -162,7 +162,7 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
 
         return WebhookSubscribeStateResponse.builder()
                 .registrationId(registration.getId())
-                .webhookUrl(webhookUrlBuilder.buildCallbackUrl(registration.getWorkflowDefinitionId()))
+                .webhookUrl(webhookUrlBuilder.buildCallbackUrl(registration).orElse(null))
                 .status(registration.getStatus().name())
                 .hasExternalSubscription(
                         registration.getExternalSubscriptionId() != null
@@ -266,7 +266,8 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
             String subscriptionId) {
         Map<String, String> values = new LinkedHashMap<>();
         values.put(SubscribeTemplateRenderer.CALLBACK_URL,
-                webhookUrlBuilder.buildCallbackUrl(registration.getWorkflowDefinitionId()));
+                webhookUrlBuilder.buildCallbackUrl(registration)
+                        .orElseThrow(() -> new IllegalStateException("Webhook callback token is not issued")));
         values.put(SubscribeTemplateRenderer.SECRET, resolveSecret(registration, subscribe.getInbound()));
         if (subscriptionId != null) {
             values.put(SubscribeTemplateRenderer.SUBSCRIPTION_ID, subscriptionId);

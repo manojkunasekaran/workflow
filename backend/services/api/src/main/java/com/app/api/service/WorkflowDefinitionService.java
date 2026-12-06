@@ -2,6 +2,7 @@ package com.app.api.service;
 
 import com.app.api.service.form.FormRegistrationService;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.service.webhook.WebhookOpenModeGuard;
 import com.app.api.validation.WorkflowDefinitionValidator;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.entity.WorkflowDefinition;
@@ -30,6 +31,7 @@ public class WorkflowDefinitionService {
     private final WorkflowExecutionRepository executionRepository;
     private final OrganizationAccess organizationAccess;
     private final FormRegistrationService formRegistrationService;
+    private final WebhookOpenModeGuard webhookOpenModeGuard;
 
     /**
      * Create a new workflow with a stable id. Triggers are activated immediately on save.
@@ -41,6 +43,7 @@ public class WorkflowDefinitionService {
             definition.setId(UUID.randomUUID().toString());
         }
         definition.setOrganizationId(organizationAccess.requireOrganizationId());
+        webhookOpenModeGuard.apply(definition.getOrganizationId(), null, definition.getTrigger());
         WorkflowDefinition saved = repository.save(definition);
         syncTriggersAfterSave(saved, true);
         return saved;
@@ -54,6 +57,7 @@ public class WorkflowDefinitionService {
         validator.validate(definition);
 
         WorkflowDefinition existing = requireWorkflowInOrganization(id);
+        webhookOpenModeGuard.apply(existing.getOrganizationId(), existing.getTrigger(), definition.getTrigger());
 
         existing.setName(definition.getName());
         existing.setTasks(definition.getTasks());
