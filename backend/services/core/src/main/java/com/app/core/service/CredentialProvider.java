@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.entity.CredentialScope;
 import com.app.common.entity.IntegrationCredential;
 import com.app.crypto.util.EncryptionService;
 import com.app.persistence.repository.IntegrationCredentialRepository;
@@ -33,28 +34,16 @@ public class CredentialProvider {
 
         IntegrationCredential credential = null;
 
-        // 1. If explicit ID provided, fetch and validate access
+        // 1. If explicit ID provided, fetch and validate access (fail closed)
         if (credentialId != null && !credentialId.isBlank()) {
             credential = repository.findById(credentialId).orElse(null);
-            
-            if (credential != null) {
-                // Access Check
-                if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.PLATFORM) {
-                    // Platform credentials can be used across any organization
-                } else if (credential.getOrganizationId() != null && orgId != null && !orgId.equals(credential.getOrganizationId())) {
-                    log.warn("Security violation: Attempted to use credential from another org. Cred: {}, Request Org: {}", credentialId, orgId);
-                    return Optional.empty(); // Deny access
-                } else if (credential.getOrganizationId() != null && (orgId == null || orgId.isBlank())) {
-                    log.warn("Security violation: Attempted to use org credential without organization context. Cred: {}", credentialId);
-                    return Optional.empty(); // Deny access
-                } else if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.PERSONAL 
-                        && credential.getUserId() != null && (userId == null || !userId.equals(credential.getUserId()))) {
-                    log.warn("Security violation: Attempted to use personal credential of another user.");
-                    return Optional.empty(); // Deny access
-                }
+            if (credential != null && !isAccessible(credential, orgId, userId)) {
+                log.warn("Denied use of credential {} (scope={}) for organization {}",
+                        credentialId, credential.getCredentialScope(), orgId);
+                return Optional.empty();
             }
-        } 
-        
+        }
+
         // 2. Fallback logic if explicit credential not provided or not found
         if (credential == null && connectorId != null) {
             // Try ORG_SHARED first if tenant organization context is present
@@ -81,5 +70,31 @@ public class CredentialProvider {
         }
 
         return Optional.empty();
+    }
+
+    /**
+     * Access rules for an explicitly referenced credential. Fails closed: a credential that does not match
+     * one of the rules below, including one with a missing scope or owner, is denied.
+     * <ul>
+     *   <li>PLATFORM: admin-managed shared fallback, usable by any organization (creation is restricted to platform admins).</li>
+     *   <li>ORG_SHARED: the caller's organization must own it.</li>
+     *   <li>PERSONAL: the caller's organization and user must own it.</li>
+     * </ul>
+     */
+    private static boolean isAccessible(IntegrationCredential credential, String orgId, String userId) {
+        CredentialScope scope = credential.getCredentialScope();
+        if (scope == CredentialScope.PLATFORM) {
+            return true;
+        }
+        if (orgId == null || orgId.isBlank() || !orgId.equals(credential.getOrganizationId())) {
+            return false;
+        }
+        if (scope == CredentialScope.ORG_SHARED) {
+            return true;
+        }
+        if (scope == CredentialScope.PERSONAL) {
+            return userId != null && !userId.isBlank() && userId.equals(credential.getUserId());
+        }
+        return false;
     }
 }

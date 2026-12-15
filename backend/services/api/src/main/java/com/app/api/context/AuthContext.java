@@ -21,6 +21,12 @@ public final class AuthContext {
         return holder.userId();
     }
 
+    /** @return the authenticated user id, or {@code null} when the thread has no authenticated caller (background work). */
+    public static ObjectId currentUserIdOrNull() {
+        Holder holder = CURRENT.get();
+        return holder != null ? holder.userId() : null;
+    }
+
     public static String getSessionId() {
         Holder holder = CURRENT.get();
         return holder != null ? holder.sessionId() : null;

@@ -1,5 +1,6 @@
 package com.app.api.controller;
 
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.service.auth.AuthSessionService;
@@ -8,14 +9,17 @@ import com.app.api.dto.OAuthAuthorizeRequest;
 import com.app.api.dto.OAuthAuthorizeResponse;
 import com.app.api.oauth.OAuthClientCredentials;
 import com.app.api.oauth.OAuthHttpForm;
+import com.app.api.oauth.Pkce;
 import com.app.api.service.ConnectorOAuthPlatformService;
 import com.app.api.service.IntegrationCredentialService;
 import com.app.common.connector.ConnectorManifest;
+import com.app.common.connector.ConnectorScope;
 import com.app.common.entity.AuthSession;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.OAuthState;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
+import com.app.common.net.OutboundUrlGuard;
 import com.app.crypto.util.EncryptionService;
 import com.app.persistence.connector.ConnectorRegistry;
 import com.app.persistence.repository.OAuthStateRepository;
@@ -31,13 +35,28 @@ import org.springframework.web.client.RestTemplate;
 import org.springframework.web.servlet.view.RedirectView;
 import org.springframework.web.util.UriComponentsBuilder;
 
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
+/**
+ * Connector OAuth2 authorization-code flow with PKCE (RFC 7636) and state bound to the initiating user.
+ *
+ * <p>Two client modes exist and they never share URLs with each other:
+ * <ul>
+ *   <li><b>Managed</b> (platform client id and secret): the authorize and token URLs come only from the SYSTEM
+ *       connector definition. An organization cannot redirect the platform secret to its own host.</li>
+ *   <li><b>Custom</b> (organization client id and secret): the organization's definition may be used, and its
+ *       URLs must still be https and pass {@link OutboundUrlGuard}.</li>
+ * </ul>
+ * The organization is always the caller's active organization from the session. A client-supplied
+ * organization id is not read.
+ */
 @Slf4j
 @RestController
 @RequestMapping("/oauth")
@@ -54,23 +73,12 @@ public class ConnectorOAuthController {
     private final EncryptionService encryptionService;
     private final OrganizationAccess organizationAccess;
     private final AuthSessionService authSessionService;
+    private final WorkflowSecurityProperties securityProperties;
 
+    /** Managed client only. Secrets never travel in the query string; bring-your-own clients use the POST variant. */
     @GetMapping("/{connectorId}/authorize")
-    public RedirectView authorizeGet(
-            @PathVariable String connectorId,
-            @RequestParam(required = false) String organizationId,
-            @RequestParam(required = false) String clientId,
-            @RequestParam(required = false) String clientSecret,
-            @RequestParam(required = false) String scopes,
-            @RequestParam(required = false) String allowedDomains) {
-        String authUrl = beginAuthorization(
-                connectorId,
-                organizationId,
-                clientId,
-                clientSecret,
-                scopes,
-                allowedDomains);
-        return new RedirectView(authUrl);
+    public RedirectView authorizeGet(@PathVariable String connectorId) {
+        return new RedirectView(beginAuthorization(connectorId, null, null, null, null));
     }
 
     @PostMapping("/{connectorId}/authorize")
@@ -79,7 +87,6 @@ public class ConnectorOAuthController {
             @RequestBody OAuthAuthorizeRequest request) {
         String authUrl = beginAuthorization(
                 connectorId,
-                resolveOrganizationId(request.getOrganizationId()),
                 request.getClientId(),
                 request.getClientSecret(),
                 request.getScopes(),
@@ -110,10 +117,8 @@ public class ConnectorOAuthController {
         }
 
         String orgId = oauthState.getOrganizationId();
-        ConnectorManifest manifest = connectorRegistry
-                .findById(oauthState.getConnectorId(), orgId)
-                .or(() -> connectorRegistry.findById(oauthState.getConnectorId()))
-                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", oauthState.getConnectorId()));
+        ConnectorManifest manifest = resolveDefinition(
+                oauthState.getConnectorId(), orgId, hasText(oauthState.getCustomClientId()));
 
         OAuthClientCredentials.Resolved managed = resolveManagedOrCustomClient(oauthState);
         String clientId = managed.clientId();
@@ -123,19 +128,25 @@ public class ConnectorOAuthController {
                     "Managed OAuth is not configured for this app. Ask a platform admin to set Client ID and Secret under Apps, or use Custom OAuth2.");
         }
 
-        Map<String, String> tokenRequestBody = new HashMap<>();
-        tokenRequestBody.put("client_id", clientId);
-        if (clientSecret != null && !clientSecret.isBlank()) {
-            tokenRequestBody.put("client_secret", clientSecret);
-        }
-        tokenRequestBody.put("code", code);
-        tokenRequestBody.put("grant_type", "authorization_code");
-        tokenRequestBody.put("redirect_uri", getCallbackUrl());
-
         try {
+            // Validated here, before any secret is sent: the token URL must be https and not an internal address.
+            URI tokenUri = requireHttpsEndpoint(manifest.getOauth2Config().getTokenUrl());
+
+            Map<String, String> tokenRequestBody = new HashMap<>();
+            tokenRequestBody.put("client_id", clientId);
+            if (clientSecret != null && !clientSecret.isBlank()) {
+                tokenRequestBody.put("client_secret", clientSecret);
+            }
+            tokenRequestBody.put("code", code);
+            tokenRequestBody.put("grant_type", "authorization_code");
+            tokenRequestBody.put("redirect_uri", getCallbackUrl());
+            if (oauthState.getEncryptedPkceVerifier() != null) {
+                tokenRequestBody.put("code_verifier", encryptionService.decrypt(oauthState.getEncryptedPkceVerifier()));
+            }
+
             @SuppressWarnings("unchecked")
             ResponseEntity<Map> response = restTemplate.exchange(
-                    manifest.getOauth2Config().getTokenUrl(),
+                    tokenUri,
                     HttpMethod.POST,
                     OAuthHttpForm.postEntity(tokenRequestBody),
                     Map.class);
@@ -193,35 +204,26 @@ public class ConnectorOAuthController {
                 .orElse(false);
     }
 
-    private String resolveOrganizationId(String organizationId) {
-        if (organizationId != null && !organizationId.isBlank()) {
-            return organizationId.trim();
-        }
-        return organizationAccess.requireOrganizationId();
-    }
-
     private String beginAuthorization(
             String connectorId,
-            String organizationId,
             String clientId,
             String clientSecret,
             String scopes,
             String allowedDomains) {
-        String orgId = resolveOrganizationId(organizationId);
+        String orgId = organizationAccess.requireOrganizationId();
         if (!organizationRepository.existsById(orgId)) {
             throw new ValidationException("Organization not found.");
         }
 
-        ConnectorManifest manifest = connectorRegistry
-                .findById(connectorId, orgId)
-                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
-
+        boolean customClient = hasText(clientId);
+        ConnectorManifest manifest = resolveDefinition(connectorId, orgId, customClient);
         if (manifest.getOauth2Config() == null) {
             throw new IllegalArgumentException("Connector '" + connectorId + "' does not support OAuth2");
         }
+        URI authorizationUri = requireHttpsEndpoint(manifest.getOauth2Config().getAuthorizationUrl());
 
-        String finalClientId = clientId != null && !clientId.isEmpty()
-                ? clientId
+        String finalClientId = customClient
+                ? clientId.trim()
                 : platformOAuthService
                         .resolveManagedClient(connectorId)
                         .map(OAuthClientCredentials.Resolved::clientId)
@@ -233,14 +235,17 @@ public class ConnectorOAuthController {
                             + ", or use Custom OAuth2.");
         }
 
+        String pkceVerifier = Pkce.newVerifier();
+
         OAuthState state = new OAuthState();
         state.setId(UUID.randomUUID().toString());
         state.setConnectorId(connectorId);
         state.setOrganizationId(orgId);
         state.setInitiatingUserId(AuthContext.requireUserId().toHexString());
         state.setExpiresAt(Instant.now().plusSeconds(600));
-        if (clientId != null && !clientId.isEmpty()) {
-            state.setCustomClientId(clientId);
+        state.setEncryptedPkceVerifier(encryptionService.encrypt(pkceVerifier));
+        if (customClient) {
+            state.setCustomClientId(finalClientId);
             if (clientSecret != null && !clientSecret.isBlank()) {
                 state.setCustomClientSecret(encryptionService.encrypt(clientSecret));
             }
@@ -255,20 +260,53 @@ public class ConnectorOAuthController {
                         " ",
                         manifest.getOauth2Config().getDefaultScopes() != null
                                 ? manifest.getOauth2Config().getDefaultScopes()
-                                : java.util.Collections.emptyList());
+                                : Collections.emptyList());
 
         String authUrl = UriComponentsBuilder
-                .fromUriString(manifest.getOauth2Config().getAuthorizationUrl())
+                .fromUri(authorizationUri)
                 .queryParam("client_id", finalClientId)
                 .queryParam("redirect_uri", getCallbackUrl())
                 .queryParam("response_type", "code")
                 .queryParam("state", state.getId())
                 .queryParam("scope", scopeValue)
+                .queryParam("code_challenge", Pkce.challengeS256(pkceVerifier))
+                .queryParam("code_challenge_method", Pkce.CHALLENGE_METHOD)
                 .build(false)
                 .toUriString();
 
         log.info("Initiating OAuth2 flow for connector: {}, state: {}", connectorId, state.getId());
         return authUrl;
+    }
+
+    /**
+     * Managed clients use only the SYSTEM definition. Custom clients use the organization's override when one
+     * exists, otherwise the SYSTEM definition.
+     */
+    private ConnectorManifest resolveDefinition(String connectorId, String orgId, boolean customClient) {
+        if (customClient) {
+            return connectorRegistry
+                    .findById(connectorId, orgId)
+                    .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
+        }
+        return connectorRegistry
+                .findById(connectorId, null)
+                .filter(manifest -> manifest.getScope() == ConnectorScope.SYSTEM)
+                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
+    }
+
+    /**
+     * OAuth endpoints are called with client secrets or redirect the browser to them, so they must be https and
+     * must pass the outbound guard (no loopback, link-local, private or metadata targets unless explicitly allowed).
+     */
+    private URI requireHttpsEndpoint(String url) {
+        if (url == null || url.isBlank()) {
+            throw new ValidationException("OAuth endpoint is not configured for this connector.");
+        }
+        URI uri = OutboundUrlGuard.requireAllowed(url, securityProperties.isAllowPrivateOutbound());
+        if (!"https".equalsIgnoreCase(uri.getScheme())) {
+            throw new ValidationException("OAuth endpoints must use https.");
+        }
+        return uri;
     }
 
     private String saveCredential(
@@ -316,13 +354,17 @@ public class ConnectorOAuthController {
     }
 
     private OAuthClientCredentials.Resolved resolveManagedOrCustomClient(OAuthState oauthState) {
-        if (oauthState.getCustomClientId() != null && !oauthState.getCustomClientId().isBlank()) {
+        if (hasText(oauthState.getCustomClientId())) {
             String secret = resolveStateClientSecret(oauthState);
             return new OAuthClientCredentials.Resolved(oauthState.getCustomClientId(), secret);
         }
         return platformOAuthService
                 .resolveManagedClient(oauthState.getConnectorId())
                 .orElse(new OAuthClientCredentials.Resolved(null, null));
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.isBlank();
     }
 
     private RedirectView buildErrorRedirect(String message) {

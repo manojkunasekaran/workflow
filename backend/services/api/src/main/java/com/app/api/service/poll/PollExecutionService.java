@@ -117,7 +117,7 @@ public class PollExecutionService {
 
         Set<String> requestedKeys = new HashSet<>(request.getItemKeys());
         long start = System.currentTimeMillis();
-        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp());
+        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp(), definition.getOrganizationId());
         long durationMs = httpResult.getDurationMs() > 0 ? httpResult.getDurationMs() : System.currentTimeMillis() - start;
 
         if (!httpResult.isSuccess()) {
@@ -190,7 +190,7 @@ public class PollExecutionService {
         TriggerPollState stateSnapshot = cloneState(state);
 
         long start = System.currentTimeMillis();
-        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp(), state.getLastEtag());
+        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp(), definition.getOrganizationId(), state.getLastEtag());
         long durationMs = httpResult.getDurationMs() > 0 ? httpResult.getDurationMs() : System.currentTimeMillis() - start;
 
         if (!httpResult.isSuccess()) {

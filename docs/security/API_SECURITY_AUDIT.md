@@ -430,3 +430,18 @@ No test covers: member vs org-admin on connector write, integration publish, and
 
 - `docker-compose.yml` still sets RabbitMQ `guest/guest` (lines 11-12) with the management UI on 127.0.0.1. The production template is reported to require credentials (commit `3930788`; not re-read here). Dev only, but should not be copied to deployment.
 - `docker-compose-qa-e2e.yml` publishes MongoDB (`27018:27017`), Redis (`6380:6379`) and Neo4j (`7688:7687`, `7475:7474`) on all interfaces, not 127.0.0.1, and without auth. `docker-compose-qa.yml` binds these to 127.0.0.1.
+
+## Fixed in WP1/WP6
+
+- **C-1 (fixed):** `POST /connectors` ignores the body id and ownership fields and always creates an ORGANIZATION row for the caller's org; `PUT`/`DELETE` resolve only the caller's own ORGANIZATION row, so SYSTEM and other-org connectors return 404 and cannot be modified.
+- **C-2 (fixed):** workflow create always generates a new id (body id ignored); the failed-sync rollback deletes only a record in the caller's organization; update was already org-scoped.
+- **H-1 (fixed):** integration insights, exports and retry look up integrations and workflows by id and organization, and filter use cases by organization; no organization context fails closed.
+
+## Fixed in WP2/WP3/WP7
+
+- **C-3 (fixed):** `/api/v1/admin/**` is now a platform-admin route in `SessionOrganizationContextFilter`; `AdminConnectionController` asserts `PlatformAdminAccess` on both methods; `IntegrationCredentialService.createCredential` rejects PLATFORM scope unless the caller is a platform admin. `CredentialProvider` (core) denies every explicit credential id that does not match its scope rules (fails closed for a missing scope or owner).
+- **C-5 (fixed):** `CredentialLookup.findUsable` is the single rule for loading a credential by id (own organization ORG_SHARED, owner-only PERSONAL, admin-managed PLATFORM). Used by `CredentialAuthResolver.applyAuth` (poll and subscribe, now given the owning organization) and `ConnectorTestService`. A foreign id resolves as not found. OAuth refresh posts the refresh token only to the SYSTEM connector's token URL. Background work cannot use PERSONAL credentials.
+- **C-6 (partial):** verify already resolves the manifest with the SYSTEM-only lookup, so an organization `baseUrl` override is not reachable through `verifyConnection`. Hardened: the URL passes `OutboundUrlGuard` before any credential is attached. `ConnectorTestService` now sends credentials only to the platform connector's base URL. Open: redirects are still followed by the shared RestTemplate; `baseUrl` validation on connector create and update belongs to the connector controller.
+- **H-9 (fixed):** PERSONAL credentials are visible, usable, editable and deletable only by their owner (platform admins excepted); lists hide other members' personal credentials; the owner is set server-side from the caller on create. Open: OAuth-callback PERSONAL credentials have no owner and are hidden from members until the OAuth state records the initiating user.
+- **C-7 (fixed):** `workflow.mcp.stdio-enabled` (default false) plus a platform-admin caller are required. `McpTransportResolver` checks `McpStdioPolicy` before every spawn, and `IntegrationCredentialService.validateMcpFields` rejects STDIO at save time. Open: the org-level `allowStdioTransport` setting still exists in `McpSettings` but no longer has any effect; remove it with WP7.
+- **Shared guard:** `com.app.common.net.OutboundUrlGuard.requireAllowed(url, allowPrivateTargets)` (config `workflow.security.allow-private-outbound`, default false). It is not yet applied to the HTTP task, poll, or MCP HTTP transport.

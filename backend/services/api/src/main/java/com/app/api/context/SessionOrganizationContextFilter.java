@@ -166,11 +166,13 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
      * <ul>
      *   <li>{@code /admin/organizations/**} — platform org management</li>
      *   <li>{@code /admin/connectors/**} — platform system connector management</li>
+     *   <li>{@code /api/v1/admin/**} — platform-scoped (PLATFORM) connections</li>
      * </ul>
      */
     private static boolean isPlatformAdminRoute(String path) {
         return path.startsWith("/admin/organizations")
-                || path.startsWith("/admin/connectors");
+                || path.startsWith("/admin/connectors")
+                || path.startsWith("/api/v1/admin/");
     }
 
     private static String stripContextPath(HttpServletRequest request) {

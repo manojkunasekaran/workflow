@@ -76,7 +76,7 @@ class WebhookSubscribeServiceTest {
 
         when(webhookUrlBuilder.buildCallbackUrl(any()))
                 .thenReturn(java.util.Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
-        when(httpExecutor.execute(any())).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(50L)
@@ -87,7 +87,7 @@ class WebhookSubscribeServiceTest {
 
         service.onSync(definition, registration);
 
-        verify(httpExecutor).execute(any());
+        verify(httpExecutor).execute(any(), any());
         assertEquals("vendor-sub-99", registration.getExternalSubscriptionId());
         assertEquals(0, registration.getConsecutiveFailures());
         assertNotNull(registration.getConfigFingerprint());
@@ -104,7 +104,7 @@ class WebhookSubscribeServiceTest {
 
         when(webhookUrlBuilder.buildCallbackUrl(any()))
                 .thenReturn(java.util.Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
-        when(httpExecutor.execute(any())).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(50L)
@@ -119,7 +119,7 @@ class WebhookSubscribeServiceTest {
         TriggerRegistration unchanged = registration("reg-1", "vendor-sub-existing", fingerprint);
         service.onSync(definition, unchanged);
 
-        verify(httpExecutor, times(1)).execute(any());
+        verify(httpExecutor, times(1)).execute(any(), any());
     }
 
     @Test
@@ -130,7 +130,7 @@ class WebhookSubscribeServiceTest {
         when(definitionRepository.findById("def-1")).thenReturn(Optional.of(definition));
         when(webhookUrlBuilder.buildCallbackUrl(any()))
                 .thenReturn(java.util.Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
-        when(httpExecutor.execute(any())).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(30L)
@@ -140,7 +140,7 @@ class WebhookSubscribeServiceTest {
 
         service.onDeactivate(registration);
 
-        verify(httpExecutor).execute(any());
+        verify(httpExecutor).execute(any(), any());
         assertNull(registration.getExternalSubscriptionId());
         assertNull(registration.getConfigFingerprint());
 

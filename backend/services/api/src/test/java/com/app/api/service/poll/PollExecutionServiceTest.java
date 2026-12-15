@@ -93,7 +93,7 @@ class PollExecutionServiceTest {
         when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
         when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
         when(registrationService.loadOrCreateState(registration, definition.getTrigger().getPoll())).thenReturn(state);
-        when(httpExecutor.execute(any(PollHttpConfig.class), any())).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(PollHttpConfig.class), any(), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(50)
@@ -128,7 +128,7 @@ class PollExecutionServiceTest {
         when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
         when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
         when(registrationService.loadOrCreateState(registration, definition.getTrigger().getPoll())).thenReturn(state);
-        when(httpExecutor.execute(any(PollHttpConfig.class), any())).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(PollHttpConfig.class), any(), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(30)
@@ -165,7 +165,7 @@ class PollExecutionServiceTest {
         when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
         when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
         when(registrationService.loadOrCreateState(registration, definition.getTrigger().getPoll())).thenReturn(state);
-        when(httpExecutor.execute(any(PollHttpConfig.class), any())).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(PollHttpConfig.class), any(), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(40)
@@ -193,7 +193,7 @@ class PollExecutionServiceTest {
 
         when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
         when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
-        when(httpExecutor.execute(any(PollHttpConfig.class))).thenReturn(PollHttpResult.builder()
+        when(httpExecutor.execute(any(PollHttpConfig.class), any())).thenReturn(PollHttpResult.builder()
                 .success(true)
                 .statusCode(200)
                 .durationMs(25)

@@ -2,6 +2,7 @@ package com.app.api.service;
 
 import com.app.api.validation.WorkflowDefinitionValidator;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.task.TaskType;
 import com.app.common.model.task.WorkflowTask;
 import com.app.common.model.trigger.PollConfig;
@@ -23,7 +24,10 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -51,6 +55,9 @@ class WorkflowDefinitionServiceTest {
 
     @Mock
     private com.app.api.service.form.FormRegistrationService formRegistrationService;
+
+    @Mock
+    private com.app.api.service.webhook.WebhookOpenModeGuard webhookOpenModeGuard;
 
     @InjectMocks
     private WorkflowDefinitionService service;
@@ -86,6 +93,39 @@ class WorkflowDefinitionServiceTest {
         assertThat(saved.getName()).isEqualTo("Updated name");
         verify(triggerActivationService, never()).deactivate(any());
         verify(triggerActivationService).sync(saved);
+    }
+
+    @Test
+    void createWorkflowDefinition_ignoresClientSuppliedId() {
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        WorkflowDefinition saved = service.createWorkflowDefinition(buildPollWorkflow("victim-id"));
+
+        assertThat(saved.getId()).isNotEqualTo("victim-id");
+        assertThat(saved.getId()).isNotBlank();
+        verify(repository, never()).findByIdAndOrganizationId(any(), any());
+    }
+
+    @Test
+    void createWorkflowDefinition_failedSync_deletesOnlyOwnOrganizationRecord() {
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        doThrow(new IllegalStateException("sync failed")).when(triggerActivationService).sync(any());
+
+        assertThrows(IllegalStateException.class,
+                () -> service.createWorkflowDefinition(buildPollWorkflow("victim-id")));
+
+        verify(repository, never()).deleteById(any());
+        verify(repository).findByIdAndOrganizationId(any(), eq("platform-admin-org"));
+    }
+
+    @Test
+    void updateWorkflowDefinition_otherOrganizationWorkflow_isNotFound() {
+        when(repository.findByIdAndOrganizationId("other-org-wf", "platform-admin-org")).thenReturn(Optional.empty());
+
+        assertThrows(ResourceNotFoundException.class,
+                () -> service.updateWorkflowDefinition("other-org-wf", buildPollWorkflow("other-org-wf")));
+
+        verify(repository, never()).save(any());
     }
 
     @Test

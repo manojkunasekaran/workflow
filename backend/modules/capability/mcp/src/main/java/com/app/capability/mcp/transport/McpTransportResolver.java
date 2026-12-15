@@ -3,6 +3,7 @@ package com.app.capability.mcp.transport;
 import com.app.capability.mcp.auth.McpHttpAuthCustomizer;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.McpTransport;
+import com.app.common.exception.AccessDeniedException;
 import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Component;
 
@@ -19,6 +20,12 @@ import io.modelcontextprotocol.spec.McpClientTransport;
 
 @Component
 public class McpTransportResolver {
+
+    private final McpStdioPolicy stdioPolicy;
+
+    public McpTransportResolver(McpStdioPolicy stdioPolicy) {
+        this.stdioPolicy = stdioPolicy;
+    }
 
     public McpClientTransport resolve(@NonNull IntegrationCredential credential,
                                       @NonNull Map<String, String> decryptedCredentials) {
@@ -46,6 +53,10 @@ public class McpTransportResolver {
                         .build();
             }
             case STDIO -> {
+                // Checked at every spawn, not only when the credential is saved.
+                if (!stdioPolicy.isStdioPermitted()) {
+                    throw new AccessDeniedException("STDIO MCP transport is not permitted.");
+                }
                 String command = credential.getMcpStdioCommand();
                 if (command == null || command.isBlank()) {
                     throw new IllegalArgumentException("MCP stdio command is required");

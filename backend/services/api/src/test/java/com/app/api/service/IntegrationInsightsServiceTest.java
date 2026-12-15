@@ -3,14 +3,17 @@ package com.app.api.service;
 import com.app.api.dto.IntegrationInsightsResponse;
 import com.app.api.dto.UseCaseInsightsItem;
 import com.app.api.dto.UseCaseInsightsResponse;
+import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.exception.ResourceNotFoundException;
+import com.app.common.exception.ValidationException;
 import com.app.persistence.entity.IntegrationEntity;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
@@ -27,11 +30,15 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class IntegrationInsightsServiceTest {
+
+    private static final String ORG_ID = "org-1";
 
     @Mock
     private IntegrationRepository integrationRepository;
@@ -42,20 +49,65 @@ class IntegrationInsightsServiceTest {
     @Mock
     private WorkflowExecutionRepository workflowExecutionRepository;
 
+    @Mock
+    private OrganizationAccess organizationAccess;
+
     @InjectMocks
     private IntegrationInsightsService service;
 
+    @BeforeEach
+    void setUp() {
+        lenient().when(organizationAccess.requireOrganizationId()).thenReturn(ORG_ID);
+    }
+
     @Test
     void getInsights_unknownIntegration_throwsNotFound() {
-        when(integrationRepository.findById("missing")).thenReturn(Optional.empty());
+        when(integrationRepository.findByIdAndOrganizationId("missing", ORG_ID)).thenReturn(Optional.empty());
 
         assertThrows(ResourceNotFoundException.class, () -> service.getInsights("missing"));
     }
 
     @Test
+    void getInsights_otherOrganizationIntegration_isNotFoundAndNoUseCaseQuery() {
+        when(integrationRepository.findByIdAndOrganizationId("other-org-int", ORG_ID)).thenReturn(Optional.empty());
+
+        assertThrows(ResourceNotFoundException.class, () -> service.getInsights("other-org-int"));
+        verify(workflowDefinitionRepository, never()).findByIntegrationIdAndOrganizationId(any(), any());
+    }
+
+    @Test
+    void getInsights_queriesReceiveCallerOrganizationId() {
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
+        when(workflowDefinitionRepository.findByIntegrationIdAndOrganizationId("int-1", ORG_ID)).thenReturn(List.of());
+
+        service.getInsights("int-1");
+
+        verify(integrationRepository).findByIdAndOrganizationId("int-1", ORG_ID);
+        verify(workflowDefinitionRepository).findByIntegrationIdAndOrganizationId("int-1", ORG_ID);
+        verify(integrationRepository, never()).findById(any());
+    }
+
+    @Test
+    void getInsights_withoutOrganizationContext_failsClosed() {
+        when(organizationAccess.requireOrganizationId()).thenThrow(new ValidationException("Missing organization context"));
+
+        assertThrows(ValidationException.class, () -> service.getInsights("int-1"));
+        verify(integrationRepository, never()).findByIdAndOrganizationId(any(), any());
+    }
+
+    @Test
+    void getUseCaseInsights_otherOrganizationWorkflow_isNotFound() {
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
+        when(workflowDefinitionRepository.findByIdAndOrganizationId("other-org-wf", ORG_ID)).thenReturn(Optional.empty());
+
+        assertThrows(ResourceNotFoundException.class, () -> service.getUseCaseInsights("int-1", "other-org-wf"));
+        verify(workflowExecutionRepository, never()).findTop10ByWorkflowDefinitionIdAndTargetTaskIdIsNullOrderByStartTimeDesc(any());
+    }
+
+    @Test
     void getInsights_noUseCases_returnsEmptyMetrics() {
-        when(integrationRepository.findById("int-1")).thenReturn(Optional.of(new IntegrationEntity()));
-        when(workflowDefinitionRepository.findByIntegrationId("int-1")).thenReturn(List.of());
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
+        when(workflowDefinitionRepository.findByIntegrationIdAndOrganizationId("int-1", ORG_ID)).thenReturn(List.of());
 
         IntegrationInsightsResponse response = service.getInsights("int-1");
 
@@ -67,7 +119,7 @@ class IntegrationInsightsServiceTest {
 
     @Test
     void getInsights_withUseCases_aggregatesCountsAndExcludesTestRunsViaRepository() {
-        when(integrationRepository.findById("int-1")).thenReturn(Optional.of(new IntegrationEntity()));
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
 
         WorkflowDefinition wf = WorkflowDefinition.builder()
                 .id("wf-1")
@@ -75,7 +127,7 @@ class IntegrationInsightsServiceTest {
                 .useCaseTitle("Daily sync")
                 .integrationId("int-1")
                 .build();
-        when(workflowDefinitionRepository.findByIntegrationId("int-1")).thenReturn(List.of(wf));
+        when(workflowDefinitionRepository.findByIntegrationIdAndOrganizationId("int-1", ORG_ID)).thenReturn(List.of(wf));
 
         when(workflowExecutionRepository.countByWorkflowDefinitionIdInAndTargetTaskIdIsNull(List.of("wf-1")))
                 .thenReturn(10L);
@@ -117,9 +169,9 @@ class IntegrationInsightsServiceTest {
 
     @Test
     void getInsights_noRuns_lastRunAtIsNull() {
-        when(integrationRepository.findById("int-1")).thenReturn(Optional.of(new IntegrationEntity()));
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
         WorkflowDefinition wf = WorkflowDefinition.builder().id("wf-1").name("Empty").integrationId("int-1").build();
-        when(workflowDefinitionRepository.findByIntegrationId("int-1")).thenReturn(List.of(wf));
+        when(workflowDefinitionRepository.findByIntegrationIdAndOrganizationId("int-1", ORG_ID)).thenReturn(List.of(wf));
         when(workflowExecutionRepository.countByWorkflowDefinitionIdInAndTargetTaskIdIsNull(List.of("wf-1")))
                 .thenReturn(0L);
         when(workflowExecutionRepository.countByWorkflowDefinitionIdInAndTargetTaskIdIsNullAndStatus(
@@ -144,16 +196,16 @@ class IntegrationInsightsServiceTest {
 
     @Test
     void getUseCaseInsights_workflowNotOnIntegration_throws() {
-        when(integrationRepository.findById("int-1")).thenReturn(Optional.of(new IntegrationEntity()));
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
         WorkflowDefinition wf = WorkflowDefinition.builder().id("wf-1").integrationId("other-int").build();
-        when(workflowDefinitionRepository.findById("wf-1")).thenReturn(Optional.of(wf));
+        when(workflowDefinitionRepository.findByIdAndOrganizationId("wf-1", ORG_ID)).thenReturn(Optional.of(wf));
 
         assertThrows(IllegalArgumentException.class, () -> service.getUseCaseInsights("int-1", "wf-1"));
     }
 
     @Test
     void getUseCaseInsights_returnsMetricsAndRecentExecutions() {
-        when(integrationRepository.findById("int-1")).thenReturn(Optional.of(new IntegrationEntity()));
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
         WorkflowDefinition wf = WorkflowDefinition.builder()
                 .id("wf-1")
                 .name("Sync")
@@ -161,7 +213,7 @@ class IntegrationInsightsServiceTest {
                 .useCaseDescription("Desc")
                 .integrationId("int-1")
                 .build();
-        when(workflowDefinitionRepository.findById("wf-1")).thenReturn(Optional.of(wf));
+        when(workflowDefinitionRepository.findByIdAndOrganizationId("wf-1", ORG_ID)).thenReturn(Optional.of(wf));
 
         when(workflowExecutionRepository.countByWorkflowDefinitionIdAndTargetTaskIdIsNull("wf-1")).thenReturn(3L);
         when(workflowExecutionRepository.countByWorkflowDefinitionIdAndTargetTaskIdIsNullAndStatus(

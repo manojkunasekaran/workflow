@@ -9,6 +9,8 @@ import com.app.common.entity.WorkflowDefinition;
 public interface WorkflowDefinitionRepository extends MongoRepository<WorkflowDefinition, String> {
     java.util.List<WorkflowDefinition> findByIntegrationId(String integrationId);
 
+    java.util.List<WorkflowDefinition> findByIntegrationIdAndOrganizationId(String integrationId, String organizationId);
+
     java.util.List<WorkflowDefinition> findByOrganizationId(String organizationId);
 
     long countByOrganizationId(String organizationId);

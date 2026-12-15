@@ -5,7 +5,6 @@ import com.app.api.dto.ConnectorTestResult;
 import com.app.api.service.ConnectorTestService;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.connector.ConnectorManifest;
-import com.app.common.connector.ConnectorScope;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.persistence.connector.ConnectorRegistry;
 import lombok.RequiredArgsConstructor;
@@ -34,39 +33,31 @@ public class ConnectorController {
                 .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
     }
 
+    /**
+     * Creates an organization connector. The id and ownership fields in the body are ignored; the
+     * registry assigns a new id and the caller's organization (C-1).
+     */
     @PostMapping
     public ConnectorManifest create(@RequestBody ConnectorManifest manifest) {
-        String organizationId = organizationAccess.requireOrganizationId();
-        manifest.setScope(ConnectorScope.ORGANIZATION);
-        manifest.setOrganizationId(organizationId);
-        return connectorRegistry.save(manifest);
+        return connectorRegistry.createOrganizationConnector(manifest, organizationAccess.requireOrganizationId());
     }
 
+    /**
+     * Updates the caller organization's own connector. SYSTEM connectors and other organizations'
+     * connectors are not found for this organization, so they cannot be modified (C-1).
+     */
     @PutMapping("/{connectorId}")
     public ConnectorManifest update(@PathVariable String connectorId, @RequestBody ConnectorManifest manifest) {
-        ConnectorManifest existing = get(connectorId);
-        String organizationId = organizationAccess.requireOrganizationId();
-        if (existing.getScope() != ConnectorScope.ORGANIZATION
-                || !organizationId.equals(existing.getOrganizationId())) {
-            throw new IllegalArgumentException(
-                    "Cannot modify system connectors or connectors from another organization");
-        }
-        manifest.setId(existing.getId());
         manifest.setConnectorId(connectorId);
-        manifest.setScope(ConnectorScope.ORGANIZATION);
-        manifest.setOrganizationId(organizationId);
-        return connectorRegistry.save(manifest);
+        return connectorRegistry.updateOrganizationConnector(
+                connectorId, manifest, organizationAccess.requireOrganizationId());
     }
 
     @DeleteMapping("/{connectorId}")
     public void delete(@PathVariable String connectorId) {
-        ConnectorManifest existing = get(connectorId);
-        String organizationId = organizationAccess.requireOrganizationId();
-        if (existing.getScope() != ConnectorScope.ORGANIZATION
-                || !organizationId.equals(existing.getOrganizationId())) {
-            throw new IllegalArgumentException(
-                    "Cannot delete system connectors or connectors from another organization");
-        }
+        ConnectorManifest existing = connectorRegistry
+                .findOrganizationConnector(connectorId, organizationAccess.requireOrganizationId())
+                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
         connectorRegistry.delete(existing.getId());
     }
 

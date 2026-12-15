@@ -12,6 +12,7 @@ import com.app.persistence.entity.IntegrationEntity;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
+import com.app.api.service.organization.OrganizationAccess;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -28,13 +29,15 @@ public class IntegrationInsightsService {
     private final IntegrationRepository integrationRepository;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
     private final WorkflowExecutionRepository workflowExecutionRepository;
+    private final OrganizationAccess organizationAccess;
 
     public IntegrationInsightsResponse getInsights(String integrationId) {
-        integrationRepository.findById(integrationId)
+        String organizationId = organizationAccess.requireOrganizationId();
+        integrationRepository.findByIdAndOrganizationId(integrationId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
 
         List<WorkflowDefinition> useCaseDefinitions =
-                workflowDefinitionRepository.findByIntegrationId(integrationId);
+                workflowDefinitionRepository.findByIntegrationIdAndOrganizationId(integrationId, organizationId);
 
         if (useCaseDefinitions.isEmpty()) {
             return IntegrationInsightsResponse.builder()
@@ -86,10 +89,12 @@ public class IntegrationInsightsService {
     }
 
     public UseCaseInsightsResponse getUseCaseInsights(String integrationId, String workflowDefinitionId) {
-        integrationRepository.findById(integrationId)
+        String organizationId = organizationAccess.requireOrganizationId();
+        integrationRepository.findByIdAndOrganizationId(integrationId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
 
-        WorkflowDefinition definition = workflowDefinitionRepository.findById(workflowDefinitionId)
+        WorkflowDefinition definition = workflowDefinitionRepository
+                .findByIdAndOrganizationId(workflowDefinitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("Workflow", workflowDefinitionId));
 
         if (!integrationId.equals(definition.getIntegrationId())) {

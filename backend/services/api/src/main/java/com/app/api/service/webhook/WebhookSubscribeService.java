@@ -94,7 +94,7 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
                 && !registration.getExternalSubscriptionId().isBlank()) {
             PollHttpConfig rendered = renderUnsubscribeHttp(
                     registration, webhook, registration.getExternalSubscriptionId());
-            PollHttpResult result = httpExecutor.execute(rendered);
+            PollHttpResult result = httpExecutor.execute(rendered, definition.getOrganizationId());
             boolean success = result.isSuccess();
             writeLifecycleLog(
                     registration,
@@ -124,7 +124,7 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
         WebhookConfig webhook = definition.getTrigger().getWebhook();
         Map<String, String> templateValues = buildTemplateValues(registration, webhook, null);
         PollHttpConfig rendered = SubscribeTemplateRenderer.render(webhook.getSubscribeHttp(), templateValues);
-        PollHttpResult result = httpExecutor.execute(rendered);
+        PollHttpResult result = httpExecutor.execute(rendered, definition.getOrganizationId());
 
         String extractedId = null;
         String error = null;
@@ -189,7 +189,7 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
             String fingerprint) {
         Map<String, String> templateValues = buildTemplateValues(registration, subscribe, null);
         PollHttpConfig rendered = SubscribeTemplateRenderer.render(subscribe.getSubscribeHttp(), templateValues);
-        PollHttpResult result = httpExecutor.execute(rendered);
+        PollHttpResult result = httpExecutor.execute(rendered, definition.getOrganizationId());
 
         if (!result.isSuccess()) {
             recordSubscribeFailure(registration, resolveError(result));
@@ -238,7 +238,7 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
             WebhookConfig subscribe) {
         String subscriptionId = registration.getExternalSubscriptionId();
         PollHttpConfig rendered = renderUnsubscribeHttp(registration, subscribe, subscriptionId);
-        PollHttpResult result = httpExecutor.execute(rendered);
+        PollHttpResult result = httpExecutor.execute(rendered, definition.getOrganizationId());
         boolean success = result.isSuccess();
         writeLifecycleLog(
                 registration,

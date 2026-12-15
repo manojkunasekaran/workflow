@@ -5,6 +5,7 @@ import com.app.common.connector.ConnectorTrigger;
 import com.app.common.connector.ConnectorTriggerType;
 import com.app.common.connector.ConnectorManifest;
 import com.app.common.connector.ConnectorScope;
+import com.app.common.exception.ResourceNotFoundException;
 import com.app.persistence.entity.ConnectorManifestEntity;
 import com.app.persistence.repository.ConnectorManifestRepository;
 import lombok.RequiredArgsConstructor;
@@ -131,6 +132,43 @@ public class ConnectorRegistry {
                         "Action '" + actionId + "' not found in connector '" + connectorId + "'"));
     }
     
+    /**
+     * The organization's own connector with this connectorId, regardless of enabled state.
+     * SYSTEM connectors are never returned.
+     */
+    public Optional<ConnectorManifest> findOrganizationConnector(String connectorId, String organizationId) {
+        return repository.findByConnectorIdAndScopeAndOrganizationId(connectorId, ConnectorScope.ORGANIZATION, organizationId)
+                .map(this::mapToDomain);
+    }
+
+    /**
+     * Creates an organization connector. Any id supplied by the client is ignored: the store always
+     * assigns a new id, so a create can never overwrite an existing row (C-1).
+     */
+    public ConnectorManifest createOrganizationConnector(ConnectorManifest manifest, String organizationId) {
+        if (repository.findByConnectorIdAndScopeAndOrganizationId(
+                manifest.getConnectorId(), ConnectorScope.ORGANIZATION, organizationId).isPresent()) {
+            throw new IllegalArgumentException("Connector already exists in this organization: " + manifest.getConnectorId());
+        }
+        ConnectorManifestEntity entity = new ConnectorManifestEntity();
+        entity.setScope(ConnectorScope.ORGANIZATION);
+        entity.setOrganizationId(organizationId);
+        copyContentFields(entity, manifest);
+        return mapToDomain(repository.save(entity));
+    }
+
+    /**
+     * Updates the organization's own connector. The row must belong to the organization and must be
+     * an ORGANIZATION-scoped row; otherwise the connector is reported as not found (C-1).
+     */
+    public ConnectorManifest updateOrganizationConnector(String connectorId, ConnectorManifest manifest, String organizationId) {
+        ConnectorManifestEntity entity = repository
+                .findByConnectorIdAndScopeAndOrganizationId(connectorId, ConnectorScope.ORGANIZATION, organizationId)
+                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
+        copyContentFields(entity, manifest);
+        return mapToDomain(repository.save(entity));
+    }
+
     public ConnectorManifest save(ConnectorManifest manifest) {
         ConnectorManifestEntity entity;
         if (StringUtils.hasText(manifest.getId())) {
@@ -141,7 +179,15 @@ public class ConnectorRegistry {
             entity.setScope(manifest.getScope() != null ? manifest.getScope() : ConnectorScope.ORGANIZATION);
             entity.setOrganizationId(manifest.getOrganizationId());
         }
-        
+
+        copyContentFields(entity, manifest);
+
+        ConnectorManifestEntity saved = repository.save(entity);
+        return mapToDomain(saved);
+    }
+
+    /** Copies the editable manifest content. Ownership (scope, organizationId, id) is never copied here. */
+    private void copyContentFields(ConnectorManifestEntity entity, ConnectorManifest manifest) {
         entity.setConnectorId(manifest.getConnectorId());
         entity.setDisplayName(manifest.getDisplayName());
         entity.setIcon(manifest.getIcon());
@@ -157,11 +203,8 @@ public class ConnectorRegistry {
         entity.setActions(manifest.getActions());
         entity.setTriggers(manifest.getTriggers());
         entity.setEnabled(manifest.isEnabled());
-
-        ConnectorManifestEntity saved = repository.save(entity);
-        return mapToDomain(saved);
     }
-    
+
     public void delete(String id) {
         repository.deleteById(id);
     }

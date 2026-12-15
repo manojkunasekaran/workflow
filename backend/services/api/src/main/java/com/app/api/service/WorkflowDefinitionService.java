@@ -34,14 +34,13 @@ public class WorkflowDefinitionService {
     private final WebhookOpenModeGuard webhookOpenModeGuard;
 
     /**
-     * Create a new workflow with a stable id. Triggers are activated immediately on save.
+     * Create a new workflow. The id is always generated on the server: a client-supplied id is ignored,
+     * so a create can never upsert over an existing workflow (C-2). Triggers are activated on save.
      */
     @org.springframework.transaction.annotation.Transactional
     public WorkflowDefinition createWorkflowDefinition(@NonNull WorkflowDefinition definition) {
         validator.validate(definition);
-        if (definition.getId() == null) {
-            definition.setId(UUID.randomUUID().toString());
-        }
+        definition.setId(UUID.randomUUID().toString());
         definition.setOrganizationId(organizationAccess.requireOrganizationId());
         webhookOpenModeGuard.apply(definition.getOrganizationId(), null, definition.getTrigger());
         WorkflowDefinition saved = repository.save(definition);
@@ -74,6 +73,7 @@ public class WorkflowDefinitionService {
     /**
      * Activates runtime triggers after persist. On create, removes the definition if sync fails so
      * clients do not see "save failed" while orphaned rows remain (e.g. encryption misconfiguration).
+     * The rollback only deletes a record in the caller's organization (C-2).
      */
     private void syncTriggersAfterSave(WorkflowDefinition saved, boolean isCreate) {
         try {
@@ -87,7 +87,8 @@ public class WorkflowDefinitionService {
                 } catch (RuntimeException deactivateEx) {
                     log.warn("Failed to deactivate triggers while rolling back workflow {}", saved.getId(), deactivateEx);
                 }
-                repository.deleteById(saved.getId());
+                repository.findByIdAndOrganizationId(saved.getId(), saved.getOrganizationId())
+                        .ifPresent(repository::delete);
             }
             throw ex;
         }

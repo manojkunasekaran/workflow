@@ -55,4 +55,10 @@ public class OAuthState {
     private String customClientSecret;
     private String customScopes;
     private String allowedDomains;
+
+    /**
+     * PKCE code_verifier (RFC 7636), encrypted at rest. Sent on the token exchange so that an
+     * intercepted authorization code cannot be redeemed by another client.
+     */
+    private String encryptedPkceVerifier;
 }

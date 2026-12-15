@@ -34,17 +34,26 @@ public class CredentialAuthResolver {
     private static final long REFRESH_WINDOW_SECONDS = 300L;
 
     private final IntegrationCredentialRepository credentialRepository;
+    private final CredentialLookup credentialLookup;
     private final ConnectorRegistry connectorRegistry;
     private final EncryptionService encryptionService;
     private final RestTemplate restTemplate;
     private final ConnectorOAuthPlatformService platformOAuthService;
 
-    public void applyAuth(String credentialId, HttpHeaders headers) {
+    /**
+     * Applies the auth of a credential referenced by id.
+     *
+     * @param credentialId   the credential id from the trigger or request configuration
+     * @param organizationId the organization that owns the trigger or execution; a credential of any other
+     *                       organization resolves as not found
+     * @param headers        request headers to decorate
+     */
+    public void applyAuth(String credentialId, String organizationId, HttpHeaders headers) {
         if (credentialId == null || credentialId.isBlank()) {
             return;
         }
 
-        IntegrationCredential credential = credentialRepository.findById(credentialId)
+        IntegrationCredential credential = credentialLookup.findUsable(credentialId, organizationId)
                 .orElseThrow(() -> new IllegalArgumentException("Credential not found: " + credentialId));
 
         Map<String, String> creds = decryptCredentials(credential);
@@ -83,7 +92,8 @@ public class CredentialAuthResolver {
             return;
         }
 
-        connectorRegistry.findById(credential.getConnectorId(), credential.getOrganizationId())
+        // The refresh token is sent only to the platform-curated token endpoint, never to an org override.
+        connectorRegistry.findById(credential.getConnectorId())
                 .ifPresent(manifest -> refreshOAuthToken(credential, creds, manifest));
     }
 
