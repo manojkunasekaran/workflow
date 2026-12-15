@@ -51,7 +51,7 @@ public class RateLimitProperties {
                 List.of("/auth/demo/sign-in", "/auth/sign-in", "/auth/callback"),
                 RateLimitKeyType.CLIENT_IP, 10, 10, Duration.ofMinutes(1)));
         rules.add(new RateLimitRule("webhook",
-                List.of("/webhook-events/**", "/webhooks/**"),
+                List.of("/webhook-events/**"),
                 RateLimitKeyType.CLIENT_IP_AND_RESOURCE, 240, 120, Duration.ofMinutes(1)));
         rules.add(new RateLimitRule("api",
                 List.of("/**"),

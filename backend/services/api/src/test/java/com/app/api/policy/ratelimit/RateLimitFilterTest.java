@@ -107,7 +107,7 @@ class RateLimitFilterTest {
     @Test
     void ipGlobalIsConsumedBeforeThePathPolicy() throws Exception {
         StubLimiter limiter = new StubLimiter(RateLimitDecision.permit());
-        MockHttpServletRequest request = request("POST", "/webhooks/abc/x");
+        MockHttpServletRequest request = request("POST", "/webhook-events/abc/x");
         request.addHeader("X-Real-IP", "203.0.113.9");
 
         filter(limiter).doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
@@ -199,7 +199,7 @@ class RateLimitFilterTest {
     @Test
     void webhookKeyIsClientIpPlusResourceSegment() throws Exception {
         StubLimiter limiter = new StubLimiter(RateLimitDecision.permit());
-        MockHttpServletRequest request = request("POST", "/webhooks/abc/x");
+        MockHttpServletRequest request = request("POST", "/webhook-events/abc/x");
         request.addHeader("X-Real-IP", "203.0.113.9");
 
         filter(limiter).doFilter(request, new MockHttpServletResponse(), new MockFilterChain());
@@ -254,12 +254,12 @@ class RateLimitFilterTest {
         RateLimitFilter filter = filter(properties, limiter);
 
         for (int i = 0; i < 3; i++) {
-            MockHttpServletRequest request = request("POST", "/webhooks/id-" + i + "/x");
+            MockHttpServletRequest request = request("POST", "/webhook-events/id-" + i + "/x");
             request.addHeader("X-Real-IP", "203.0.113.9");
             assertEquals(200, send(filter, request).getStatus(), "request " + (i + 1) + " is within the ceiling");
         }
 
-        MockHttpServletRequest fourth = request("POST", "/webhooks/id-4/x");
+        MockHttpServletRequest fourth = request("POST", "/webhook-events/id-4/x");
         fourth.addHeader("X-Real-IP", "203.0.113.9");
         assertEquals(429, send(filter, fourth).getStatus());
     }
@@ -277,7 +277,7 @@ class RateLimitFilterTest {
 
     @Test
     void resourceSegmentReturnsTheFirstSegmentAfterThePolicyPrefix() {
-        assertEquals("abc", RateLimitFilter.resourceSegment("/webhooks/abc/x"));
+        assertEquals("abc", RateLimitFilter.resourceSegment("/webhook-events/abc/x"));
         assertEquals("", RateLimitFilter.resourceSegment("/webhooks"));
     }
 

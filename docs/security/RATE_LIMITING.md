@@ -40,3 +40,12 @@ their address and defeat the per-IP limits.
 For several instances, add a `RateLimiter` backed by a Bucket4j Redis proxy manager (version pinned after an advisory
 check) in `RateLimitConfig`; the filter and resolver do not change. `LoginAttemptTracker` needs the same swap.
 Per-organization limits go in a `RateLimitPolicyResolver` that falls back to `PropertiesRateLimitPolicyResolver`.
+
+## Client IP trust (M-3)
+
+`ClientIpResolver` takes the client address from `X-Real-IP` (`workflow.ratelimit.client-ip-header`) without checking
+who sent it. This is safe only because Nginx overwrites `X-Real-IP` with `$remote_addr` on every request and the API
+port is never published. The production compose template publishes only Nginx, and the dev compose binds the API to
+127.0.0.1. Do not publish port 8080 or put any other proxy in front of the API without reviewing this header. If the
+API ever becomes directly reachable, clients can spoof their address and bypass the per-IP limits. The long-term fix
+is Spring's `server.forward-headers-strategy` with a trusted-proxy list.

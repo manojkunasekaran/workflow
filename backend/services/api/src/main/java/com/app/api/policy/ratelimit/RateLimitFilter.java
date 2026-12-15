@@ -100,7 +100,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
     }
 
-    /** First path segment after the policy prefix, e.g. {@code /webhooks/abc/x} gives {@code abc}. */
+    /** First path segment after the policy prefix, e.g. {@code /webhook-events/abc/x} gives {@code abc}. */
     static String resourceSegment(String path) {
         String[] parts = path.split("/");
         // parts[0] is empty (leading slash), parts[1] the prefix, parts[2] the resource.

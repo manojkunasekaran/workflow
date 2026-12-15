@@ -29,8 +29,8 @@ addresses, a legacy path that skipped verification, oversized bodies, silently o
 `webhooks.allowOpenWebhooks`=false.
 
 ## Open items
-- Tokens sit in the URL path: redact the `/webhook-events/` segment in nginx access logs.
-- `RateLimitProperties` still lists `/webhooks/**` (policy package, not changed here).
+- Done (WP4/WP10): nginx access logs redact the `/webhook-events/` token segment (`redacted_main` format). Its error log is not redacted.
+- Done: `RateLimitProperties` no longer lists the deleted `/webhooks/**` route.
 
 ## Tests
 Backend: `WebhookEventVerifierTest`, `WebhookInboundResolverTest`, `WebhookOpenModeGuardTest`,

@@ -315,6 +315,10 @@ public class ConnectorOAuthController {
         credential.setId(UUID.randomUUID().toString());
         credential.setOrganizationId(oauthState.getOrganizationId());
         credential.setConnectorId(manifest.getConnectorId());
+        // The connection belongs to the member who started it. The callback has no caller context, so the owner
+        // comes from the state, which is bound to that user's session.
+        credential.setCredentialScope(com.app.common.entity.CredentialScope.PERSONAL);
+        credential.setUserId(oauthState.getInitiatingUserId());
         credential.setName(manifest.getDisplayName() + " OAuth2");
         credential.setType("OAUTH2");
         credential.setTokenType("oauth2");

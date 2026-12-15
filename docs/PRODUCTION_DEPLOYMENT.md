@@ -302,7 +302,14 @@ REDIS_HOST=redis
 
 # gRPC
 GRPC_CLIENT_CORE_SERVICE_ADDRESS=static://core:9090
+
+# Auth cookies. Keep false while the site is served over plain HTTP (the default Nginx setup in this guide).
+# With true, browsers drop the sign-in cookie over HTTP and nobody can sign in.
+WORKFLOW_COOKIE_SECURE=false
 ```
+
+> **Important**: `WORKFLOW_COOKIE_SECURE` must be `false` until HTTPS is enabled (section 6.3). Set it to `true`
+> and restart the API once the site is served over HTTPS. Leaving it `true` over HTTP breaks sign-in.
 
 > **Security**: Set restrictive permissions on this file:
 > ```bash
@@ -667,7 +674,10 @@ For production, you should serve traffic over HTTPS. The simplest approach is to
    }
    ```
 
-4. Mount the certificate directory into the Nginx container:
+4. Once HTTPS works, set `WORKFLOW_COOKIE_SECURE=true` in `~/workflow-app/.env` and restart the API, so the
+   session cookie is sent only over TLS. Keep `WORKFLOW_COOKIE_SECURE=false` until this step is done.
+
+5. Mount the certificate directory into the Nginx container:
    ```yaml
    nginx:
      volumes:
