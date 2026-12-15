@@ -8,15 +8,19 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.util.Collections;
 
 @RequiredArgsConstructor
 public class McpServerAuthFilter extends OncePerRequestFilter {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final McpSettingsService mcpSettingsService;
     private final McpAuditService mcpAuditService;
@@ -57,7 +61,7 @@ public class McpServerAuthFilter extends OncePerRequestFilter {
             mcpAuditService.logAuthFailure(endpoint, ex.getMessage(), start);
             response.setStatus(ex.getStatus().value());
             response.setContentType("application/json");
-            response.getWriter().write("{\"message\":\"" + escapeJson(ex.getMessage()) + "\"}");
+            response.getWriter().write(JSON.writeValueAsString(Collections.singletonMap("message", ex.getMessage())));
         }
     }
 
@@ -72,7 +76,4 @@ public class McpServerAuthFilter extends OncePerRequestFilter {
         return token.isEmpty() ? null : token;
     }
 
-    private String escapeJson(String value) {
-        return value.replace("\\", "\\\\").replace("\"", "\\\"");
-    }
 }

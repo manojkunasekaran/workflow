@@ -10,7 +10,12 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # Images are only built and pushed when the test suites pass.
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read

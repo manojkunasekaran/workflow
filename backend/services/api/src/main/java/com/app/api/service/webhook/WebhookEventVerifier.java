@@ -1,6 +1,8 @@
 package com.app.api.service.webhook;
 
+import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.exception.WebhookInboundException;
+import com.app.api.service.settings.OrgWebhookSettingsService;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.model.trigger.WebhookInboundConfig;
 import com.app.common.model.trigger.WebhookVerificationMode;
@@ -14,70 +16,108 @@ import org.springframework.stereotype.Component;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.Locale;
 
 /**
- * Verifies inbound webhook authenticity using configured strategies.
+ * Verifies inbound webhook requests for every entry point, using the configured mode.
+ *
+ * <p>All failures raise a {@link WebhookInboundException} with a generic message. The controller
+ * records each one through the same verification-failure path.
+ *
+ * <p>HMAC: the signature is {@code HMAC-SHA256(secret, body)} in hex. With a timestamp header
+ * configured, it is {@code HMAC-SHA256(secret, timestamp + "." + body)} and the timestamp must be
+ * within {@code workflow.api.webhook.replay-tolerance-seconds} of the server clock.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class WebhookEventVerifier {
 
+    static final String VERIFICATION_FAILED = "Webhook verification failed";
+    static final String PAYLOAD_TOO_LARGE = "Webhook payload too large";
+
+    private static final String HMAC_PREFIX = "sha256=";
+
     private final EncryptionService encryptionService;
+    private final OrgWebhookSettingsService orgWebhookSettingsService;
+    private final WorkflowApiProperties apiProperties;
+
+    /**
+     * Reads the raw request body, refusing bodies larger than {@code workflow.api.webhook.max-body-bytes}.
+     * The read is bounded, so an oversized body is never buffered in full.
+     */
+    public byte[] readBody(HttpServletRequest request) {
+        long maxBytes = apiProperties.getWebhook().getMaxBodyBytes();
+        if (request.getContentLengthLong() > maxBytes) {
+            throw new WebhookInboundException(HttpStatus.PAYLOAD_TOO_LARGE, PAYLOAD_TOO_LARGE);
+        }
+        int limit = (int) Math.min(maxBytes, Integer.MAX_VALUE - 8L) + 1;
+        try (InputStream in = request.getInputStream()) {
+            byte[] body = in.readNBytes(limit);
+            if (body.length > maxBytes) {
+                throw new WebhookInboundException(HttpStatus.PAYLOAD_TOO_LARGE, PAYLOAD_TOO_LARGE);
+            }
+            return body;
+        } catch (IOException ex) {
+            throw new WebhookInboundException(HttpStatus.BAD_REQUEST, "Webhook body could not be read");
+        }
+    }
 
     public void verifyPost(
             HttpServletRequest request,
             byte[] rawBody,
-            TriggerRegistration registration,
-            WebhookInboundConfig inbound) {
-        WebhookVerificationMode mode = resolveMode(inbound);
+            WebhookInboundResolver.ResolvedWebhookInbound resolved) {
+        TriggerRegistration registration = resolved.getRegistration();
+        WebhookInboundConfig inbound = resolved.getInbound();
+        WebhookVerificationMode mode = inbound.effectiveVerificationMode();
+        byte[] body = rawBody != null ? rawBody : new byte[0];
+
         if (mode == WebhookVerificationMode.NONE) {
-            log.warn(
-                    "Webhook workflow {} accepts unverified POST events (verificationMode=NONE)",
-                    registration.getWorkflowDefinitionId());
+            verifyOpenDelivery(resolved);
             return;
         }
         if (mode == WebhookVerificationMode.CHALLENGE) {
-            throw new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed");
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
 
         String secret = resolveSecret(registration, inbound);
         if (secret == null || secret.isBlank()) {
-            throw new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed");
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
 
         String headerName = inbound.getHeaderName();
         if (headerName == null || headerName.isBlank()) {
-            throw new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed");
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
 
         String headerValue = request.getHeader(headerName);
         if (headerValue == null || headerValue.isBlank()) {
-            throw new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed");
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
 
         if (mode == WebhookVerificationMode.HEADER_SECRET) {
             if (!constantTimeEquals(headerValue, secret)) {
-                throw new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed");
+                throw verificationFailed(HttpStatus.UNAUTHORIZED);
             }
             return;
         }
 
         if (mode == WebhookVerificationMode.HMAC_SHA256) {
-            byte[] body = rawBody != null ? rawBody : new byte[0];
-            String expected = computeHmacSha256Hex(body, secret);
+            byte[] signedPayload = buildSignedPayload(request, body, inbound);
+            String expected = computeHmacSha256Hex(signedPayload, secret);
             if (!matchesHmacHeader(headerValue, expected)) {
-                throw new WebhookInboundException(HttpStatus.FORBIDDEN, "Webhook verification failed");
+                throw verificationFailed(HttpStatus.FORBIDDEN);
             }
         }
     }
 
     public ResponseEntity<String> handleChallengeGet(HttpServletRequest request, WebhookInboundConfig inbound) {
-        WebhookVerificationMode mode = resolveMode(inbound);
-        if (mode != WebhookVerificationMode.CHALLENGE) {
+        if (inbound.effectiveVerificationMode() != WebhookVerificationMode.CHALLENGE) {
             throw new WebhookInboundException(HttpStatus.METHOD_NOT_ALLOWED, "GET is not supported for this webhook");
         }
 
@@ -106,15 +146,60 @@ public class WebhookEventVerifier {
                 .body(json);
     }
 
-    private WebhookVerificationMode resolveMode(WebhookInboundConfig inbound) {
-        if (inbound == null || inbound.getVerificationMode() == null) {
-            return WebhookVerificationMode.NONE;
+    /**
+     * Open delivery is accepted only when the organization allows it AND the workflow records who
+     * accepted it. Otherwise it fails closed, so turning the org setting off stops open webhooks at once.
+     */
+    private void verifyOpenDelivery(WebhookInboundResolver.ResolvedWebhookInbound resolved) {
+        WebhookInboundConfig inbound = resolved.getInbound();
+        if (inbound.getOpenAcceptedAt() == null || inbound.getOpenAcceptedBy() == null) {
+            throw verificationFailed(HttpStatus.FORBIDDEN);
         }
-        return inbound.getVerificationMode();
+        String organizationId = resolved.getDefinition().getOrganizationId();
+        if (!orgWebhookSettingsService.isOpenWebhooksAllowed(organizationId)) {
+            throw verificationFailed(HttpStatus.FORBIDDEN);
+        }
+        log.warn(
+                "Accepting unverified webhook event (open delivery): workflowId={}",
+                resolved.getRegistration().getWorkflowDefinitionId());
+    }
+
+    private byte[] buildSignedPayload(HttpServletRequest request, byte[] body, WebhookInboundConfig inbound) {
+        String timestampHeader = inbound.getTimestampHeaderName();
+        if (timestampHeader == null || timestampHeader.isBlank()) {
+            return body;
+        }
+
+        String timestamp = request.getHeader(timestampHeader);
+        if (timestamp == null || timestamp.isBlank()) {
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
+        }
+        String trimmed = timestamp.trim();
+        long epochSeconds;
+        try {
+            epochSeconds = Long.parseLong(trimmed);
+        } catch (NumberFormatException ex) {
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
+        }
+        long skewSeconds = Math.abs(Instant.now().getEpochSecond() - epochSeconds);
+        if (skewSeconds > apiProperties.getWebhook().getReplayToleranceSeconds()) {
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
+        }
+
+        byte[] timestampBytes = trimmed.getBytes(StandardCharsets.UTF_8);
+        byte[] payload = new byte[timestampBytes.length + 1 + body.length];
+        System.arraycopy(timestampBytes, 0, payload, 0, timestampBytes.length);
+        payload[timestampBytes.length] = '.';
+        System.arraycopy(body, 0, payload, timestampBytes.length + 1, body.length);
+        return payload;
+    }
+
+    private WebhookInboundException verificationFailed(HttpStatus status) {
+        return new WebhookInboundException(status, VERIFICATION_FAILED);
     }
 
     private String resolveSecret(TriggerRegistration registration, WebhookInboundConfig inbound) {
-        if (inbound != null && inbound.getSecret() != null && !inbound.getSecret().isBlank()) {
+        if (inbound.getSecret() != null && !inbound.getSecret().isBlank()) {
             return inbound.getSecret();
         }
         if (registration.getSigningSecret() == null || registration.getSigningSecret().isBlank()) {
@@ -125,17 +210,17 @@ public class WebhookEventVerifier {
 
     private boolean matchesHmacHeader(String headerValue, String expectedHex) {
         String normalizedHeader = headerValue.trim();
-        if (normalizedHeader.toLowerCase(Locale.ROOT).startsWith("sha256=")) {
-            normalizedHeader = normalizedHeader.substring("sha256=".length());
+        if (normalizedHeader.toLowerCase(Locale.ROOT).startsWith(HMAC_PREFIX)) {
+            normalizedHeader = normalizedHeader.substring(HMAC_PREFIX.length());
         }
         return constantTimeEquals(normalizedHeader.toLowerCase(Locale.ROOT), expectedHex.toLowerCase(Locale.ROOT));
     }
 
-    private String computeHmacSha256Hex(byte[] body, String secret) {
+    private String computeHmacSha256Hex(byte[] payload, String secret) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            byte[] hash = mac.doFinal(body);
+            byte[] hash = mac.doFinal(payload);
             StringBuilder hex = new StringBuilder(2 * hash.length);
             for (byte value : hash) {
                 String part = Integer.toHexString(0xff & value);
@@ -146,7 +231,7 @@ public class WebhookEventVerifier {
             }
             return hex.toString();
         } catch (Exception e) {
-            throw new WebhookInboundException(HttpStatus.UNAUTHORIZED, "Webhook verification failed");
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
     }
 

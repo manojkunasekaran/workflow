@@ -21,6 +21,7 @@ import {
 import { cn } from '@/lib/utils';
 import { AppearanceSettings } from '@/features/settings/components/AppearanceSettings';
 import { OrgBrandingSettings } from '@/features/settings/components/OrgBrandingSettings';
+import { OrgWebhookSettings } from '@/features/settings/components/OrgWebhookSettings';
 import { OrgMembersSettings } from '@/features/settings/components/OrgMembersSettings';
 import { isSignedIn, useAuthStore } from '@/auth/authStore';
 
@@ -285,6 +286,7 @@ export default function SettingsPage() {
                         {activeTab === 'branding' && (
                             <div className="rounded-xl border bg-card p-[var(--density-card-p)] animate-in fade-in slide-in-from-bottom-2 duration-300">
                                 <OrgBrandingSettings />
+                                <OrgWebhookSettings />
                             </div>
                         )}
 

@@ -32,6 +32,12 @@ public class OAuthState {
     private String organizationId;
 
     /**
+     * Hex id of the user who started the flow. The callback must present a session of the same user,
+     * otherwise an attacker could make a victim complete the attacker's authorization (login CSRF).
+     */
+    private String initiatingUserId;
+
+    /**
      * Optional — where the frontend should navigate after a successful OAuth
      * exchange (defaults to /credentials on the frontend).
      */
@@ -49,4 +55,10 @@ public class OAuthState {
     private String customClientSecret;
     private String customScopes;
     private String allowedDomains;
+
+    /**
+     * PKCE code_verifier (RFC 7636), encrypted at rest. Sent on the token exchange so that an
+     * intercepted authorization code cannot be redeemed by another client.
+     */
+    private String encryptedPkceVerifier;
 }

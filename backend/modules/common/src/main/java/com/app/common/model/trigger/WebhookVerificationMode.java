@@ -4,7 +4,10 @@ package com.app.common.model.trigger;
  * How inbound webhook events are authenticated before triggering a workflow.
  */
 public enum WebhookVerificationMode {
-    /** No verification — accept any request matching the callback token. */
+    /**
+     * No verification. Explicit opt-in: requires the organization setting allowOpenWebhooks and a
+     * recorded acceptance on the workflow. Still reachable only through the callback token.
+     */
     NONE,
     /** Shared secret sent in a named HTTP header. */
     HEADER_SECRET,

@@ -302,7 +302,14 @@ REDIS_HOST=redis
 
 # gRPC
 GRPC_CLIENT_CORE_SERVICE_ADDRESS=static://core:9090
+
+# Auth cookies. Keep false while the site is served over plain HTTP (the default Nginx setup in this guide).
+# With true, browsers drop the sign-in cookie over HTTP and nobody can sign in.
+WORKFLOW_COOKIE_SECURE=false
 ```
+
+> **Important**: `WORKFLOW_COOKIE_SECURE` must be `false` until HTTPS is enabled (section 6.3). Set it to `true`
+> and restart the API once the site is served over HTTPS. Leaving it `true` over HTTP breaks sign-in.
 
 > **Security**: Set restrictive permissions on this file:
 > ```bash
@@ -311,53 +318,20 @@ GRPC_CLIENT_CORE_SERVICE_ADDRESS=static://core:9090
 
 ### 3.5 Create the Nginx Configuration
 
+The Nginx gateway configuration lives in the repository at
+[`deploy/nginx/default.conf`](../deploy/nginx/default.conf). It is the single
+source of truth for the edge layer: request limits, per-IP rate limits, security
+headers, hidden actuator endpoints, static file serving and the API reverse proxy.
+
+Copy its contents to the VM:
+
 ```bash
 nano ~/workflow-app/config/nginx.conf
 ```
 
-Paste the following:
-
-```nginx
-server {
-    listen 80;
-    server_name _;
-
-    # ---- Frontend (React/Vite static build) -------------------------------
-    root /usr/share/nginx/html;
-    index index.html;
-
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-
-    # Cache hashed static assets aggressively
-    location ~* \.(?:js|css|png|jpg|jpeg|gif|svg|woff2?|ttf|eot|ico)$ {
-        try_files $uri =404;
-        expires 30d;
-        add_header Cache-Control "public, immutable";
-    }
-
-    # ---- API reverse proxy -------------------------------------------------
-    location /rest/ {
-        proxy_pass http://api:8080/rest/;
-        proxy_http_version 1.1;
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-
-        proxy_connect_timeout 60s;
-        proxy_send_timeout    60s;
-        proxy_read_timeout    60s;
-    }
-
-    client_max_body_size 20m;
-}
-```
+Tune the rate-limit values for your traffic before the first deployment. If Nginx
+sits behind another proxy or load balancer, configure Nginx's `realip` module
+first (see the comments in the file), otherwise every user shares one limit.
 
 ### 3.6 Create the Docker Compose File
 
@@ -374,12 +348,11 @@ services:
 
   rabbitmq:
     image: rabbitmq:3-management
-    ports:
-      - "5672:5672"
-      - "15672:15672"
+    # No host ports: the broker and its management UI are internal-only.
+    # Use `docker compose exec rabbitmq ...` or an SSH tunnel for admin access.
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?set RABBITMQ_USER in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:?set RABBITMQ_PASS in .env}
     restart: unless-stopped
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
@@ -434,9 +407,12 @@ services:
 
   core:
     image: ghcr.io/<github-username>/<repo-name>-core:latest
-    ports:
-      - "8081:8081"
-      - "9090:9090"
+    # No host ports: the core's gRPC (9090) and actuator (8081) endpoints are
+    # internal-only and unauthenticated. Only the API reaches them, over the
+    # Docker network.
+    expose:
+      - "8081"
+      - "9090"
     env_file:
       - .env
     environment:
@@ -458,8 +434,9 @@ services:
 
   api:
     image: ghcr.io/<github-username>/<repo-name>-api:latest
-    ports:
-      - "8080:8080"
+    # No host port: all public traffic enters through the Nginx gateway.
+    expose:
+      - "8080"
     env_file:
       - .env
     environment:
@@ -697,7 +674,10 @@ For production, you should serve traffic over HTTPS. The simplest approach is to
    }
    ```
 
-4. Mount the certificate directory into the Nginx container:
+4. Once HTTPS works, set `WORKFLOW_COOKIE_SECURE=true` in `~/workflow-app/.env` and restart the API, so the
+   session cookie is sent only over TLS. Keep `WORKFLOW_COOKIE_SECURE=false` until this step is done.
+
+5. Mount the certificate directory into the Nginx container:
    ```yaml
    nginx:
      volumes:

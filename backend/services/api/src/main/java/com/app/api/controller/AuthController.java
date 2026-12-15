@@ -18,7 +18,6 @@ import com.app.persistence.repository.OrganizationMembershipRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
-import org.bson.types.ObjectId;
 import org.springframework.core.env.Environment;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -54,12 +53,14 @@ public class AuthController {
     }
 
     @PostMapping("/demo/sign-in")
-    public AuthMeResponse demoSignIn(@RequestBody(required = false) DemoSignInRequest body, HttpServletResponse response) {
+    public AuthMeResponse demoSignIn(
+            @RequestBody(required = false) DemoSignInRequest body,
+            HttpServletRequest request,
+            HttpServletResponse response) {
         String role = (body != null && body.getRole() != null) ? body.getRole() : "admin";
         UserAccount user = resolveDemoUser(role);
         String activeOrgId = resolveInitialOrganizationId(user);
-        AuthSession session = authSessionService.createSession(user, activeOrgId);
-        authSessionService.writeSessionCookie(response, session.getId());
+        AuthSession session = authSessionService.startSession(request, response, user, activeOrgId);
         return userAuthService.buildMeResponse(user, session);
     }
 
@@ -87,18 +88,19 @@ public class AuthController {
         UserAccount user = userAuthService.upsertOAuthUser(
                 profile.getSub(),
                 profile.getEmail(),
+                profile.isEmailVerified(),
                 profile.getName(),
                 profile.getPictureUrl());
 
-        return completeSignIn(response, user);
+        return completeSignIn(request, response, user);
     }
 
     @GetMapping("/me")
     public AuthMeResponse me(HttpServletRequest request) {
-        ObjectId sessionId = authSessionService
-                .readSessionIdFromCookie(request)
+        String token = authSessionService
+                .readSessionTokenFromCookie(request)
                 .orElseThrow(() -> new com.app.common.exception.UnauthorizedException("Not signed in."));
-        AuthSession session = authSessionService.requireValidSession(sessionId);
+        AuthSession session = authSessionService.requireValidSession(token);
         UserAccount user = userAuthService.requireUser(session.getUserId());
         AuthContext.set(user.getId(), session.getId(), user.isPlatformAdmin());
         try {
@@ -110,7 +112,7 @@ public class AuthController {
 
     @PostMapping("/logout")
     public void logout(HttpServletRequest request, HttpServletResponse response) {
-        authSessionService.readSessionIdFromCookie(request).ifPresent(authSessionService::revokeSession);
+        authSessionService.readSessionTokenFromCookie(request).ifPresent(authSessionService::revokeSession);
         authSessionService.clearSessionCookie(response);
     }
 
@@ -122,14 +124,15 @@ public class AuthController {
         if (body.getOrganizationId() == null || body.getOrganizationId().isBlank()) {
             throw new ValidationException("organizationId is required.");
         }
-        ObjectId sessionId = authSessionService
-                .readSessionIdFromCookie(request)
+        String token = authSessionService
+                .readSessionTokenFromCookie(request)
                 .orElseThrow(() -> new com.app.common.exception.UnauthorizedException("Not signed in."));
-        AuthSession session = authSessionService.requireValidSession(sessionId);
+        AuthSession session = authSessionService.requireValidSession(token);
         UserAccount user = userAuthService.requireUser(session.getUserId());
         session = authSessionService.switchActiveOrganization(
                 session, user, body.getOrganizationId().trim(), user.isPlatformAdmin());
-        authSessionService.writeSessionCookie(response, session.getId());
+        // Same session, same raw token: refresh the cookie so the browser keeps the active settings.
+        authSessionService.writeSessionCookie(response, token);
         return userAuthService.buildMeResponse(user, session);
     }
 
@@ -156,10 +159,9 @@ public class AuthController {
         }
     }
 
-    private RedirectView completeSignIn(HttpServletResponse response, UserAccount user) {
+    private RedirectView completeSignIn(HttpServletRequest request, HttpServletResponse response, UserAccount user) {
         String activeOrgId = resolveInitialOrganizationId(user);
-        AuthSession session = authSessionService.createSession(user, activeOrgId);
-        authSessionService.writeSessionCookie(response, session.getId());
+        authSessionService.startSession(request, response, user, activeOrgId);
         return new RedirectView(getFrontendBaseUrl() + "/");
     }
 

@@ -1,6 +1,8 @@
 package com.app.api.service;
 
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.dto.ConnectorTestRequest;
+import com.app.api.service.auth.CredentialLookup;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.dto.ConnectorTestResult;
 import com.app.common.connector.ConnectorAction;
@@ -9,7 +11,7 @@ import com.app.common.connector.ConnectorManifest;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.crypto.util.EncryptionService;
-import com.app.persistence.repository.IntegrationCredentialRepository;
+import com.app.common.net.OutboundUrlGuard;
 import com.app.persistence.connector.ConnectorRegistry;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -50,14 +52,15 @@ public class ConnectorTestService {
 
     private final ConnectorRegistry connectorRegistry;
     private final OrganizationAccess organizationAccess;
-    private final IntegrationCredentialRepository credentialRepository;
+    private final CredentialLookup credentialLookup;
     private final EncryptionService encryptionService;
     private final RestTemplate restTemplate;
     private final ObjectMapper objectMapper;
+    private final WorkflowSecurityProperties securityProperties;
 
     public ConnectorTestResult testAction(String connectorId, ConnectorTestRequest request) {
-        ConnectorManifest manifest = connectorRegistry.findById(
-                        connectorId, organizationAccess.requireOrganizationId())
+        String organizationId = organizationAccess.requireOrganizationId();
+        ConnectorManifest manifest = connectorRegistry.findById(connectorId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));
 
         ConnectorAction action = manifest.getActions().stream()
@@ -78,13 +81,14 @@ public class ConnectorTestService {
             }
         }
 
-        String url = manifest.getBaseUrl() + path;
+        String url = baseUrlFor(connectorId, manifest) + path;
+        OutboundUrlGuard.requireAllowed(url, securityProperties.isAllowPrivateOutbound());
         HttpHeaders headers = new HttpHeaders();
 
         if (action.getFixedHeaders() != null) {
             action.getFixedHeaders().forEach(headers::add);
         }
-        applyAuth(manifest, request.getCredentialId(), headers);
+        applyAuth(manifest, request.getCredentialId(), organizationId, headers);
 
         Map<String, Object> body = buildBody(action, inputs);
         HttpEntity<Object> requestEntity = new HttpEntity<>(body, headers);
@@ -133,13 +137,28 @@ public class ConnectorTestService {
 
     // ─── Auth ──────────────────────────────────────────────────────────────────
 
-    private void applyAuth(ConnectorManifest manifest, String credentialId, HttpHeaders headers) {
+    /**
+     * Credentials are sent only to the base URL of the platform connector with the same id. An organization
+     * may override a connector's actions, but not the host that receives its tokens.
+     */
+    private String baseUrlFor(String connectorId, ConnectorManifest manifest) {
+        if (manifest.getAuthType() == ConnectorAuthType.NONE) {
+            return manifest.getBaseUrl();
+        }
+        return connectorRegistry.findById(connectorId)
+                .map(ConnectorManifest::getBaseUrl)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Credentials can only be used with a platform connector."));
+    }
+
+    private void applyAuth(ConnectorManifest manifest, String credentialId, String organizationId, HttpHeaders headers) {
         if (manifest.getAuthType() == ConnectorAuthType.NONE) return;
         if (credentialId == null || credentialId.isBlank()) {
             throw new IllegalArgumentException("A credential is required to test this connector.");
         }
 
-        IntegrationCredential credential = credentialRepository.findById(credentialId)
+        // Another organization's credential id resolves as not found.
+        IntegrationCredential credential = credentialLookup.findUsable(credentialId, organizationId)
                 .orElseThrow(() -> new IllegalArgumentException("Credential not found: " + credentialId));
 
         Map<String, String> creds = credential.getCredentials();

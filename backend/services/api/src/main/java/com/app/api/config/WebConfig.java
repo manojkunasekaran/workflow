@@ -1,5 +1,6 @@
 package com.app.api.config;
 
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -10,33 +11,43 @@ import org.springframework.web.filter.CorsFilter;
 
 import java.util.List;
 
+/**
+ * CORS for the API. Same-origin traffic through the Nginx proxy needs no CORS at all, so by default no
+ * cross-origin origin is allowed and no credentials are shared.
+ *
+ * <p>Origins come from {@code workflow.security.cors.allowed-origins} as exact values (scheme, host and port).
+ * Credentials are allowed only when at least one origin is listed. A wildcard is refused at startup because it
+ * combined with credentials lets any site read authenticated responses.
+ */
 @Configuration
 public class WebConfig {
 
     @Bean
-    public FilterRegistrationBean<CorsFilter> corsFilterRegistrationBean() {
+    public FilterRegistrationBean<CorsFilter> corsFilterRegistrationBean(WorkflowSecurityProperties security) {
+        List<String> origins = security.getCors().getAllowedOrigins();
+        for (String origin : origins) {
+            if (origin == null || origin.contains("*") || !(origin.startsWith("https://") || origin.startsWith("http://"))) {
+                throw new IllegalArgumentException(
+                        "workflow.security.cors.allowed-origins must list exact http(s) origins, without wildcards: " + origin);
+            }
+        }
+
         CorsConfiguration config = new CorsConfiguration();
-
-        // Allow all origins (with credentials support via pattern matching)
-        config.setAllowedOriginPatterns(List.of("*"));
-
-        // Allow all standard HTTP methods
-        config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"));
-
-        // Allow all headers
-        config.setAllowedHeaders(List.of("*"));
-
-        // Allow credentials (cookies, auth headers)
-        config.setAllowCredentials(true);
-
-        // Cache preflight response
-        config.setMaxAge(3600L);
+        config.setAllowedOrigins(origins);
+        config.setAllowedMethods(List.of("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"));
+        config.setAllowedHeaders(List.of("Content-Type", "Accept", "Authorization", "X-Requested-With"));
+        config.setAllowCredentials(!origins.isEmpty());
+        config.setMaxAge(600L);
 
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", config);
 
         FilterRegistrationBean<CorsFilter> bean = new FilterRegistrationBean<>(new CorsFilter(source));
         bean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        // With no listed origin the filter is not registered. Spring's CorsFilter rejects every request whose Origin
+        // differs from the server's view of its own URL, which can include same-origin traffic behind a TLS proxy.
+        // Without it, cross-origin browsers still get no Access-Control-Allow-Origin, so they cannot read responses.
+        bean.setEnabled(!origins.isEmpty());
         return bean;
     }
 }

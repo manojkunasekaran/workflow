@@ -1,0 +1,100 @@
+package com.app.api.service.auth;
+
+import com.app.api.config.AuthProperties;
+import com.app.common.auth.AuthMode;
+import com.app.common.exception.ValidationException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.Cookie;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.util.MultiValueMap;
+import org.springframework.web.client.RestTemplate;
+import org.springframework.web.util.UriComponentsBuilder;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+
+class OAuthSignInServiceTest {
+
+    private AuthProperties authProperties;
+    private RestTemplate restTemplate;
+    private OAuthSignInService service;
+
+    @BeforeEach
+    void setUp() {
+        authProperties = new AuthProperties();
+        authProperties.setMode(AuthMode.OAUTH);
+        authProperties.getOauth().setClientId("test-client");
+        restTemplate = mock(RestTemplate.class);
+        service = new OAuthSignInService(authProperties, new MockEnvironment(), restTemplate);
+    }
+
+    @Test
+    void buildAuthorizationRedirect_sendsS256ChallengeDerivedFromStoredVerifier() {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        String url = service.buildAuthorizationRedirect(response);
+
+        String verifier = cookieValue(response, authProperties.getOauthPkceCookieName());
+        String state = cookieValue(response, authProperties.getOauthStateCookieName());
+        MultiValueMap<String, String> params = UriComponentsBuilder.fromUriString(url).build().getQueryParams();
+        assertThat(verifier.length()).isGreaterThanOrEqualTo(43);
+        assertThat(params.getFirst("code_challenge")).isEqualTo(AuthTokens.s256Challenge(verifier));
+        assertThat(params.getFirst("code_challenge_method")).isEqualTo("S256");
+        assertThat(params.getFirst("state")).isEqualTo(state);
+    }
+
+    @Test
+    void buildAuthorizationRedirect_setsHttpOnlyCookiesWithStateTtl() {
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        service.buildAuthorizationRedirect(response);
+
+        String pkceHeader = response.getHeaders(HttpHeaders.SET_COOKIE).stream()
+                .filter(h -> h.startsWith(authProperties.getOauthPkceCookieName() + "="))
+                .findFirst()
+                .orElseThrow();
+        assertThat(pkceHeader).contains("HttpOnly").contains("Max-Age=600");
+    }
+
+    @Test
+    void exchangeCodeAndFetchProfile_rejectsStateMismatchBeforeAnyProviderCall() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setCookies(
+                new Cookie(authProperties.getOauthStateCookieName(), "expected-state"),
+                new Cookie(authProperties.getOauthPkceCookieName(), "verifier"));
+
+        assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile(
+                "code", "forged-state", request, new MockHttpServletResponse()))
+                .isInstanceOf(ValidationException.class);
+        verifyNoInteractions(restTemplate);
+    }
+
+    @Test
+    void userProfile_treatsMissingEmailVerifiedClaimAsNotVerified() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+
+        OAuthSignInService.OAuthUserProfile missing = mapper.readValue("{\"sub\":\"1\"}",
+                OAuthSignInService.OAuthUserProfile.class);
+        OAuthSignInService.OAuthUserProfile verified = mapper.readValue("{\"sub\":\"1\",\"email_verified\":true}",
+                OAuthSignInService.OAuthUserProfile.class);
+
+        assertThat(missing.isEmailVerified()).isFalse();
+        assertThat(verified.isEmailVerified()).isTrue();
+    }
+
+    private static String cookieValue(MockHttpServletResponse response, String name) {
+        return response.getHeaders(HttpHeaders.SET_COOKIE).stream()
+                .filter(header -> header.startsWith(name + "="))
+                .findFirst()
+                .map(header -> header.substring(name.length() + 1,
+                        header.contains(";") ? header.indexOf(';') : header.length()))
+                .orElseThrow(() -> new AssertionError("Cookie was not set: " + name));
+    }
+}

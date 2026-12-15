@@ -1,0 +1,47 @@
+package com.app.api.service.auth;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.HexFormat;
+
+/**
+ * Token and hashing primitives for sessions and OAuth (JDK standard library only).
+ */
+public final class AuthTokens {
+
+    /** 32 random bytes = 256 bits of entropy, encoded as 43 URL-safe characters. */
+    private static final int TOKEN_BYTES = 32;
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
+
+    private AuthTokens() {
+    }
+
+    /** Returns a new unguessable token. Also used as the PKCE code_verifier (RFC 7636 allows 43 to 128 characters). */
+    public static String newToken() {
+        byte[] bytes = new byte[TOKEN_BYTES];
+        RANDOM.nextBytes(bytes);
+        return URL_ENCODER.encodeToString(bytes);
+    }
+
+    /** Lower-case hex SHA-256 of the UTF-8 bytes of the value. */
+    public static String sha256Hex(String value) {
+        return HexFormat.of().formatHex(sha256(value.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** PKCE code_challenge for code_challenge_method=S256 (RFC 7636, section 4.2). */
+    public static String s256Challenge(String codeVerifier) {
+        return URL_ENCODER.encodeToString(sha256(codeVerifier.getBytes(StandardCharsets.US_ASCII)));
+    }
+
+    private static byte[] sha256(byte[] input) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(input);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is not available on this JVM", ex);
+        }
+    }
+}
