@@ -45,14 +45,11 @@ public class PollHttpExecutor {
                     .error("Poll HTTP URL is required")
                     .build();
         }
+        return executeRequest(httpConfig, organizationId, lastEtag);
+    }
 
-        HttpHeaders headers = new HttpHeaders();
-        if (httpConfig.getHeaders() != null) {
-            httpConfig.getHeaders().forEach(headers::add);
-        }
-        if (lastEtag != null && !lastEtag.isBlank()) {
-            headers.setIfNoneMatch(lastEtag);
-        }
+    private PollHttpResult executeRequest(PollHttpConfig httpConfig, String organizationId, String lastEtag) {
+        HttpHeaders headers = buildHeaders(httpConfig, lastEtag);
         credentialAuthResolver.applyAuth(httpConfig.getCredentialId(), organizationId, headers);
 
         Object body = buildBody(httpConfig);
@@ -114,6 +111,17 @@ public class PollHttpExecutor {
         }
         String etag = headers.getETag();
         return etag != null ? etag : null;
+    }
+
+    private HttpHeaders buildHeaders(PollHttpConfig httpConfig, String lastEtag) {
+        HttpHeaders headers = new HttpHeaders();
+        if (httpConfig.getHeaders() != null) {
+            httpConfig.getHeaders().forEach(headers::add);
+        }
+        if (lastEtag != null && !lastEtag.isBlank()) {
+            headers.setIfNoneMatch(lastEtag);
+        }
+        return headers;
     }
 
     private RestTemplate restTemplateFor(PollHttpConfig httpConfig) {

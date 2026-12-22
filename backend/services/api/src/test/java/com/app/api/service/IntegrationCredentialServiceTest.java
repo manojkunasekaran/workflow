@@ -115,6 +115,7 @@ public class IntegrationCredentialServiceTest {
         IntegrationCredential existing = new IntegrationCredential();
         existing.setId("cred-123");
         existing.setOrganizationId("platform-admin-org");
+        existing.setCredentialScope(CredentialScope.ORG_SHARED);
         existing.setName("Old Name");
         
         Map<String, String> existingCreds = new HashMap<>();

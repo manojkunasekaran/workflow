@@ -16,6 +16,7 @@ import org.springframework.stereotype.Component;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -42,6 +43,7 @@ public class WebhookEventVerifier {
     static final String PAYLOAD_TOO_LARGE = "Webhook payload too large";
 
     private static final String HMAC_PREFIX = "sha256=";
+    private static final int MAX_TIMESTAMP_LENGTH = 32;
 
     private final EncryptionService encryptionService;
     private final OrgWebhookSettingsService orgWebhookSettingsService;
@@ -175,6 +177,9 @@ public class WebhookEventVerifier {
             throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
         String trimmed = timestamp.trim();
+        if (trimmed.length() > MAX_TIMESTAMP_LENGTH) {
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
+        }
         long epochSeconds;
         try {
             epochSeconds = Long.parseLong(trimmed);
@@ -187,11 +192,11 @@ public class WebhookEventVerifier {
         }
 
         byte[] timestampBytes = trimmed.getBytes(StandardCharsets.UTF_8);
-        byte[] payload = new byte[timestampBytes.length + 1 + body.length];
-        System.arraycopy(timestampBytes, 0, payload, 0, timestampBytes.length);
-        payload[timestampBytes.length] = '.';
-        System.arraycopy(body, 0, payload, timestampBytes.length + 1, body.length);
-        return payload;
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes(timestampBytes);
+        out.write('.');
+        out.writeBytes(body);
+        return out.toByteArray();
     }
 
     private WebhookInboundException verificationFailed(HttpStatus status) {

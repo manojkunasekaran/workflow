@@ -137,6 +137,21 @@ class WebhookEventVerifierTest {
     }
 
     @Test
+    void hmac_withTimestamp_rejectsOversizedTimestampHeader() {
+        String paddedTimestamp = "0".repeat(33) + Instant.now().getEpochSecond();
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.addHeader("X-Timestamp", paddedTimestamp);
+        request.addHeader("X-Signature", hmac(SECRET, (paddedTimestamp + ".").getBytes(StandardCharsets.UTF_8), BODY));
+        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                .headerName("X-Signature").timestampHeaderName("X-Timestamp").secret(SECRET).build();
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                () -> verifier.verifyPost(request, BODY, resolved(inbound)));
+        assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
+        assertEquals(WebhookEventVerifier.VERIFICATION_FAILED, ex.getMessage());
+    }
+
+    @Test
     void none_rejectedWhenOrganizationDisallowsOpenWebhooks() {
         when(orgWebhookSettingsService.isOpenWebhooksAllowed(ORG_ID)).thenReturn(false);
         WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE)
