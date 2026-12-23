@@ -1,33 +1,40 @@
 <div align="center">
 
-# Workflow Automation Platform
+<img src="frontend/public/logo.png" alt="Workflow Automation Platform logo" width="72" />
 
-**Build, run and observe automations visually — webhooks, schedules, 83 app connectors, databases, AI agents and MCP — on infrastructure you own.**
+# Workflow Automation Platform (WAP)
+
+**Self-hosted visual workflow automation & AI agent platform — 83 connectors, human-in-the-loop approvals, and a native MCP server on infrastructure you own.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![CI](https://github.com/manojkunasekaran/workflow/actions/workflows/ci.yml/badge.svg)](https://github.com/manojkunasekaran/workflow/actions/workflows/ci.yml)
 [![Build](https://github.com/manojkunasekaran/workflow/actions/workflows/build.yml/badge.svg)](https://github.com/manojkunasekaran/workflow/actions/workflows/build.yml)
+[![CodeQL](https://github.com/manojkunasekaran/workflow/actions/workflows/codeql.yml/badge.svg)](https://github.com/manojkunasekaran/workflow/actions/workflows/codeql.yml)
+[![GitHub stars](https://img.shields.io/github/stars/manojkunasekaran/workflow?style=social)](https://github.com/manojkunasekaran/workflow/stargazers)
 ![Java 21](https://img.shields.io/badge/Java-21-orange)
 ![Spring Boot 3.3](https://img.shields.io/badge/Spring%20Boot-3.3-6DB33F)
 ![React 19](https://img.shields.io/badge/React-19-61DAFB)
-![Open Source](https://img.shields.io/badge/open%20source-yes-brightgreen)
 
-[Live demo](https://app.manojk.duckdns.org) · [Features](#-features) · [Quick start](#-quick-start) · [Architecture](#-architecture) · [Contributing](#-contributing)
+[Live Demo](https://app.manojk.duckdns.org) · [Quick Start](#-quick-start) · [Features](#-features) · [Architecture](#-architecture) · [Discussions](https://github.com/manojkunasekaran/workflow/discussions) · [Contributing](#-contributing)
 
 </div>
 
 ---
 
-## Why this exists
+## Why WAP?
 
-Most automation tools stop at "call an API when something happens." Real automations need more: branching and parallel paths, loops, waiting for a human to approve something, querying a database, talking to an LLM, and reacting to events from dozens of different apps. And you often want all of that running on your own servers, with your own data.
+Most automation tools stop at *"call an API when something happens."* Real production workflows need branching, parallel joins, loops, **human approvals**, direct database access, **LLM agents**, and **MCP tool exposure**—running on servers you control with zero per-task tax.
 
-**Workflow Automation Platform (WAP)** is a self-hostable workflow engine with a visual builder. You design a workflow on a canvas, connect it to the apps you already use, and the engine runs it reliably in the background while you watch every step.
+**Workflow Automation Platform (WAP)** gives you a visual React Flow studio backed by a layered Java 21 / Spring Boot 3 workflow engine:
 
-- **Visual first.** Drag tasks onto a canvas, wire them together, test any single node, and inspect every run step by step.
-- **Much more than HTTP.** 17 task types: HTTP, scripts, conditions, loops, parallel branches, human approvals, SQL, MongoDB, Redis, Neo4j, email, data transforms, connectors, AI agents and MCP tools.
-- **Connected out of the box.** 83 connectors with about 790 actions and over 300 ready-made triggers, covering Slack, Gmail, Stripe, Salesforce, Jira, GitHub, Google Workspace, OpenAI, Anthropic and many more.
-- **AI-native.** Run LLM agents inside a workflow, and expose your workflows as tools to any MCP-compatible AI client.
-- **Yours to run.** Docker Compose for local use, multi-arch container images for deployment, no vendor lock-in.
+- **Turn any workflow into an AI tool (Native MCP):** Expose workflows as MCP tools to Cursor, Claude, and other MCP clients with rotatable bearer tokens and audit logs—or call external MCP servers from inside a workflow.
+- **Built-in AI Agents (`SINGLE_CALL` & `REACT`):** Run OpenAI, Anthropic, Gemini, or custom LLMs with access to other workflow tasks and MCP tools.
+- **83 Connectors, 793 Actions, 307 Triggers:** Slack, Gmail, Stripe, Salesforce, Jira, GitHub, Google Workspace, OpenAI, Anthropic, and more—plus a no-code **Connector Builder** in Settings.
+- **Human-in-the-Loop Approvals:** Pause any execution for a person to approve or reject, then route dynamically on their decision.
+- **True Multi-Data & Code Support:** Native tasks for SQL (PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite), MongoDB, Redis, Neo4j, SMTP, and sandboxed GraalVM JavaScript.
+- **Enterprise-Ready & MIT Licensed:** AES-GCM encrypted credentials, ArchUnit-enforced module boundaries, and multi-arch Docker images (`amd64` / `arm64`).
+
+> **If you find WAP useful, please consider giving it a [star on GitHub](https://github.com/manojkunasekaran/workflow)** — it helps others discover the project! Have a question or connector request? Join [GitHub Discussions](https://github.com/manojkunasekaran/workflow/discussions).
 
 ### Open source
 

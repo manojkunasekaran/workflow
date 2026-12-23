@@ -81,6 +81,10 @@ export interface WebhookInboundConfig {
     ignoreDuplicates?: boolean;
     challengeQueryParam?: string;
     challengeResponseField?: string;
+    timestampHeaderName?: string;
+    /** Set by the server when open (NONE) delivery is accepted. Read-only for the client. */
+    openAcceptedBy?: string;
+    openAcceptedAt?: string;
 }
 
 export interface WebhookConfig {

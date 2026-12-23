@@ -334,14 +334,17 @@ public class WorkflowDefinitionValidator {
                     "Webhook inbound requires eventIdPath when ignoreDuplicates is enabled");
         }
 
-        WebhookVerificationMode mode = inbound.getVerificationMode() != null
-                ? inbound.getVerificationMode()
-                : WebhookVerificationMode.NONE;
+        WebhookVerificationMode mode = inbound.effectiveVerificationMode();
 
         if (mode == WebhookVerificationMode.HEADER_SECRET || mode == WebhookVerificationMode.HMAC_SHA256) {
             if (inbound.getHeaderName() == null || inbound.getHeaderName().isBlank()) {
                 throw new ValidationException("Webhook verification requires a header name");
             }
+        }
+
+        if (inbound.getTimestampHeaderName() != null && !inbound.getTimestampHeaderName().isBlank()
+                && mode != WebhookVerificationMode.HMAC_SHA256) {
+            throw new ValidationException("Webhook timestampHeaderName applies only to HMAC_SHA256 verification");
         }
 
         if (mode == WebhookVerificationMode.CHALLENGE) {

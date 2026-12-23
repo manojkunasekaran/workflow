@@ -2,30 +2,33 @@ services:
 
   # ── Infrastructure ──────────────────────────────────────────────────────────
 
+  # QA infrastructure is for local test runs only: every port is bound to
+  # 127.0.0.1 so these (credential-less or default-credential) services are
+  # never reachable from the network.
   qa-mongo:
     image: mongo:latest
     ports:
-      - "27017:27017"
+      - "127.0.0.1:27017:27017"
 
   qa-redis:
     image: redis:latest
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   qa-neo4j:
     image: neo4j:latest
     environment:
       - NEO4J_AUTH=none
     ports:
-      - "7687:7687"
-      - "7474:7474"
+      - "127.0.0.1:7687:7687"
+      - "127.0.0.1:7474:7474"
 
   qa-postgres:
     image: postgres:latest
     environment:
-      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_PASSWORD=${QA_POSTGRES_PASSWORD:-postgres}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
   # ── Test runners ────────────────────────────────────────────────────────────
   # Shared fixtures live at repo-root test-fixtures/ (also mounted on dev frontend for unit tests).

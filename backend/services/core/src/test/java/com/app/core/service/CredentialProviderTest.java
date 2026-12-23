@@ -40,6 +40,7 @@ public class CredentialProviderTest {
     void getDecryptedCredential_shouldReturnDecryptedEntity() {
         IntegrationCredential credential = new IntegrationCredential();
         credential.setId("cred-123");
+        credential.setCredentialScope(com.app.common.entity.CredentialScope.PLATFORM);
         
         Map<String, String> encryptedMap = new HashMap<>();
         encryptedMap.put("password", "enc_secret");
@@ -65,6 +66,7 @@ public class CredentialProviderTest {
         IntegrationCredential credential = new IntegrationCredential();
         credential.setId("cred-tenant");
         credential.setOrganizationId("org-alpha");
+        credential.setCredentialScope(com.app.common.entity.CredentialScope.ORG_SHARED);
         credential.setCredentials(Map.of("token", "enc_tok123"));
 
         when(repository.findById("cred-tenant")).thenReturn(Optional.of(credential));
@@ -116,5 +118,50 @@ public class CredentialProviderTest {
 
         assertTrue(result.isPresent());
         assertEquals("platKey", result.get().getCredentials().get("apiKey"));
+    }
+
+    @Test
+    void resolveCredential_orgSharedFromAnotherOrg_shouldDenyAccess() {
+        IntegrationCredential credential = new IntegrationCredential();
+        credential.setId("cred-shared");
+        credential.setOrganizationId("org-alpha");
+        credential.setCredentialScope(com.app.common.entity.CredentialScope.ORG_SHARED);
+
+        when(repository.findById("cred-shared")).thenReturn(Optional.of(credential));
+
+        com.app.core.model.ExecutionContext context = com.app.core.model.ExecutionContext.builder()
+                .organizationId("org-beta")
+                .build();
+
+        assertTrue(provider.resolveCredential("cred-shared", null, context).isEmpty());
+    }
+
+    @Test
+    void resolveCredential_credentialWithoutScopeOrOwner_shouldFailClosed() {
+        IntegrationCredential credential = new IntegrationCredential();
+        credential.setId("cred-orphan");
+        credential.setCredentials(Map.of("token", "enc_tok"));
+
+        when(repository.findById("cred-orphan")).thenReturn(Optional.of(credential));
+
+        assertTrue(provider.resolveCredential("cred-orphan", null, null).isEmpty());
+    }
+
+    @Test
+    void resolveCredential_personalOfAnotherUser_shouldDenyAccess() {
+        IntegrationCredential credential = new IntegrationCredential();
+        credential.setId("cred-personal");
+        credential.setOrganizationId("org-alpha");
+        credential.setUserId("user-owner");
+        credential.setCredentialScope(com.app.common.entity.CredentialScope.PERSONAL);
+
+        when(repository.findById("cred-personal")).thenReturn(Optional.of(credential));
+
+        com.app.core.model.ExecutionContext context = com.app.core.model.ExecutionContext.builder()
+                .organizationId("org-alpha")
+                .userId("user-other")
+                .build();
+
+        assertTrue(provider.resolveCredential("cred-personal", null, context).isEmpty());
     }
 }

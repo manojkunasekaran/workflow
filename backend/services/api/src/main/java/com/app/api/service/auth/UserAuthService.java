@@ -50,8 +50,12 @@ public class UserAuthService {
                 .build();
     }
 
+    /**
+     * Creates or updates the account for an OAuth identity. Platform-admin rights are granted only through
+     * a verified email in {@code platformAdminEmails} or through the explicit first-user bootstrap flag.
+     */
     public UserAccount upsertOAuthUser(
-            String providerUserId, String email, String displayName, String pictureUrl) {
+            String providerUserId, String email, boolean emailVerified, String displayName, String pictureUrl) {
         UserAccount user = userAccountRepository
                 .findBySignInMethodAndProviderUserId(SignInMethod.OAUTH, providerUserId)
                 .orElseGet(() -> {
@@ -66,9 +70,12 @@ public class UserAuthService {
         user.setDisplayName(displayName);
         user.setPictureUrl(pictureUrl);
 
-        if (!userAccountRepository.existsById(user.getId()) && userAccountRepository.count() == 0) {
+        boolean bootstrapFirstUser = authProperties.isBootstrapFirstUserAsPlatformAdmin()
+                && !userAccountRepository.existsById(user.getId())
+                && userAccountRepository.count() == 0;
+        if (bootstrapFirstUser) {
             user.setPlatformAdmin(true);
-        } else if (!user.isPlatformAdmin() && email != null && isPlatformAdminEmail(email)) {
+        } else if (!user.isPlatformAdmin() && emailVerified && email != null && isPlatformAdminEmail(email)) {
             user.setPlatformAdmin(true);
         }
 

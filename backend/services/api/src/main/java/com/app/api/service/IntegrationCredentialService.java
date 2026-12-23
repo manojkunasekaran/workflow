@@ -5,18 +5,23 @@ import com.app.common.connector.VerifyAction;
 import com.app.common.connector.ConnectorAuthType;
 import com.app.common.constant.IntegrationCredentialTypes;
 import com.app.common.entity.IntegrationCredential;
+import com.app.common.exception.AccessDeniedException;
 import com.app.common.entity.McpTransport;
 import com.app.common.model.mcp.McpToolDescriptor;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
-import com.app.api.service.mcp.McpSettingsService;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.crypto.util.EncryptionService;
 import com.app.capability.mcp.api.McpToolDiscoveryService;
+import com.app.capability.mcp.transport.McpStdioPolicy;
+import com.app.api.config.properties.WorkflowSecurityProperties;
+import com.app.api.service.auth.CredentialLookup;
+import com.app.common.net.OutboundUrlGuard;
 import com.app.persistence.connector.ConnectorRegistry;
 import com.app.persistence.repository.IntegrationCredentialRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.bson.types.ObjectId;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -45,8 +50,9 @@ public class IntegrationCredentialService {
     private final ConnectorRegistry connectorRegistry;
     private final RestTemplate restTemplate;
     private final McpToolDiscoveryService mcpToolDiscoveryService;
-    private final McpSettingsService mcpSettingsService;
     private final OrganizationAccess organizationAccess;
+    private final McpStdioPolicy mcpStdioPolicy;
+    private final WorkflowSecurityProperties securityProperties;
 
     public IntegrationCredential createCredential(@NonNull IntegrationCredential credential) {
         if (credential.getId() == null) {
@@ -54,6 +60,10 @@ public class IntegrationCredentialService {
         }
         
         if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.PLATFORM) {
+            // PLATFORM credentials are shared fallbacks for every tenant: only platform administrators may create them.
+            if (!AuthContext.isPlatformAdmin()) {
+                throw new AccessDeniedException("Only platform administrators can create platform connections.");
+            }
             credential.setOrganizationId(null);
             credential.setUserId(null);
         } else if (credential.getOrganizationId() != null && !credential.getOrganizationId().isBlank()) {
@@ -68,6 +78,7 @@ public class IntegrationCredentialService {
         } else {
             credential.setOrganizationId(organizationAccess.requireOrganizationId());
         }
+        applyOwnership(credential);
 
         validateMcpFields(credential);
         applyMcpDefaults(credential);
@@ -94,8 +105,34 @@ public class IntegrationCredentialService {
             }
         } else {
             organizationAccess.assertSameOrganization(credential.getOrganizationId());
+            // Personal credentials belong to one member. Other members get 404, platform administrators may manage them.
+            if (credential.getCredentialScope() != com.app.common.entity.CredentialScope.ORG_SHARED
+                    && !AuthContext.isPlatformAdmin()
+                    && !CredentialLookup.isCallerOwner(credential)) {
+                throw new com.app.common.exception.ResourceNotFoundException("Credential", id);
+            }
         }
         return credential;
+    }
+
+    /**
+     * Sets the owner server-side. A PERSONAL credential belongs to the authenticated caller, and an ORG_SHARED
+     * credential has no owner. A request body cannot choose another owner (mass-assignment guard). Background
+     * callers such as the OAuth callback have no caller, so their supplied owner is kept.
+     */
+    private void applyOwnership(IntegrationCredential credential) {
+        if (credential.getCredentialScope() == null) {
+            credential.setCredentialScope(com.app.common.entity.CredentialScope.PERSONAL);
+        }
+        if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.ORG_SHARED
+                || credential.getCredentialScope() == com.app.common.entity.CredentialScope.PLATFORM) {
+            credential.setUserId(null);
+            return;
+        }
+        ObjectId caller = AuthContext.currentUserIdOrNull();
+        if (caller != null) {
+            credential.setUserId(caller.toHexString());
+        }
     }
 
     public IntegrationCredential updateCredential(@NonNull String id, @NonNull IntegrationCredential updateRequest) {
@@ -147,6 +184,7 @@ public class IntegrationCredentialService {
 
     public List<IntegrationCredential> getAllCredentials() {
         return repository.findByOrganizationId(organizationAccess.requireOrganizationId()).stream()
+                .filter(this::isVisibleToCaller)
                 .map(this::maskCredentials)
                 .collect(Collectors.toList());
     }
@@ -154,8 +192,16 @@ public class IntegrationCredentialService {
     public List<IntegrationCredential> getCredentialsByConnector(@NonNull String connectorId) {
         return repository.findByOrganizationIdAndConnectorId(
                 organizationAccess.requireOrganizationId(), connectorId).stream()
+                .filter(this::isVisibleToCaller)
                 .map(this::maskCredentials)
                 .collect(Collectors.toList());
+    }
+
+    /** Organization-shared credentials are visible to all members; personal ones only to their owner (and platform admins). */
+    private boolean isVisibleToCaller(IntegrationCredential credential) {
+        return credential.getCredentialScope() == com.app.common.entity.CredentialScope.ORG_SHARED
+                || AuthContext.isPlatformAdmin()
+                || CredentialLookup.isCallerOwner(credential);
     }
 
     public Optional<IntegrationCredential> getCredentialById(@NonNull String id) {
@@ -201,7 +247,10 @@ public class IntegrationCredentialService {
         }
         
         try {
+            // The manifest comes from the platform registry (SYSTEM scope only). The guard is checked before
+            // any credential is attached, so a non-routable base URL never receives a token.
             String url = manifest.getBaseUrl() + verifyAction.getPath();
+            OutboundUrlGuard.requireAllowed(url, securityProperties.isAllowPrivateOutbound());
             HttpHeaders headers = new HttpHeaders();
             if (verifyAction.getHeaders() != null) {
                 verifyAction.getHeaders().forEach(headers::add);
@@ -274,8 +323,9 @@ public class IntegrationCredentialService {
                 : McpTransport.STREAMABLE_HTTP;
 
         if (transport == McpTransport.STDIO) {
-            if (!mcpSettingsService.isStdioTransportAllowed()) {
-                throw new IllegalArgumentException("STDIO transport is disabled in MCP settings");
+            if (!mcpStdioPolicy.isStdioPermitted()) {
+                throw new IllegalArgumentException(
+                        "STDIO transport is not permitted for this integration. It is available only to platform administrators when enabled by the platform.");
             }
             if (credential.getMcpStdioCommand() == null || credential.getMcpStdioCommand().isBlank()) {
                 throw new IllegalArgumentException("MCP stdio command is required");

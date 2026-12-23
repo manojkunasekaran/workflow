@@ -31,26 +31,26 @@ public class PollHttpExecutor {
     private final CredentialAuthResolver credentialAuthResolver;
     private final ObjectMapper objectMapper;
 
-    public PollHttpResult execute(PollHttpConfig httpConfig) {
-        return execute(httpConfig, null);
+    /**
+     * @param organizationId the organization that owns the trigger; credentials are resolved within it
+     */
+    public PollHttpResult execute(PollHttpConfig httpConfig, String organizationId) {
+        return execute(httpConfig, organizationId, null);
     }
 
-    public PollHttpResult execute(PollHttpConfig httpConfig, String lastEtag) {
+    public PollHttpResult execute(PollHttpConfig httpConfig, String organizationId, String lastEtag) {
         if (httpConfig == null || httpConfig.getUrl() == null || httpConfig.getUrl().isBlank()) {
             return PollHttpResult.builder()
                     .success(false)
                     .error("Poll HTTP URL is required")
                     .build();
         }
+        return executeRequest(httpConfig, organizationId, lastEtag);
+    }
 
-        HttpHeaders headers = new HttpHeaders();
-        if (httpConfig.getHeaders() != null) {
-            httpConfig.getHeaders().forEach(headers::add);
-        }
-        if (lastEtag != null && !lastEtag.isBlank()) {
-            headers.setIfNoneMatch(lastEtag);
-        }
-        credentialAuthResolver.applyAuth(httpConfig.getCredentialId(), headers);
+    private PollHttpResult executeRequest(PollHttpConfig httpConfig, String organizationId, String lastEtag) {
+        HttpHeaders headers = buildHeaders(httpConfig, lastEtag);
+        credentialAuthResolver.applyAuth(httpConfig.getCredentialId(), organizationId, headers);
 
         Object body = buildBody(httpConfig);
         HttpEntity<Object> requestEntity = new HttpEntity<>(body, headers);
@@ -111,6 +111,17 @@ public class PollHttpExecutor {
         }
         String etag = headers.getETag();
         return etag != null ? etag : null;
+    }
+
+    private HttpHeaders buildHeaders(PollHttpConfig httpConfig, String lastEtag) {
+        HttpHeaders headers = new HttpHeaders();
+        if (httpConfig.getHeaders() != null) {
+            httpConfig.getHeaders().forEach(headers::add);
+        }
+        if (lastEtag != null && !lastEtag.isBlank()) {
+            headers.setIfNoneMatch(lastEtag);
+        }
+        return headers;
     }
 
     private RestTemplate restTemplateFor(PollHttpConfig httpConfig) {

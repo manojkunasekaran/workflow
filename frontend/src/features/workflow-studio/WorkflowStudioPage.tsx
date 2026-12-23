@@ -127,7 +127,7 @@ export default function WorkflowStudioPage() {
     }, []);
 
     const applyDefinition = useCallback(
-        (definition: WorkflowDefinition) => {
+        (definition: WorkflowDefinition, options?: { markDirty?: boolean }) => {
             const { nodes: nextNodes, edges: nextEdges } = definitionToFlow(definition);
             const layoutRepaired = nextNodes.some((node) => {
                 const stored = definition.layout?.[node.id];
@@ -141,7 +141,7 @@ export default function WorkflowStudioPage() {
             // Clear history after loading a workflow so you can't undo into the previous workflow
             setTimeout(() => {
                 useWorkflowStore.temporal.getState().clear();
-                setIsDirty(layoutRepaired);
+                setIsDirty(options?.markDirty ?? layoutRepaired);
             }, 0);
             setWorkflowName(definition.name);
             setWorkflowId(definition.id ?? null);
@@ -172,7 +172,10 @@ export default function WorkflowStudioPage() {
 
                 if (isNew) {
                     if (generation !== loadGenerationRef.current) return;
-                    applyDefinition(EMPTY_WORKFLOW);
+                    const templateDefinition = (
+                        location.state as { templateDefinition?: WorkflowDefinition } | null
+                    )?.templateDefinition;
+                    applyDefinition(templateDefinition ?? EMPTY_WORKFLOW, { markDirty: true });
                     setWorkflowId(null);
                     setIsDirty(true);
                     return;
@@ -201,7 +204,7 @@ export default function WorkflowStudioPage() {
         };
 
         load();
-    }, [routeId, isNew, navigate, applyDefinition]);
+    }, [routeId, isNew, location.state, navigate, applyDefinition]);
 
     const selectedTask = useMemo((): TaskNodeData | null => {
         if (creatingTask && selectedTaskId === creatingTask.taskId) {

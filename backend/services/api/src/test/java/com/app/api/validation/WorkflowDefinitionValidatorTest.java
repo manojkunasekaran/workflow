@@ -248,6 +248,7 @@ class WorkflowDefinitionValidatorTest {
                 .unsubscribeHttp(PollHttpConfig.builder().url("https://vendor.example.com/unsubscribe").build())
                 .subscriptionIdPath("$.id")
                 .inbound(WebhookInboundConfig.builder()
+                        .headerName("X-Webhook-Signature")
                         .ignoreDuplicates(false)
                         .build())
                 .build();
