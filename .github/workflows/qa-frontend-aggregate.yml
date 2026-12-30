@@ -33,8 +33,16 @@ jobs:
       - run: yarn test:unit:run
       - run: yarn playwright install --with-deps chromium
       - name: Synthetic shell, theme and audit browser regression
-        run: yarn playwright test --config playwright.smoke.config.ts --reporter=line
+        run: yarn playwright test --config playwright.smoke.config.ts --reporter=line --trace=retain-on-failure
       - name: Synthetic BYOK editor browser regression
-        run: yarn playwright test --config playwright.byok.config.ts --reporter=line
+        run: yarn playwright test --config playwright.byok.config.ts --reporter=line --trace=retain-on-failure
       - name: Synthetic inspector browser regression
-        run: yarn playwright test --config playwright.inspector.config.ts --reporter=line
+        run: yarn playwright test --config playwright.inspector.config.ts --reporter=line --trace=retain-on-failure
+      - name: Synthetic browser failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aggregate-browser-failure
+          path: frontend/test-results/
+          if-no-files-found: warn
+          retention-days: 7

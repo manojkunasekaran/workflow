@@ -47,7 +47,11 @@ test('lists only eligible providers and supports keyboard selection', async ({ p
   for (const provider of providers) {
     await expect(page.getByRole('option', { name: provider + ' (Personal)', exact: true })).toBeVisible();
   }
+  // Radix positions the portal and transfers focus asynchronously; wait for
+  // observable keyboard focus, not a timer or merely the options being visible.
+  await expect(page.getByRole('option', { name: 'openai (Personal)', exact: true })).toBeFocused();
   await page.keyboard.press('End');
+  await expect(page.getByRole('option', { name: 'mistral (Personal)', exact: true })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(select).toHaveText(/^mistral\s*\(Personal\)$/);
   await expect(select).toBeFocused();
