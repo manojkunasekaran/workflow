@@ -34,6 +34,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -112,4 +114,22 @@ class WorkflowExecutionServiceTest {
         assertThrows(ValidationException.class, () ->
                 service.getAllExecutions(PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "unknownField"))));
     }
+
+    @Test
+    void executionReadsUseTenantScopedLookupAndHideForeignOrMissingRows() {
+        WorkflowExecution own = new WorkflowExecution();
+        own.setId("own-execution");
+        own.setOrganizationId("org-1");
+        when(executionRepository.findByIdAndOrganizationId("own-execution", "org-1"))
+                .thenReturn(Optional.of(own));
+        when(executionRepository.findByIdAndOrganizationId("foreign-or-missing", "org-1"))
+                .thenReturn(Optional.empty());
+
+        assertThat(service.getExecutionById("own-execution")).isSameAs(own);
+        assertThrows(ResourceNotFoundException.class, () -> service.getExecutionById("foreign-or-missing"));
+        assertThrows(ResourceNotFoundException.class, () -> service.getTaskExecutions("foreign-or-missing"));
+        verify(executionRepository, never()).findById(any());
+        verifyNoInteractions(taskExecutionRepository);
+    }
+
 }
