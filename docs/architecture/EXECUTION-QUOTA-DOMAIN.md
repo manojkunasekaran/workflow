@@ -15,7 +15,13 @@ feature flag, credential handling, or operational configuration is changed.
   both periods. Windows use half-open UTC intervals, including DST/offset changes
   and skipped days; policy revision and cap changes never change normal window
   identity. Use organization, metric, pool, zone semantics and window bounds to
-  identify counters. The pure calculation does not validate tenant identity,
+  identify counters. The earliest valid start-of-day defines the durable reset.
+  A historical backward transition that briefly restores the previous local
+  date after that boundary (for example Newfoundland in November 2009) remains
+  in the new daily/monthly interval; it never reopens the prior bucket. The
+  calculation checks that the chosen interval contains the supplied instant and
+  fails closed if future timezone rules cannot be represented by the local
+  or adjacent period. The pure calculation does not validate tenant identity,
   clock health, or choose a pool.
 * No retry/resume/redelivery should call new-root accounting; accepted deliberate
   reruns use the common idempotent admission boundary. The future transactional
@@ -30,5 +36,5 @@ feature flag, credential handling, or operational configuration is changed.
   This model does not count, reserve, authorize, admit or enforce a quota.
 
 Focused tests cover boundary inclusion/exclusion, leap months, year rollover,
-local offset, DST forward/backward and midnight gaps/overlaps, skipped date, separate
+local offset, DST forward/backward, midnight gaps/overlaps, cross-midnight/month rollback, skipped date, separate
 pools, invalid limits/revision/zone and stable period windows after cap edits.

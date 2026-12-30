@@ -41,16 +41,25 @@ public final class CalendarQuotaWindows {
 
         // atStartOfDay chooses the earliest valid zoned time, including midnight gaps
         // and overlaps. Do not assume a day lasts exactly 24 hours.
-        Window daily = window(today, today.plusDays(1), zone);
-        Window monthly = window(monthStart, monthStart.plusMonths(1), zone);
+        Window daily = containingWindow(today, today.plusDays(1), today.plusDays(2), zone, evaluatedAt);
+        Window monthly = containingWindow(monthStart, monthStart.plusMonths(1),
+                monthStart.plusMonths(2), zone, evaluatedAt);
         if (!daily.contains(evaluatedAt) || !monthly.contains(evaluatedAt)) {
             throw new IllegalStateException("Calendar window does not contain evaluation instant");
         }
         return new CalendarQuotaWindows(daily, monthly);
     }
 
-    private static Window window(LocalDate start, LocalDate end, ZoneId zone) {
-        return new Window(start.atStartOfDay(zone).toInstant(), end.atStartOfDay(zone).toInstant());
+    private static Window containingWindow(LocalDate start, LocalDate end, LocalDate followingEnd,
+                                           ZoneId zone, Instant evaluatedAt) {
+        Instant endBoundary = end.atStartOfDay(zone).toInstant();
+        // Some historical overlaps cross midnight after the next date has already started.
+        // Once its earliest boundary passes, do not reopen the previous period even if the
+        // wall clock briefly displays the previous local date or month again.
+        if (!evaluatedAt.isBefore(endBoundary)) {
+            return new Window(endBoundary, followingEnd.atStartOfDay(zone).toInstant());
+        }
+        return new Window(start.atStartOfDay(zone).toInstant(), endBoundary);
     }
 
     public record Window(Instant startInclusive, Instant endExclusive) {

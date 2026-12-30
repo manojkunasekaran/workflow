@@ -71,6 +71,31 @@ class CalendarQuotaWindowsTest {
     }
 
     @Test
+    void midnightRollbackDoesNotReopenPreviousDayOrMonth() {
+        var policy = policy("America/St_Johns");
+        Instant boundary = Instant.parse("2009-11-01T02:30:00Z");
+        Instant rollback = boundary.plusSeconds(60);
+        // This historical TZDB rule rolled local Nov 1 00:01 back to Oct 31 23:01.
+        assertEquals(10, rollback.atZone(policy.zone()).getMonthValue());
+
+        var previous = CalendarQuotaWindows.at(policy, boundary.minusNanos(1));
+        var next = CalendarQuotaWindows.at(policy, boundary);
+        assertEquals(previous.daily().endExclusive(), next.daily().startInclusive());
+        assertEquals(previous.monthly().endExclusive(), next.monthly().startInclusive());
+        assertEquals(boundary, next.daily().startInclusive());
+        assertEquals(boundary, next.monthly().startInclusive());
+
+        for (Instant instant : new Instant[]{boundary.plusSeconds(30), rollback,
+                boundary.plusSeconds(1800), boundary.plusSeconds(3600)}) {
+            var result = CalendarQuotaWindows.at(policy, instant);
+            assertEquals(next.daily(), result.daily());
+            assertEquals(next.monthly(), result.monthly());
+            assertTrue(result.daily().contains(instant));
+            assertTrue(result.monthly().contains(instant));
+        }
+    }
+
+    @Test
     void windowCannotBeEmptyOrReversed() {
         Instant now = Instant.parse("2026-12-30T18:00:00Z");
         assertThrows(IllegalArgumentException.class, () -> new CalendarQuotaWindows.Window(now, now));
