@@ -1,0 +1,30 @@
+name: QA 3-node Mongo election fixture
+on:
+  push:
+    branches: [dot/qa-mongo-failover]
+    paths:
+      - '.github/workflows/qa-mongo-failover.yml'
+      - 'docker-compose-qa-mongo-failover.yml'
+      - 'test-fixtures/mongo-failover/**'
+permissions:
+  contents: read
+jobs:
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      COMPOSE_PROJECT_NAME: wap-qa-failover-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate isolated Compose
+        run: docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml config --quiet
+      - name: Real majority transaction and election
+        run: timeout --kill-after=10s 300s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml run --rm qa-failover-test
+      - name: Bounded synthetic fixture logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml logs --no-color --tail 80
+      - name: Remove only this workflow run's fixture and volumes
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml down --volumes --remove-orphans

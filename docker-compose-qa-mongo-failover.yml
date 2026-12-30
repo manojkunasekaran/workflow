@@ -1,0 +1,49 @@
+# Isolated synthetic QA only; no host ports or production credentials.
+name: wap-qa-mongo-failover
+services:
+  qa-mongo-a:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    command: ["mongod", "--replSet", "wap-qa-failover", "--bind_ip_all"]
+    volumes: [qa-data-a:/data/db]
+    networks: [qa-failover]
+    restart: "no"
+
+  qa-mongo-b:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    command: ["mongod", "--replSet", "wap-qa-failover", "--bind_ip_all"]
+    volumes: [qa-data-b:/data/db]
+    networks: [qa-failover]
+    restart: "no"
+
+  qa-mongo-c:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    command: ["mongod", "--replSet", "wap-qa-failover", "--bind_ip_all"]
+    volumes: [qa-data-c:/data/db]
+    networks: [qa-failover]
+    restart: "no"
+
+  qa-failover-test:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    user: "999:999"
+    environment:
+      HOME: /tmp
+    depends_on:
+      qa-mongo-a:
+        condition: service_started
+      qa-mongo-b:
+        condition: service_started
+      qa-mongo-c:
+        condition: service_started
+    networks: [qa-failover]
+    volumes:
+      - ./test-fixtures/mongo-failover:/fixtures:ro
+    entrypoint: ["timeout", "--kill-after=10s", "180s", "mongosh", "--nodb", "--quiet", "--file", "/fixtures/failover.js"]
+    restart: "no"
+
+networks:
+  qa-failover:
+    internal: true
+volumes:
+  qa-data-a:
+  qa-data-b:
+  qa-data-c:
