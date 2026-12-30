@@ -1,0 +1,249 @@
+package com.app.api.service;
+
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.dto.HumanTaskResponse;
+import com.app.api.service.organization.OrganizationAccess;
+import com.app.common.constant.ExecutionType;
+import com.app.common.constant.TaskExecutionStatus;
+import com.app.common.constant.WorkflowExecutionStatus;
+import com.app.common.entity.WorkflowExecution;
+import com.app.common.entity.WorkflowTaskExecution;
+import com.app.common.exception.ResourceNotFoundException;
+import com.app.common.exception.ValidationException;
+import com.app.common.model.task.HumanTaskAction;
+import com.app.common.model.task.HumanTaskOutcome;
+import com.app.common.model.task.execution.HumanTaskExecutionData;
+import com.app.messaging.dispatch.ExecutionMessageDispatcherRegistry;
+import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowExecutionRepository;
+import com.app.persistence.repository.WorkflowTaskExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class WorkflowContinuationOwnershipTest {
+    @Mock private WorkflowExecutionRepository roots;
+    @Mock private WorkflowDefinitionRepository definitions;
+    @Mock private WorkflowTaskExecutionRepository tasks;
+    @Mock private WorkflowVersionRepository versions;
+    @Mock private ExecutionMessageDispatcherRegistry dispatcher;
+    @Mock private ExecutionSyncWaiter waiter;
+    @Mock private OrganizationAccess organizationAccess;
+
+    private WorkflowExecutionService service;
+
+    @BeforeEach
+    void setUp() {
+        // Use the real response service: invalid requests must not reach its writes.
+        service = new WorkflowExecutionService(roots, definitions, tasks, versions,
+                dispatcher, waiter, new HumanTaskResponseService(tasks),
+                new WorkflowApiProperties(), organizationAccess);
+    }
+
+    @Test
+    void formResumeRejectsCompletedTaskFromAnotherRootEvenWithSameNodeId() {
+        WorkflowExecution root = pausedRoot("form-node");
+        WorkflowTaskExecution task = task("different-root", "form-node", "FORM", TaskExecutionStatus.COMPLETED);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+
+        assertThrows(ResourceNotFoundException.class, () -> service.resumeAfterFormStep("root", "task"));
+        assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
+    }
+
+    @Test
+    void formResumeRejectsForeignOrganizationBeforeLookingUpTask() {
+        WorkflowExecution root = pausedRoot("form-node");
+        root.setOrganizationId("foreign-org");
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        doThrow(new ResourceNotFoundException("Resource", "organization mismatch"))
+                .when(organizationAccess).assertSameOrganization("foreign-org");
+
+        assertThrows(ResourceNotFoundException.class, () -> service.resumeAfterFormStep("root", "task"));
+        verifyNoInteractions(tasks);
+        assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
+    }
+
+    @Test
+    void formResumeRejectsSameRootDifferentNode() {
+        WorkflowExecution root = pausedRoot("form-node");
+        WorkflowTaskExecution task = task("root", "old-node", "FORM", TaskExecutionStatus.COMPLETED);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+
+        assertThrows(ValidationException.class, () -> service.resumeAfterFormStep("root", "task"));
+        assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
+    }
+
+    @Test
+    void formResumeQueuesOnlyCompletedCurrentTask() {
+        WorkflowExecution root = pausedRoot("form-node");
+        WorkflowTaskExecution task = task("root", "form-node", "FORM", TaskExecutionStatus.COMPLETED);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+
+        service.resumeAfterFormStep("root", "task");
+        verify(organizationAccess).assertSameOrganization("org");
+        verify(roots).save(root);
+        verify(dispatcher).dispatch(ExecutionType.ASYNC, "root");
+        verify(tasks, never()).save(any());
+        assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
+        assertThat(root.getEndTime()).isNull();
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = WorkflowExecutionStatus.class, names = "PAUSED", mode = EnumSource.Mode.EXCLUDE)
+    void humanResponseRejectsNonPausedRootBeforeReadingOrWritingTask(WorkflowExecutionStatus status) {
+        WorkflowExecution root = pausedRoot("human-node");
+        root.setStatus(status);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+
+        assertThrows(ValidationException.class,
+                () -> service.respondToHumanTask("root", "task", response()));
+        verifyNoInteractions(tasks);
+        assertNoWrites(root, status);
+    }
+
+    @ParameterizedTest
+    @EnumSource(HumanTaskOutcome.class)
+    void humanResponseRejectsSameRootWrongCurrentNodeWithoutMutatingData(HumanTaskOutcome outcome) {
+        WorkflowExecution root = pausedRoot("new-node");
+        WorkflowTaskExecution task = humanTask("root", "old-node", outcome);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+
+        assertThrows(ValidationException.class,
+                () -> service.respondToHumanTask("root", "task", response()));
+        assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
+        assertUnanswered(task);
+    }
+
+    @Test
+    void humanResponseRejectsForeignRootWithoutMutatingData() {
+        WorkflowExecution root = pausedRoot("human-node");
+        WorkflowTaskExecution task = humanTask("other-root", "human-node", HumanTaskOutcome.APPROVED);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+
+        assertThrows(ResourceNotFoundException.class,
+                () -> service.respondToHumanTask("root", "task", response()));
+        assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
+        assertUnanswered(task);
+    }
+
+    @Test
+    void humanResponseRejectsMissingCurrentNodeWithoutMutatingData() {
+        WorkflowExecution root = pausedRoot(null);
+        WorkflowTaskExecution task = humanTask("root", "human-node", HumanTaskOutcome.APPROVED);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+
+        assertThrows(ValidationException.class,
+                () -> service.respondToHumanTask("root", "task", response()));
+        assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
+        assertUnanswered(task);
+    }
+
+    @ParameterizedTest
+    @EnumSource(HumanTaskOutcome.class)
+    void validHumanResponsePreservesPendingAndTerminalBehavior(HumanTaskOutcome outcome) {
+        WorkflowExecution root = pausedRoot("human-node");
+        WorkflowTaskExecution task = humanTask("root", "human-node", outcome);
+        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+        when(tasks.save(task)).thenReturn(task);
+
+        assertThat(service.respondToHumanTask("root", "task", response())).isSameAs(task);
+        verify(organizationAccess).assertSameOrganization("org");
+        verify(tasks).save(task);
+        HumanTaskExecutionData data = (HumanTaskExecutionData) task.getExecutionData();
+        assertThat(data.getCurrentOutcome()).isEqualTo(outcome);
+        assertThat(data.getActionTaken()).isEqualTo("action");
+        assertThat(data.getFormData()).containsEntry("example", "answer");
+        if (outcome == HumanTaskOutcome.PENDING) {
+            assertThat(task.getStatus()).isEqualTo(TaskExecutionStatus.PAUSED);
+            assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.PAUSED);
+            verify(roots, never()).save(any());
+            verifyNoInteractions(dispatcher);
+        } else {
+            assertThat(task.getStatus()).isEqualTo(outcome == HumanTaskOutcome.APPROVED
+                    ? TaskExecutionStatus.COMPLETED : TaskExecutionStatus.FAILED);
+            assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
+            assertThat(root.getEndTime()).isNull();
+            var order = inOrder(tasks, roots, dispatcher);
+            order.verify(tasks).save(task);
+            order.verify(roots).save(root);
+            order.verify(dispatcher).dispatch(ExecutionType.ASYNC, "root");
+        }
+    }
+
+    private void assertNoWrites(WorkflowExecution root, WorkflowExecutionStatus expected) {
+        assertThat(root.getStatus()).isEqualTo(expected);
+        verify(tasks, never()).save(any());
+        verify(roots, never()).save(any());
+        verifyNoInteractions(dispatcher);
+    }
+
+    private static void assertUnanswered(WorkflowTaskExecution task) {
+        HumanTaskExecutionData data = (HumanTaskExecutionData) task.getExecutionData();
+        assertThat(task.getStatus()).isEqualTo(TaskExecutionStatus.PAUSED);
+        assertThat(data.getActionTaken()).isNull();
+        assertThat(data.getCurrentOutcome()).isNull();
+        assertThat(data.getFormData()).isEmpty();
+        assertThat(data.getRespondedAt()).isNull();
+    }
+
+    private static WorkflowExecution pausedRoot(String nodeId) {
+        WorkflowExecution root = new WorkflowExecution();
+        root.setId("root");
+        root.setOrganizationId("org");
+        root.setCurrentTaskId(nodeId);
+        root.setExecutionType(ExecutionType.ASYNC);
+        root.setStatus(WorkflowExecutionStatus.PAUSED);
+        root.setEndTime(Instant.EPOCH);
+        return root;
+    }
+
+    private static WorkflowTaskExecution task(String rootId, String nodeId, String type, TaskExecutionStatus status) {
+        WorkflowTaskExecution task = new WorkflowTaskExecution();
+        task.setId("task");
+        task.setWorkflowExecutionId(rootId);
+        task.setTaskDefinitionId(nodeId);
+        task.setTaskType(type);
+        task.setStatus(status);
+        return task;
+    }
+
+    private static WorkflowTaskExecution humanTask(String rootId, String nodeId, HumanTaskOutcome outcome) {
+        WorkflowTaskExecution task = task(rootId, nodeId, "HUMAN_TASK", TaskExecutionStatus.PAUSED);
+        HumanTaskAction action = new HumanTaskAction();
+        action.setId("action");
+        action.setOutcome(outcome);
+        task.setExecutionData(HumanTaskExecutionData.builder().availableActions(List.of(action)).build());
+        return task;
+    }
+
+    private static HumanTaskResponse response() {
+        HumanTaskResponse response = new HumanTaskResponse();
+        response.setActionId("action");
+        response.setRespondedBy("test-responder");
+        response.setFormData(Map.of("example", "answer"));
+        return response;
+    }
+}
