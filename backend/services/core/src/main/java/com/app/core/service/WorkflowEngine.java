@@ -74,7 +74,7 @@ public class WorkflowEngine {
     }
 
     /**
-     * Process an execution message — claims non-terminal status → RUNNING and runs the workflow.
+     * Process an execution message — claims an eligible status → RUNNING atomically and runs the workflow.
      */
     public void processExecution(String executionId) {
         log.info("Processing execution: executionId={}", executionId);
@@ -82,27 +82,35 @@ public class WorkflowEngine {
         WorkflowExecution execution = executionRepository.findById(executionId)
                 .orElseThrow(() -> new IllegalStateException("Execution not found: " + executionId));
 
-        if (shouldSkipProcessing(execution)) {
+        WorkflowExecutionStatus observedStatus = execution.getStatus();
+        if (!isClaimable(observedStatus)) {
             log.warn("Skipping execution {} — status {}", executionId, execution.getStatus());
             return;
         }
 
         WorkflowDefinition definition = definitionResolver.resolveForExecution(execution);
 
+        // Resolve before claiming so a missing pinned definition leaves the
+        // execution eligible for a later corrected attempt.
+        if (executionRepository.claimRunning(executionId, observedStatus) != 1) {
+            log.info("Execution {} was already claimed or its status changed", executionId);
+            return;
+        }
+
+        // The repository updates only the persisted status/end time. Reflect
+        // those fields in this local snapshot for the RUNNING event.
         execution.setStatus(WorkflowExecutionStatus.RUNNING);
         execution.setEndTime(null);
-        executionRepository.save(execution);
 
         publishEvent(execution);
 
         CompletableFuture.runAsync(() -> executeWorkflow(definition, executionId), executor);
     }
 
-    private boolean shouldSkipProcessing(WorkflowExecution execution) {
-        WorkflowExecutionStatus status = execution.getStatus();
-        return WorkflowExecutionStatus.COMPLETED.equals(status)
-                || WorkflowExecutionStatus.FAILED.equals(status)
-                || WorkflowExecutionStatus.RUNNING.equals(status);
+    private boolean isClaimable(WorkflowExecutionStatus status) {
+        return WorkflowExecutionStatus.PENDING.equals(status)
+                || WorkflowExecutionStatus.QUEUED.equals(status)
+                || WorkflowExecutionStatus.PAUSED.equals(status);
     }
 
     private void publishEvent(WorkflowExecution execution) {

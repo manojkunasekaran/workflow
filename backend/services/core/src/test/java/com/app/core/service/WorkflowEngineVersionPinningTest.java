@@ -117,6 +117,18 @@ class WorkflowEngineVersionPinningTest {
         execution.setTaskOutputs(new ConcurrentHashMap<>());
         execution.setTaskExecutionSummaries(new ArrayList<>());
 
+        lenient().when(executionRepository.claimRunning(any(), any())).thenAnswer(invocation -> {
+            WorkflowExecutionStatus expected = invocation.getArgument(1);
+            synchronized (execution) {
+                if (execution.getStatus() != expected) {
+                    return 0L;
+                }
+                execution.setStatus(WorkflowExecutionStatus.RUNNING);
+                execution.setEndTime(null);
+                return 1L;
+            }
+        });
+
         when(executionRepository.findById("exec-pin-1")).thenReturn(Optional.of(execution));
         lenient().when(taskExecutionRepository.findAllByWorkflowExecutionId("exec-pin-1")).thenReturn(List.of());
         lenient().when(taskExecutionRepository.save(any(WorkflowTaskExecution.class))).thenAnswer(inv -> {
@@ -194,6 +206,7 @@ class WorkflowEngineVersionPinningTest {
 
         assertThat(execution.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
         verify(executionRepository, never()).save(any());
+        verify(executionRepository, never()).claimRunning(any(), any());
         verifyNoInteractions(definitionRepository, eventPublisher);
     }
 

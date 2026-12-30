@@ -40,6 +40,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 
 @ExtendWith(MockitoExtension.class)
 abstract class WorkflowEngineBranchJoinTestSupport {
@@ -99,6 +100,18 @@ abstract class WorkflowEngineBranchJoinTestSupport {
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setTaskOutputs(new ConcurrentHashMap<>());
         execution.setTaskExecutionSummaries(new ArrayList<>());
+
+        lenient().when(executionRepository.claimRunning(any(), any())).thenAnswer(invocation -> {
+            WorkflowExecutionStatus expected = invocation.getArgument(1);
+            synchronized (execution) {
+                if (execution.getStatus() != expected) {
+                    return 0L;
+                }
+                execution.setStatus(WorkflowExecutionStatus.RUNNING);
+                execution.setEndTime(null);
+                return 1L;
+            }
+        });
 
         when(executionRepository.findById("exec-1")).thenReturn(Optional.of(execution));
     }
