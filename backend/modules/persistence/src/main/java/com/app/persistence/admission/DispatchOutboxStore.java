@@ -99,6 +99,15 @@ public final class DispatchOutboxStore {
         }
     }
 
+    /** Majority-read preflight, not an exclusive reservation against subsequent expiry. */
+    public boolean holdsLease(Lease lease) {
+        try {
+            return rows.find(active(lease, now())).projection(new Document("_id", 1)).first() != null;
+        } catch (MongoException error) {
+            throw new StoreUnavailable();
+        }
+    }
+
     /** Caller must have independently established a correlated positive confirm AND no mandatory return. */
     public boolean markSent(Lease lease, ConfirmEvidence evidence) {
         Objects.requireNonNull(evidence);
