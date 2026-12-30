@@ -14,6 +14,7 @@ import com.app.common.model.task.execution.TaskExecutionResult;
 import com.app.common.model.task.parameters.ConnectorTaskParameters;
 import com.app.core.model.ExecutionContext;
 import com.app.core.service.CredentialProvider;
+import com.app.core.service.HttpExecutionMetadata;
 import com.app.core.service.TaskExecutor;
 import com.app.core.service.VariableResolver;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -31,7 +32,6 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import com.app.core.service.ScriptEvaluationService;
 
-import java.time.Instant;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -98,19 +98,13 @@ public class ConnectorTaskExecutor implements TaskExecutor {
         if (action.getFixedHeaders() != null) {
             action.getFixedHeaders().forEach(headers::add);
         }
-        applyAuth(manifest, params.getCredentialId(), headers, context);
+        HttpExecutionMetadata metadata = new HttpExecutionMetadata();
+        metadata.addSensitiveHeader(manifest.getAuthHeaderName());
+        applyAuth(manifest, params.getCredentialId(), headers, context, metadata);
 
         Map<String, Object> body = buildBody(action, resolvedInputs, context);
 
-        HttpTaskExecutionData.HttpRequestDetails requestDetails = HttpTaskExecutionData.HttpRequestDetails.builder()
-                .url(url)
-                .method(method.toUpperCase())
-                .headers(headersToMap(headers))
-                .body(body)
-                .timestamp(Instant.now())
-                .build();
-
-        log.info("Connector Request - URL: {}, Method: {}", url, method);
+        HttpTaskExecutionData.HttpRequestDetails requestDetails = metadata.request(url, method.toUpperCase(), headers);
 
         int maxRetries = Optional.ofNullable(params.getMaxRetries())
                 .orElse(action.getMaxRetries() != null ? action.getMaxRetries() : 3);
@@ -160,10 +154,10 @@ public class ConnectorTaskExecutor implements TaskExecutor {
                 }
 
             } catch (RestClientException e) {
-                log.error("Connector request failed with network error: {}", e.getMessage(), e);
+                log.warn("Connector request failed with transport error");
                 return TaskExecutionResult.builder()
                         .status(TaskExecutionResult.Status.FAILED)
-                        .errorMessage("Connector request failed: " + e.getMessage())
+                        .errorMessage("Connector request failed: transport error")
                         .build();
             }
         }
@@ -172,41 +166,31 @@ public class ConnectorTaskExecutor implements TaskExecutor {
         if (lastHttpError != null) {
             log.error("Connector request failed after {} attempt(s): {}", maxAttempts, lastHttpError.getStatusCode());
             Object errorBody = parseBody(lastHttpError.getResponseBodyAsString());
-            HttpTaskExecutionData.HttpResponseDetails errorResponseDetails = HttpTaskExecutionData.HttpResponseDetails.builder()
-                    .statusCode(lastHttpError.getStatusCode().value())
-                    .statusText(lastHttpError.getStatusCode().toString())
-                    .headers(headersToMap(lastHttpError.getResponseHeaders()))
-                    .body(errorBody)
-                    .timestamp(Instant.now())
-                    .build();
+            HttpExecutionMetadata.ResponseProjection safeResponse = metadata.response(
+                    lastHttpError.getStatusCode(), lastHttpError.getResponseHeaders(), errorBody);
             ConnectorTaskExecutionData errorExecutionData = ConnectorTaskExecutionData.builder()
                     .connectorId(manifest.getConnectorId())
                     .actionId(action.getActionId())
                     .request(requestDetails)
-                    .response(errorResponseDetails)
+                    .response(safeResponse.details())
                     .build();
             return TaskExecutionResult.builder()
                     .status(TaskExecutionResult.Status.FAILED)
                     .errorMessage("Connector request failed: " + lastHttpError.getStatusCode())
                     .executionData(errorExecutionData)
-                    .output(errorExecutionData.toOutputMap())
+                    .output(safeResponse.output())
                     .build();
         }
 
         Object parsedBody = parseBody(response.getBody());
-        HttpTaskExecutionData.HttpResponseDetails responseDetails = HttpTaskExecutionData.HttpResponseDetails.builder()
-                .statusCode(response.getStatusCode().value())
-                .statusText(response.getStatusCode().toString())
-                .headers(headersToMap(response.getHeaders()))
-                .body(parsedBody)
-                .timestamp(Instant.now())
-                .build();
+        HttpExecutionMetadata.ResponseProjection safeResponse = metadata.response(
+                response.getStatusCode(), response.getHeaders(), parsedBody);
 
         ConnectorTaskExecutionData executionData = ConnectorTaskExecutionData.builder()
                 .connectorId(manifest.getConnectorId())
                 .actionId(action.getActionId())
                 .request(requestDetails)
-                .response(responseDetails)
+                .response(safeResponse.details())
                 .build();
 
         log.info("Connector Response - Status: {}", response.getStatusCode());
@@ -214,11 +198,12 @@ public class ConnectorTaskExecutor implements TaskExecutor {
         return TaskExecutionResult.builder()
                 .status(TaskExecutionResult.Status.COMPLETED)
                 .executionData(executionData)
-                .output(executionData.toOutputMap())
+                .output(safeResponse.output())
                 .build();
     }
 
-    private void applyAuth(ConnectorManifest manifest, String credentialId, HttpHeaders headers, ExecutionContext context) {
+    private void applyAuth(ConnectorManifest manifest, String credentialId, HttpHeaders headers,
+                           ExecutionContext context, HttpExecutionMetadata metadata) {
         if (manifest.getAuthType() == ConnectorAuthType.NONE) {
             return;
         }
@@ -258,6 +243,7 @@ public class ConnectorTaskExecutor implements TaskExecutor {
             return;
         }
 
+        metadata.addCredentialValues(creds.values());
         switch (manifest.getAuthType()) {
             case BEARER_TOKEN -> {
                 String token = creds.get("token");
@@ -285,7 +271,10 @@ public class ConnectorTaskExecutor implements TaskExecutor {
                 if (manifest.getAuthType() == ConnectorAuthType.OAUTH2 && creds.containsKey("access_token")) {
                     headers.add(HttpHeaders.AUTHORIZATION, "Bearer " + creds.get("access_token"));
                 } else {
-                    creds.forEach(headers::add);
+                    creds.forEach((name, value) -> {
+                        metadata.addSensitiveHeader(name);
+                        headers.add(name, value);
+                    });
                 }
             }
         }
@@ -346,15 +335,4 @@ public class ConnectorTaskExecutor implements TaskExecutor {
         return body;
     }
 
-    private Map<String, String> headersToMap(HttpHeaders headers) {
-        Map<String, String> headerMap = new HashMap<>();
-        if (headers != null) {
-            headers.forEach((key, values) -> {
-                if (values != null && !values.isEmpty()) {
-                    headerMap.put(key, String.join(", ", values));
-                }
-            });
-        }
-        return headerMap;
-    }
 }

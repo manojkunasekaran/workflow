@@ -8,6 +8,7 @@ import com.app.common.model.task.TaskType;
 import com.app.common.model.task.WorkflowTask;
 import com.app.core.model.ExecutionContext;
 import com.app.core.service.CredentialProvider;
+import com.app.core.service.HttpExecutionMetadata;
 import com.app.core.service.TaskExecutor;
 import com.app.core.service.VariableResolver;
 import com.app.common.entity.WorkflowExecution;
@@ -26,8 +27,6 @@ import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
-import java.time.Instant;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -76,6 +75,8 @@ public class HttpTaskExecutor implements TaskExecutor {
             });
         }
 
+        HttpExecutionMetadata metadata = new HttpExecutionMetadata();
+
         // Apply credentials if provided
         String credentialId = params.getCredentialId();
         if (credentialId != null && !credentialId.isEmpty()) {
@@ -85,6 +86,7 @@ public class HttpTaskExecutor implements TaskExecutor {
                 IntegrationCredential credential = credentialOpt.get();
                 Map<String, String> creds = credential.getCredentials();
                 if (creds != null) {
+                    metadata.addCredentialValues(creds.values());
                     if ("BEARER_TOKEN".equals(credential.getType())) {
                         String token = creds.get("token");
                         if (token != null) {
@@ -100,28 +102,23 @@ public class HttpTaskExecutor implements TaskExecutor {
                         }
                     } else {
                         // For Custom or unknown types, fallback to iterating over map
-                        creds.forEach(headers::add);
+                        creds.forEach((name, value) -> {
+                            metadata.addSensitiveHeader(name);
+                            headers.add(name, value);
+                        });
                     }
                 }
-                log.info("Applied credentials for ID: {}", resolvedCredentialId);
+                log.info("Applied credentials to HTTP task");
             } else {
-                log.warn("Credential ID {} provided but not found", resolvedCredentialId);
+                log.warn("Provided HTTP credential was not found or accessible");
             }
         }
 
         // Resolve body (could be a string with expressions or a Map)
         Object resolvedBody = resolveBody(params.getBody(), context);
 
-        // Build request details for audit
-        HttpTaskExecutionData.HttpRequestDetails requestDetails = HttpTaskExecutionData.HttpRequestDetails.builder()
-                .url(url)
-                .method(method.toUpperCase())
-                .headers(headersToMap(headers))
-                .body(resolvedBody)
-                .timestamp(Instant.now())
-                .build();
-
-        log.info("HTTP Request - URL: {}, Method: {}", url, method);
+        // Keep the actual request unchanged; execution metadata is a separate safe projection.
+        HttpTaskExecutionData.HttpRequestDetails requestDetails = metadata.request(url, method.toUpperCase(), headers);
 
         HttpEntity<Object> requestEntity = new HttpEntity<>(resolvedBody, headers);
 
@@ -133,53 +130,41 @@ public class HttpTaskExecutor implements TaskExecutor {
                     requestEntity,
                     String.class);
         } catch (HttpStatusCodeException e) {
-            log.error("HTTP request failed with status: {}", e.getStatusCode(), e);
+            log.warn("HTTP request failed with status: {}", e.getStatusCode().value());
 
             Object errorBody = parseBody(e.getResponseBodyAsString());
 
-            HttpTaskExecutionData.HttpResponseDetails responseDetails = HttpTaskExecutionData.HttpResponseDetails
-                    .builder()
-                    .statusCode(e.getStatusCode().value())
-                    .statusText(e.getStatusCode().toString())
-                    .headers(headersToMap(e.getResponseHeaders()))
-                    .body(errorBody)
-                    .timestamp(Instant.now())
-                    .build();
+            HttpExecutionMetadata.ResponseProjection safeResponse = metadata.response(
+                    e.getStatusCode(), e.getResponseHeaders(), errorBody);
 
             HttpTaskExecutionData executionData = HttpTaskExecutionData.builder()
                     .request(requestDetails)
-                    .response(responseDetails)
+                    .response(safeResponse.details())
                     .build();
 
             return TaskExecutionResult.builder()
                     .status(TaskExecutionResult.Status.FAILED)
                     .errorMessage("HTTP request failed: " + e.getStatusCode())
                     .executionData(executionData)
-                    .output(buildOutput(executionData))
+                    .output(safeResponse.output())
                     .build();
         } catch (RestClientException e) {
-            log.error("HTTP request failed: {}", e.getMessage(), e);
+            log.warn("HTTP request failed with transport error");
             return TaskExecutionResult.builder()
                     .status(TaskExecutionResult.Status.FAILED)
-                    .errorMessage("HTTP request failed: " + e.getMessage())
+                    .errorMessage("HTTP request failed: transport error")
                     .build();
         }
 
         // Parse body once for both execution data and output
         Object parsedBody = parseBody(response.getBody());
 
-        // Build response details for audit
-        HttpTaskExecutionData.HttpResponseDetails responseDetails = HttpTaskExecutionData.HttpResponseDetails.builder()
-                .statusCode(response.getStatusCode().value())
-                .statusText(response.getStatusCode().toString())
-                .headers(headersToMap(response.getHeaders()))
-                .body(parsedBody)
-                .timestamp(Instant.now())
-                .build();
+        HttpExecutionMetadata.ResponseProjection safeResponse = metadata.response(
+                response.getStatusCode(), response.getHeaders(), parsedBody);
 
         HttpTaskExecutionData executionData = HttpTaskExecutionData.builder()
                 .request(requestDetails)
-                .response(responseDetails)
+                .response(safeResponse.details())
                 .build();
 
         log.info("HTTP Response - Status: {}", response.getStatusCode());
@@ -187,7 +172,7 @@ public class HttpTaskExecutor implements TaskExecutor {
         return TaskExecutionResult.builder()
                 .status(TaskExecutionResult.Status.COMPLETED)
                 .executionData(executionData)
-                .output(buildOutput(executionData))
+                .output(safeResponse.output())
                 .build();
     }
 
@@ -226,13 +211,4 @@ public class HttpTaskExecutor implements TaskExecutor {
         return body;
     }
 
-    private Map<String, String> headersToMap(HttpHeaders headers) {
-        Map<String, String> headerMap = new HashMap<>();
-        headers.forEach((key, values) -> {
-            if (values != null && !values.isEmpty()) {
-                headerMap.put(key, String.join(", ", values));
-            }
-        });
-        return headerMap;
-    }
 }

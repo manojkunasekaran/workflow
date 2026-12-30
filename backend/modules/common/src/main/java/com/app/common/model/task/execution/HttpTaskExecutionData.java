@@ -11,8 +11,9 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * Captures complete HTTP task execution details for audit trail.
- * Stores full request/response information for debugging and replay.
+ * Captures a projection of HTTP execution details for diagnostics.
+ * Raw request URLs, bodies and credential headers are not audit metadata; response
+ * data remains workflow data subject to execution-data access and retention policy.
  */
 @Data
 @Builder
@@ -40,7 +41,7 @@ public class HttpTaskExecutionData implements TaskExecutionData {
     }
 
     /**
-     * Details of the HTTP request that was sent
+     * Safe metadata describing the HTTP request that was sent
      */
     @Data
     @Builder
@@ -55,7 +56,7 @@ public class HttpTaskExecutionData implements TaskExecutionData {
     }
 
     /**
-     * Details of the HTTP response received
+     * Response metadata and workflow data
      */
     @Data
     @Builder
