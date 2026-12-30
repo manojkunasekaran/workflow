@@ -25,7 +25,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          digest=$(docker buildx imagetools inspect docker.io/library/rabbitmq:3.13.7-management | awk '/^Digest:/ { print $2; exit }')
+          token=$(curl -fsS --max-time 30 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/rabbitmq:pull' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          headers=$(mktemp)
+          manifest=$(mktemp)
+          trap 'rm -f "$headers" "$manifest"' EXIT
+          curl -fsS --max-time 30 -D "$headers" -o "$manifest" \
+            -H "Authorization: Bearer $token" -H "Accept: $accept" \
+            'https://registry-1.docker.io/v2/library/rabbitmq/manifests/3.13.7-management'
+          digest=$(awk 'tolower($1)=="docker-content-digest:" {gsub(/\r/,"",$2); print $2}' "$headers")
+          actual="sha256:$(sha256sum "$manifest" | cut -d ' ' -f1)"
+          [[ "$digest" == "$actual" ]]
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "Official 3.13.7-management manifest: $digest"
           echo "QA_IMAGE=docker.io/library/rabbitmq@$digest" >> "$GITHUB_ENV"
