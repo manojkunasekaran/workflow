@@ -112,21 +112,15 @@ public class WorkflowExecutionService {
         WorkflowExecution execution = executionRepository.findById(executionId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
 
-        WorkflowTaskExecution taskExecution = taskExecutionRepository.findById(taskExecutionId)
-                .orElseThrow(() -> new ResourceNotFoundException("WorkflowTaskExecution", taskExecutionId));
+        organizationAccess.assertSameOrganization(execution.getOrganizationId());
+        assertPaused(execution);
+        WorkflowTaskExecution taskExecution = requireCurrentTask(execution, executionId, taskExecutionId);
 
         if (!"FORM".equals(taskExecution.getTaskType())) {
             throw new ValidationException("Task is not a FORM");
         }
         if (!TaskExecutionStatus.COMPLETED.equals(taskExecution.getStatus())) {
             throw new ValidationException("Form step has not been submitted");
-        }
-        if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
-            throw new ValidationException(
-                    "Execution is not PAUSED, current: " + execution.getStatus());
-        }
-        if (!taskExecution.getTaskDefinitionId().equals(execution.getCurrentTaskId())) {
-            throw new ValidationException("Task does not match the execution's current task");
         }
 
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
@@ -286,6 +280,11 @@ public class WorkflowExecutionService {
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
         organizationAccess.assertSameOrganization(execution.getOrganizationId());
 
+        // Validate the root and current task before recording even a non-terminal
+        // response. The response service independently checks ownership/type/status.
+        assertPaused(execution);
+        requireCurrentTask(execution, executionId, taskExecutionId);
+
         WorkflowTaskExecution taskExecution = humanTaskResponseService.recordResponse(
                 executionId,
                 taskExecutionId,
@@ -297,13 +296,9 @@ public class WorkflowExecutionService {
             return taskExecution;
         }
 
-        if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
-            throw new ValidationException(
-                    "Execution is not PAUSED, current: " + execution.getStatus());
-        }
-        if (!taskExecution.getTaskDefinitionId().equals(execution.getCurrentTaskId())) {
-            throw new ValidationException("Task does not match the execution's current task");
-        }
+        // The legacy response write and root transition remain separate; a
+        // generation-aware transactional continuation is needed for concurrent resumes.
+        assertCurrentTask(execution, executionId, taskExecutionId, taskExecution);
 
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setEndTime(null);
@@ -317,5 +312,32 @@ public class WorkflowExecutionService {
         return taskExecutionRepository.findById(taskExecutionId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "WorkflowTaskExecution", taskExecutionId));
+    }
+
+    private static void assertPaused(WorkflowExecution execution) {
+        if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
+            throw new ValidationException(
+                    "Execution is not PAUSED, current: " + execution.getStatus());
+        }
+    }
+
+    private WorkflowTaskExecution requireCurrentTask(
+            WorkflowExecution execution, String executionId, String taskExecutionId) {
+        WorkflowTaskExecution taskExecution = taskExecutionRepository.findById(taskExecutionId)
+                .orElseThrow(() -> new ResourceNotFoundException("WorkflowTaskExecution", taskExecutionId));
+        assertCurrentTask(execution, executionId, taskExecutionId, taskExecution);
+        return taskExecution;
+    }
+
+    private static void assertCurrentTask(WorkflowExecution execution, String executionId,
+                                          String taskExecutionId, WorkflowTaskExecution taskExecution) {
+        if (!executionId.equals(taskExecution.getWorkflowExecutionId())) {
+            // Hide a task belonging to any other root, including another organization.
+            throw new ResourceNotFoundException("WorkflowTaskExecution", taskExecutionId);
+        }
+        if (execution.getCurrentTaskId() == null
+                || !execution.getCurrentTaskId().equals(taskExecution.getTaskDefinitionId())) {
+            throw new ValidationException("Task does not match the execution's current task");
+        }
     }
 }
