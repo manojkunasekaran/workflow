@@ -10,6 +10,7 @@ import com.app.core.model.ExecutionContext;
 import com.app.core.service.CredentialProvider;
 import com.app.core.service.VariableResolver;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.type.TypeReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -107,7 +108,7 @@ public class HttpTaskExecutorTest {
     }
 
     @Test
-    void execute_withBasicAuth_shouldInjectAuthorizationHeader() {
+    void execute_withBasicAuth_shouldInjectAuthorizationHeader() throws Exception {
         params.setCredentialId("cred-basic");
 
         IntegrationCredential cred = new IntegrationCredential();
@@ -119,9 +120,14 @@ public class HttpTaskExecutorTest {
 
         when(credentialProvider.resolveCredential(eq("cred-basic"), any(), any())).thenReturn(Optional.of(cred));
         when(restTemplate.exchange(anyString(), any(HttpMethod.class), any(HttpEntity.class), eq(String.class)))
-                .thenReturn(ResponseEntity.ok("{}"));
+                .thenReturn(ResponseEntity.ok("{\"account\":true}"));
+        when(objectMapper.readValue(eq("{\"account\":true}"), any(TypeReference.class)))
+                .thenReturn(Map.of("adminId", "admin", "role", "administrator", "echo", "pass YWRtaW46cGFzcw=="));
 
-        executor.execute(task, execution, context);
+        TaskExecutionResult result = executor.execute(task, execution, context);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.COMPLETED);
+        assertThat(result.getOutput().get("body")).isEqualTo(Map.of(
+                "adminId", "admin", "role", "administrator", "echo", "[REDACTED] [REDACTED]"));
 
         ArgumentCaptor<HttpEntity> entityCaptor = ArgumentCaptor.forClass(HttpEntity.class);
         verify(restTemplate).exchange(anyString(), any(HttpMethod.class), entityCaptor.capture(), eq(String.class));
@@ -202,6 +208,22 @@ public class HttpTaskExecutorTest {
         TaskExecutionResult transport = executor.execute(task, execution, context);
         assertThat(transport.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
         assertThat(transport.getErrorMessage()).isEqualTo("HTTP request failed: transport error");
+    }
+
+
+    @Test
+    void execute_ambiguousShortCredentialEchoFailsWithoutPersistingResponse() {
+        params.setHeaders(Map.of("Authorization", "Bearer x"));
+        when(restTemplate.exchange(anyString(), any(HttpMethod.class), any(HttpEntity.class), eq(String.class)))
+                .thenReturn(ResponseEntity.ok("ordinary text"));
+
+        TaskExecutionResult result = executor.execute(task, execution, context);
+        HttpTaskExecutionData data = (HttpTaskExecutionData) result.getExecutionData();
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).isEqualTo("Response withheld to protect credential material");
+        assertThat(data.getResponse().getBody()).isNull();
+        assertThat(data.getResponse().getStatusCode()).isEqualTo(200);
+        assertThat(result.getOutput()).isEmpty();
     }
 
 }

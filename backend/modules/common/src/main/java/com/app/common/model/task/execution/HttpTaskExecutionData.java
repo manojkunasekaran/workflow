@@ -29,6 +29,10 @@ public class HttpTaskExecutionData implements TaskExecutionData {
         return TaskType.HTTP_TASK.name();
     }
 
+    /**
+     * Projection from diagnostics only. HTTP executors provide the workflow output
+     * separately; persisted WorkflowExecution.taskOutputs is authoritative on resume.
+     */
     @Override
     public Map<String, Object> toOutputMap() {
         Map<String, Object> output = new HashMap<>();

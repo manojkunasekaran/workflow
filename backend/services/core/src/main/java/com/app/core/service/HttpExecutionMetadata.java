@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
@@ -29,6 +30,7 @@ import java.util.stream.Collectors;
  */
 public final class HttpExecutionMetadata {
 
+    public static final String WITHHELD_MESSAGE = "Response withheld to protect credential material";
     private static final String REDACTED = "[REDACTED]";
     private static final Set<String> AUDIT_HEADERS = Set.of(
             "accept", "content-type", "content-length", "content-encoding", "retry-after");
@@ -36,7 +38,12 @@ public final class HttpExecutionMetadata {
     private final Set<String> configuredSensitiveHeaders = new HashSet<>();
     private final Set<String> knownSecrets = new HashSet<>();
 
-    /** Values resolved from the integration credential, including custom headers. */
+    /** A genuine credential secret, not a public username/client identifier. */
+    public void addCredentialValue(String value) {
+        rememberSecret(value);
+    }
+
+    /** Values of explicitly configured custom credential headers. */
     public void addCredentialValues(Collection<String> values) {
         if (values != null) {
             values.forEach(this::rememberSecret);
@@ -54,9 +61,9 @@ public final class HttpExecutionMetadata {
         observeUrlCredentials(url);
         Pattern secrets = secretPattern();
         return HttpTaskExecutionData.HttpRequestDetails.builder()
-                .url(redact(originOnly(url), secrets))
-                .method(redact(method, secrets))
-                .headers(projectHeaders(headers, secrets, true))
+                .url(maskDiagnostic(originOnly(url), secrets))
+                .method(maskDiagnostic(method, secrets))
+                .headers(projectAuditHeaders(headers, secrets))
                 // Arbitrary request bodies are not an audit payload. Do not capture them.
                 .body(null)
                 .timestamp(Instant.now())
@@ -66,25 +73,30 @@ public final class HttpExecutionMetadata {
     public ResponseProjection response(HttpStatusCode status, HttpHeaders headers, Object body) {
         observeSensitiveHeaders(headers);
         Pattern secrets = secretPattern();
-        Object safeBody = redactBody(body, secrets);
-        HttpTaskExecutionData.HttpResponseDetails details = HttpTaskExecutionData.HttpResponseDetails.builder()
-                .statusCode(status.value())
-                .statusText(status.toString())
-                .headers(projectHeaders(headers, secrets, true))
-                .body(safeBody)
-                .timestamp(Instant.now())
-                .build();
-
-        // Workflow outputs are also persisted. Preserve non-sensitive response headers
-        // (e.g. pagination links), but never carry known credentials or secret headers.
-        Map<String, Object> output = new LinkedHashMap<>();
-        output.put("statusCode", status.value());
-        output.put("headers", projectHeaders(headers, secrets, false));
-        output.put("body", safeBody);
-        return new ResponseProjection(details, output);
+        HttpTaskExecutionData.HttpResponseDetails.HttpResponseDetailsBuilder details =
+                HttpTaskExecutionData.HttpResponseDetails.builder()
+                        .statusCode(status.value())
+                        .statusText(status.toString())
+                        .headers(projectAuditHeaders(headers, secrets))
+                        .timestamp(Instant.now());
+        try {
+            Object safeBody = redactBody(body, secrets);
+            // Workflow outputs are also persisted. Preserve non-sensitive response headers
+            // (e.g. pagination links), but never carry known credentials or secret headers.
+            Map<String, Object> output = new LinkedHashMap<>();
+            output.put("statusCode", status.value());
+            output.put("headers", projectWorkflowHeaders(headers, secrets));
+            output.put("body", safeBody);
+            return new ResponseProjection(details.body(safeBody).build(), output, false);
+        } catch (UnsafeResponseDataException ignored) {
+            // No partial result: changing keys/types or ambiguously editing a short secret
+            // could corrupt workflow behavior. Withhold data and make the failure explicit.
+            return new ResponseProjection(details.body(null).build(), Map.of(), true);
+        }
     }
 
-    public record ResponseProjection(HttpTaskExecutionData.HttpResponseDetails details, Map<String, Object> output) {}
+    public record ResponseProjection(HttpTaskExecutionData.HttpResponseDetails details,
+                                     Map<String, Object> output, boolean withheld) {}
 
     private boolean isSensitiveHeader(String name) {
         if (name == null) {
@@ -93,6 +105,11 @@ public final class HttpExecutionMetadata {
         String lower = name.toLowerCase(Locale.ROOT);
         if (configuredSensitiveHeaders.contains(lower)) {
             return true;
+        }
+        // CORS capability declarations are not credential material (e.g. the boolean
+        // Access-Control-Allow-Credentials header). A configured secret still wins above.
+        if (lower.startsWith("access-control-")) {
+            return false;
         }
         String normalized = lower.replace("-", "").replace("_", "");
         return normalized.contains("authorization") || normalized.contains("authenticate")
@@ -118,6 +135,11 @@ public final class HttpExecutionMetadata {
                 return;
             }
             String lower = name.toLowerCase(Locale.ROOT);
+            // Authentication challenges are omitted as metadata but aren't submitted credentials.
+            if (("www-authenticate".equals(lower) || "proxy-authenticate".equals(lower))
+                    && !configuredSensitiveHeaders.contains(lower)) {
+                return;
+            }
             for (String value : values) {
                 rememberSecret(value);
                 if (value == null) {
@@ -151,8 +173,9 @@ public final class HttpExecutionMetadata {
             URI uri = new URI(url);
             if (uri.getUserInfo() != null) {
                 rememberSecret(uri.getUserInfo());
-                for (String part : uri.getUserInfo().split(":", 2)) {
-                    rememberSecret(part);
+                int separator = uri.getUserInfo().indexOf(':');
+                if (separator >= 0) {
+                    rememberSecret(uri.getUserInfo().substring(separator + 1));
                 }
             }
             if (uri.getRawQuery() != null) {
@@ -196,23 +219,68 @@ public final class HttpExecutionMetadata {
         return Pattern.compile(alternatives);
     }
 
-    private static String redact(String value, Pattern secrets) {
-        return value == null || secrets == null ? value : secrets.matcher(value).replaceAll(REDACTED);
+    private static boolean containsSecret(String value, Pattern secrets) {
+        return value != null && secrets != null && secrets.matcher(value).find();
     }
 
-    private Map<String, String> projectHeaders(HttpHeaders headers, Pattern secrets, boolean auditOnly) {
+    private static String redactText(String value, Pattern secrets) {
+        if (value == null || secrets == null) {
+            return value;
+        }
+        Matcher matcher = secrets.matcher(value);
+        StringBuilder safe = new StringBuilder();
+        while (matcher.find()) {
+            if (matcher.group().length() < 8
+                    && ((matcher.start() > 0 && isWord(value.codePointBefore(matcher.start())))
+                    || (matcher.end() < value.length() && isWord(value.codePointAt(matcher.end()))))) {
+                // A short embedded literal could be an actual credential or coincidental
+                // text. Do not leak it, and do not silently corrupt unrelated text either.
+                throw new UnsafeResponseDataException();
+            }
+            matcher.appendReplacement(safe, Matcher.quoteReplacement(REDACTED));
+        }
+        matcher.appendTail(safe);
+        return safe.toString();
+    }
+
+    private static boolean isWord(int codePoint) {
+        return Character.isLetterOrDigit(codePoint) || codePoint == '_';
+    }
+
+    private static String maskDiagnostic(String value, Pattern secrets) {
+        try {
+            return redactText(value, secrets);
+        } catch (UnsafeResponseDataException ignored) {
+            // Diagnostic text is optional; omit the whole ambiguous value rather than
+            // change it or leak it. The workflow result is handled separately below.
+            return REDACTED;
+        }
+    }
+
+    private Map<String, String> projectAuditHeaders(HttpHeaders headers, Pattern secrets) {
         Map<String, String> result = new LinkedHashMap<>();
         if (headers != null) {
             headers.forEach((name, values) -> {
-                if (isSensitiveHeader(name) || (auditOnly && !AUDIT_HEADERS.contains(name.toLowerCase(Locale.ROOT)))
-                        || values == null || values.isEmpty()) {
+                if (!isSensitiveHeader(name) && AUDIT_HEADERS.contains(name.toLowerCase(Locale.ROOT))
+                        && !containsSecret(name, secrets) && values != null && !values.isEmpty()) {
+                    result.put(name, maskDiagnostic(String.join(", ", values), secrets));
+                }
+            });
+        }
+        return result;
+    }
+
+    private Map<String, String> projectWorkflowHeaders(HttpHeaders headers, Pattern secrets) {
+        Map<String, String> result = new LinkedHashMap<>();
+        if (headers != null) {
+            headers.forEach((name, values) -> {
+                if (isSensitiveHeader(name) || values == null || values.isEmpty()) {
                     return;
                 }
-                String safeName = redact(name, secrets);
-                // A dynamic header name containing a known credential must not leak it.
-                if (name.equals(safeName)) {
-                    result.put(name, redact(String.join(", ", values), secrets));
+                if (containsSecret(name, secrets)) {
+                    throw new UnsafeResponseDataException();
                 }
+                result.put(name, redactText(String.join(", ", values), secrets));
             });
         }
         return result;
@@ -223,11 +291,18 @@ public final class HttpExecutionMetadata {
             return body;
         }
         if (body instanceof String text) {
-            return redact(text, secrets);
+            return redactText(text, secrets);
         }
         if (body instanceof Map<?, ?> map) {
             Map<String, Object> safe = new LinkedHashMap<>();
-            map.forEach((key, value) -> safe.put(redact(String.valueOf(key), secrets), redactBody(value, secrets)));
+            map.forEach((key, value) -> {
+                // JSON field names are part of the contract. Never rename or silently
+                // overwrite them due to a credential collision.
+                if (!(key instanceof String name) || containsSecret(name, secrets)) {
+                    throw new UnsafeResponseDataException();
+                }
+                safe.put(name, redactBody(value, secrets));
+            });
             return safe;
         }
         if (body instanceof List<?> values) {
@@ -236,12 +311,18 @@ public final class HttpExecutionMetadata {
             return safe;
         }
         if (body instanceof Number || body instanceof Boolean) {
-            String text = String.valueOf(body);
-            if (secrets.matcher(text).matches()) {
-                return REDACTED;
+            if (containsSecret(String.valueOf(body), secrets)) {
+                throw new UnsafeResponseDataException();
             }
+            return body;
         }
-        return body;
+        // The response parser normally emits only JSON values or a raw string. An
+        // unexpected opaque object cannot be inspected safely for known credentials.
+        throw new UnsafeResponseDataException();
+    }
+
+    private static final class UnsafeResponseDataException extends RuntimeException {
+        // Never include the matched value, field name, or payload in the exception.
     }
 
     private static String originOnly(String url) {

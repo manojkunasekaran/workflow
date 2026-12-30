@@ -86,22 +86,24 @@ public class HttpTaskExecutor implements TaskExecutor {
                 IntegrationCredential credential = credentialOpt.get();
                 Map<String, String> creds = credential.getCredentials();
                 if (creds != null) {
-                    metadata.addCredentialValues(creds.values());
                     if ("BEARER_TOKEN".equals(credential.getType())) {
                         String token = creds.get("token");
                         if (token != null) {
+                            metadata.addCredentialValue(token);
                             headers.add(HttpHeaders.AUTHORIZATION, "Bearer " + token);
                         }
                     } else if ("BASIC_AUTH".equals(credential.getType())) {
                         String username = creds.get("username");
                         String password = creds.get("password");
                         if (username != null && password != null) {
+                            metadata.addCredentialValue(password);
                             String auth = username + ":" + password;
                             String encoded = java.util.Base64.getEncoder().encodeToString(auth.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                             headers.add(HttpHeaders.AUTHORIZATION, "Basic " + encoded);
                         }
                     } else {
-                        // For Custom or unknown types, fallback to iterating over map
+                        // For Custom or unknown types, every supplied value is a credential header.
+                        metadata.addCredentialValues(creds.values());
                         creds.forEach((name, value) -> {
                             metadata.addSensitiveHeader(name);
                             headers.add(name, value);
@@ -144,7 +146,8 @@ public class HttpTaskExecutor implements TaskExecutor {
 
             return TaskExecutionResult.builder()
                     .status(TaskExecutionResult.Status.FAILED)
-                    .errorMessage("HTTP request failed: " + e.getStatusCode())
+                    .errorMessage("HTTP request failed: " + e.getStatusCode()
+                            + (safeResponse.withheld() ? "; " + HttpExecutionMetadata.WITHHELD_MESSAGE : ""))
                     .executionData(executionData)
                     .output(safeResponse.output())
                     .build();
@@ -170,7 +173,8 @@ public class HttpTaskExecutor implements TaskExecutor {
         log.info("HTTP Response - Status: {}", response.getStatusCode());
 
         return TaskExecutionResult.builder()
-                .status(TaskExecutionResult.Status.COMPLETED)
+                .status(safeResponse.withheld() ? TaskExecutionResult.Status.FAILED : TaskExecutionResult.Status.COMPLETED)
+                .errorMessage(safeResponse.withheld() ? HttpExecutionMetadata.WITHHELD_MESSAGE : null)
                 .executionData(executionData)
                 .output(safeResponse.output())
                 .build();

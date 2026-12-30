@@ -176,7 +176,8 @@ public class ConnectorTaskExecutor implements TaskExecutor {
                     .build();
             return TaskExecutionResult.builder()
                     .status(TaskExecutionResult.Status.FAILED)
-                    .errorMessage("Connector request failed: " + lastHttpError.getStatusCode())
+                    .errorMessage("Connector request failed: " + lastHttpError.getStatusCode()
+                            + (safeResponse.withheld() ? "; " + HttpExecutionMetadata.WITHHELD_MESSAGE : ""))
                     .executionData(errorExecutionData)
                     .output(safeResponse.output())
                     .build();
@@ -196,7 +197,8 @@ public class ConnectorTaskExecutor implements TaskExecutor {
         log.info("Connector Response - Status: {}", response.getStatusCode());
 
         return TaskExecutionResult.builder()
-                .status(TaskExecutionResult.Status.COMPLETED)
+                .status(safeResponse.withheld() ? TaskExecutionResult.Status.FAILED : TaskExecutionResult.Status.COMPLETED)
+                .errorMessage(safeResponse.withheld() ? HttpExecutionMetadata.WITHHELD_MESSAGE : null)
                 .executionData(executionData)
                 .output(safeResponse.output())
                 .build();
@@ -243,11 +245,11 @@ public class ConnectorTaskExecutor implements TaskExecutor {
             return;
         }
 
-        metadata.addCredentialValues(creds.values());
         switch (manifest.getAuthType()) {
             case BEARER_TOKEN -> {
                 String token = creds.get("token");
                 if (token != null) {
+                    metadata.addCredentialValue(token);
                     String prefix = manifest.getAuthHeaderPrefix() != null ? manifest.getAuthHeaderPrefix() : "Bearer ";
                     headers.add(HttpHeaders.AUTHORIZATION, prefix + token);
                 }
@@ -255,6 +257,7 @@ public class ConnectorTaskExecutor implements TaskExecutor {
             case API_KEY -> {
                 String headerName = manifest.getAuthHeaderName();
                 if (headerName != null && creds.get("apiKey") != null) {
+                    metadata.addCredentialValue(creds.get("apiKey"));
                     headers.add(headerName, creds.get("apiKey"));
                 }
             }
@@ -262,6 +265,7 @@ public class ConnectorTaskExecutor implements TaskExecutor {
                 String username = creds.get("username");
                 String password = creds.get("password");
                 if (username != null && password != null) {
+                    metadata.addCredentialValue(password);
                     String encoded = Base64.getEncoder().encodeToString(
                             (username + ":" + password).getBytes());
                     headers.add(HttpHeaders.AUTHORIZATION, "Basic " + encoded);
@@ -269,8 +273,12 @@ public class ConnectorTaskExecutor implements TaskExecutor {
             }
             case CUSTOM_HEADER, OAUTH2 -> {
                 if (manifest.getAuthType() == ConnectorAuthType.OAUTH2 && creds.containsKey("access_token")) {
+                    metadata.addCredentialValue(creds.get("access_token"));
+                    metadata.addCredentialValue(creds.get("refresh_token"));
+                    metadata.addCredentialValue(creds.get("client_secret"));
                     headers.add(HttpHeaders.AUTHORIZATION, "Bearer " + creds.get("access_token"));
                 } else {
+                    metadata.addCredentialValues(creds.values());
                     creds.forEach((name, value) -> {
                         metadata.addSensitiveHeader(name);
                         headers.add(name, value);
