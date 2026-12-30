@@ -71,7 +71,6 @@ import java.util.stream.Collectors;
  */
 @Slf4j
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE)
 @RequiredArgsConstructor
 public class DataMigrationStartupRunner {
 
@@ -97,6 +96,7 @@ public class DataMigrationStartupRunner {
     private final OAuthStateRepository oauthStateRepository;
 
     @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.HIGHEST_PRECEDENCE + 1) // Required persistence indexes are established first.
     public void runMigrations() {
         log.info("Starting enterprise data consistency and migration check...");
         executeMigrationStep("migrateLegacyDefaultOrgToPlatformAdminOrg", this::migrateLegacyDefaultOrgToPlatformAdminOrg);

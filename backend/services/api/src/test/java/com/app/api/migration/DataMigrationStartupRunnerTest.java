@@ -2,6 +2,7 @@ package com.app.api.migration;
 
 import com.app.api.service.TriggerActivationService;
 import com.app.api.service.form.FormRegistrationService;
+import com.app.common.constant.CollectionNames;
 import com.app.common.entity.Organization;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
@@ -11,6 +12,8 @@ import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookConfig;
+import com.app.persistence.config.PersistenceIndexConfiguration;
+import com.app.persistence.config.properties.WorkflowPersistenceProperties;
 import com.app.persistence.repository.AuthSessionRepository;
 import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.FormRegistrationRepository;
@@ -33,7 +36,17 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.InOrder;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.index.IndexDefinition;
+import org.springframework.data.mongodb.core.index.IndexField;
+import org.springframework.data.mongodb.core.index.IndexInfo;
+import org.springframework.data.mongodb.core.index.IndexOperations;
 
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
@@ -49,6 +62,7 @@ import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -70,6 +84,9 @@ class DataMigrationStartupRunnerTest {
     @Mock private ConnectorManifestRepository connectorManifestRepository;
     @Mock private AuthSessionRepository authSessionRepository;
     @Mock private OAuthStateRepository oauthStateRepository;
+    @Mock private MongoTemplate mongoTemplate;
+    @Mock private IndexOperations versionIndexOps;
+    @Mock private IndexOperations secondaryIndexOps;
 
     private DataMigrationStartupRunner runner;
 
@@ -382,6 +399,61 @@ class DataMigrationStartupRunnerTest {
         verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
         verify(workflowDefinitionRepository, never()).save(any());
         verify(triggerActivationService, never()).sync(any());
+    }
+
+    @Test
+    void applicationReadyCreatesAndVerifiesRequiredIndexBeforeMigrationInserts() {
+        WorkflowDefinition legacy = activeLegacy("wf-index-order");
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.insert(any(WorkflowVersion.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(workflowDefinitionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_AUDIT_LOGS)).thenReturn(secondaryIndexOps);
+        when(mongoTemplate.indexOps(CollectionNames.TRIGGER_MCP_LOGS)).thenReturn(secondaryIndexOps);
+        when(versionIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("organizationId", Sort.Direction.ASC),
+                IndexField.create("workflowDefinitionId", Sort.Direction.ASC),
+                IndexField.create("version", Sort.Direction.ASC)),
+                "org_workflow_version_unique", true, false, null)));
+
+        try (AnnotationConfigApplicationContext context = startupListenerContext()) {
+            publishReady(context);
+        }
+
+        InOrder order = inOrder(versionIndexOps, workflowVersionRepository);
+        order.verify(versionIndexOps).ensureIndex(any(IndexDefinition.class));
+        order.verify(versionIndexOps).getIndexInfo();
+        order.verify(workflowVersionRepository).insert(any(WorkflowVersion.class));
+        assertThat(legacy.getStatus()).isEqualTo(WorkflowStatus.PUBLISHED);
+    }
+
+    @Test
+    void applicationReadyIndexConflictPreventsMigration() {
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
+        when(versionIndexOps.ensureIndex(any(IndexDefinition.class)))
+                .thenThrow(new IllegalStateException("Required index conflict"));
+
+        try (AnnotationConfigApplicationContext context = startupListenerContext()) {
+            assertThatThrownBy(() -> publishReady(context))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Required index conflict");
+        }
+
+        verifyNoInteractions(workflowDefinitionRepository, workflowVersionRepository);
+    }
+
+    private AnnotationConfigApplicationContext startupListenerContext() {
+        AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+        context.registerBean(MongoTemplate.class, () -> mongoTemplate);
+        context.register(WorkflowPersistenceProperties.class, PersistenceIndexConfiguration.class);
+        context.registerBean(DataMigrationStartupRunner.class, () -> runner);
+        context.refresh();
+        return context;
+    }
+
+    private void publishReady(AnnotationConfigApplicationContext context) {
+        context.publishEvent(new ApplicationReadyEvent(new SpringApplication(DataMigrationStartupRunner.class),
+                new String[0], context, Duration.ZERO));
     }
 
     private WorkflowDefinition activeLegacy(String id) {

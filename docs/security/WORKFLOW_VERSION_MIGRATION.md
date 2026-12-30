@@ -43,13 +43,32 @@ workflows continue to migrate to drafts.
 The version migration is a required startup step; failures propagate rather
 than being swallowed by best-effort cleanup, and application startup must not
 report successful migration when this invariant cannot be established.
+The existing persistence startup listener now runs before the migration
+listener and creates/verifies the required named unique compound MongoDB
+index `org_workflow_version_unique` on
+`organizationId, workflowDefinitionId, version`. It rejects missing,
+non-unique, sparse, partial, mismatched or expiring index definitions and
+propagates database/index conflicts; it never drops indexes or deletes data
+to make startup pass. Only the unrelated secondary-index setup remains
+best-effort. Setting `workflow.persistence.indexes.ensure-on-startup=false`
+disables programmatic creation, not verification of the externally
+provisioned required index. In-memory test deployments that explicitly
+disable the persistence module do not register this MongoDB startup listener.
+
+The unique index prevents concurrent inserts of the same tenant/workflow/
+version. An overlapping writer can fail startup and must retry after the
+first migration completes; it must not overwrite the winning snapshot.
+This is not a distributed migration lock or proof of atomic publication.
 
 ## Release and operations
 
 - Back up workflows, version history and trigger registrations before
   migration. Run the migration with a single writer and quiesced workflow
-  edits/trigger traffic. Verify the unique organization/workflow/version
-  index is present before rolling out additional instances.
+  edits/trigger traffic. A missing/mismatched index or conflicting duplicate
+  data blocks startup; reconcile from an authoritative backup with an
+  administrator (no automatic deletions). For externally managed indexes
+  verify the required exact definition and grant the startup role permission
+  to list index metadata before rolling out additional instances.
 - Verify that every published pointer resolves in its own tenant, and smoke
   test the registered triggers and workflow execution on a representative
   real MongoDB deployment before enabling production traffic.
@@ -77,6 +96,14 @@ publication). Run the focused suite from the backend project:
 ```sh
 mvn -pl services/api -am -Dtest=DataMigrationStartupRunnerTest -Dsurefire.failIfNoSpecifiedTests=false test
 ```
+
+`PersistenceIndexConfigurationTest` verifies required index creation and
+metadata, externally managed index validation, critical failure and conflict
+propagation, rejection of incorrect index definitions, and unchanged
+best-effort secondary indexes. The migration suite dispatches a real Spring
+ApplicationReadyEvent to confirm index creation/verification occurs before
+snapshot insertion and a required-index conflict prevents the migration
+listener from running.
 
 Mocked tests prove the migration's control flow and failure ordering; they
 do not establish database durability or multi-instance correctness.
