@@ -75,6 +75,9 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class DataMigrationStartupRunner {
 
+    private static final int LEGACY_PUBLISHED_VERSION = 1;
+    private static final String LEGACY_VERSION_MIGRATION_NOTE = "Migrated legacy workflow";
+
     private final OrganizationRepository organizationRepository;
     private final OrganizationMembershipRepository membershipRepository;
     private final UserAccountRepository userAccountRepository;
@@ -101,7 +104,9 @@ public class DataMigrationStartupRunner {
 
         executeMigrationStep("ensureOrganizationSettingsInitialized", this::ensureOrganizationSettingsInitialized);
         executeMigrationStep("migrateOrphanWorkflowDefinitions", () -> migrateOrphanWorkflowDefinitions(defaultOrgId));
-        executeMigrationStep("migrateLegacyWorkflowVersioning", this::migrateLegacyWorkflowVersioning);
+        // Publication without a valid immutable snapshot is unsafe. Unlike best-effort legacy
+        // cleanup, this step must fail application startup if its invariant cannot be established.
+        migrateLegacyWorkflowVersioning();
         executeMigrationStep("migrateOrphanCredentials", () -> migrateOrphanCredentials(defaultOrgId));
         executeMigrationStep("migrateOrphanExecutions", () -> migrateOrphanExecutions(defaultOrgId));
         executeMigrationStep("migrateOrphanIntegrations", () -> migrateOrphanIntegrations(defaultOrgId));
@@ -437,46 +442,49 @@ public class DataMigrationStartupRunner {
             if (def.getId() != null && def.getId().startsWith("draft_")) {
                 continue;
             }
-            if (def.getStatus() != null) {
+            if (WorkflowStatus.DRAFT.equals(def.getStatus())) {
                 continue;
             }
+
             String orgId = def.getOrganizationId();
             String defId = def.getId();
             if (orgId == null || orgId.isBlank() || defId == null || defId.isBlank()) {
+                throw versionMigrationFailure(def, "Workflow identity is missing");
+            }
+
+            if (WorkflowStatus.PUBLISHED.equals(def.getStatus())) {
+                requirePublishedSnapshot(def);
                 continue;
             }
-
-            if (def.getDraftVersion() == null || def.getDraftVersion() < 1) {
-                def.setDraftVersion(1);
+            if (def.getPublishedVersion() != null) {
+                throw versionMigrationFailure(def, "Legacy workflow has an unexpected published-version pointer");
             }
 
-            if (hasActiveLegacyTrigger(def)) {
-                def.setPublishedVersion(1);
+            // A prior interrupted migration may have inserted v1 without updating the definition.
+            // Only resume our own identifiable v1; never overwrite a snapshot or invent prior history.
+            var existingHistory = workflowVersionRepository.findTopByOrganizationIdAndWorkflowDefinitionIdOrderByVersionDesc(
+                    orgId, defId);
+            if (existingHistory.isPresent() || hasActiveLegacyTrigger(def)) {
+                WorkflowVersion v1 = existingHistory.isPresent()
+                        ? requireResumableLegacySnapshot(def, existingHistory.get())
+                        : insertLegacySnapshot(def);
+
+                // Register using the immutable snapshot, not the mutable legacy definition.
+                // Commit the publication pointer last so a failed snapshot/registration write leaves
+                // status unset and the migration can resume on the next startup.
+                ensureLegacyTriggerRegistrationSynced(snapshotMapper.toReadOnlyDefinition(v1));
+                if (def.getDraftVersion() == null || def.getDraftVersion() < 1) {
+                    def.setDraftVersion(1);
+                }
+                def.setPublishedVersion(LEGACY_PUBLISHED_VERSION);
                 def.setStatus(WorkflowStatus.PUBLISHED);
                 def.setHasUnpublishedChanges(false);
-                WorkflowDefinition saved = workflowDefinitionRepository.save(def);
-
-                WorkflowVersion v1 = null;
-                if (!workflowVersionRepository.existsByOrganizationIdAndWorkflowDefinitionId(orgId, defId)) {
-                    v1 = snapshotMapper.toSnapshot(
-                            saved,
-                            1,
-                            WorkflowVersionSnapshotType.PUBLISHED,
-                            null,
-                            null,
-                            "Migrated legacy workflow",
-                            null);
-                    if (v1.getId() == null) {
-                        v1.setId(UUID.randomUUID().toString());
-                    }
-                    v1 = workflowVersionRepository.save(v1);
-                }
-
-                WorkflowDefinition publishedView = v1 != null ? snapshotMapper.toReadOnlyDefinition(v1) : saved;
-                ensureLegacyTriggerRegistrationSynced(publishedView);
+                workflowDefinitionRepository.save(def);
                 publishedMigrated++;
             } else {
-                def.setPublishedVersion(null);
+                if (def.getDraftVersion() == null || def.getDraftVersion() < 1) {
+                    def.setDraftVersion(1);
+                }
                 def.setStatus(WorkflowStatus.DRAFT);
                 def.setHasUnpublishedChanges(true);
                 workflowDefinitionRepository.save(def);
@@ -488,6 +496,65 @@ public class DataMigrationStartupRunner {
             log.info("Migrated legacy workflow versioning: {} published, {} draft",
                     publishedMigrated, draftMigrated);
         }
+    }
+
+    private WorkflowVersion insertLegacySnapshot(WorkflowDefinition def) {
+        WorkflowVersion snapshot = snapshotMapper.toSnapshot(
+                def, LEGACY_PUBLISHED_VERSION, WorkflowVersionSnapshotType.PUBLISHED,
+                null, null, LEGACY_VERSION_MIGRATION_NOTE, null);
+        snapshot.setId(UUID.randomUUID().toString());
+        return workflowVersionRepository.insert(snapshot);
+    }
+
+    private void requirePublishedSnapshot(WorkflowDefinition def) {
+        if (def.getPublishedVersion() == null || def.getPublishedVersion() < 1) {
+            throw versionMigrationFailure(def, "Published workflow lacks a valid version pointer");
+        }
+        var snapshot = workflowVersionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                def.getOrganizationId(), def.getId(), def.getPublishedVersion());
+        if (snapshot.isEmpty() || snapshot.get().getSnapshotType() != WorkflowVersionSnapshotType.PUBLISHED) {
+            // Even v1 of an already-published workflow cannot safely be rebuilt from its current
+            // draft: the missing snapshot may have been edited or deleted after publication.
+            throw versionMigrationFailure(def, "Published snapshot is absent or invalid; restore authoritative history");
+        }
+    }
+
+    private WorkflowVersion requireResumableLegacySnapshot(WorkflowDefinition def, WorkflowVersion existing) {
+        if (!Objects.equals(existing.getVersion(), LEGACY_PUBLISHED_VERSION)
+                || existing.getSnapshotType() != WorkflowVersionSnapshotType.PUBLISHED
+                || !LEGACY_VERSION_MIGRATION_NOTE.equals(existing.getChangeNote())
+                || existing.getPublishedBy() != null
+                || existing.getPublishedByEmail() != null
+                || existing.getRestoredFromVersion() != null) {
+            throw versionMigrationFailure(def, "Legacy workflow has unexpected version history; reconcile from backup");
+        }
+
+        // Normalize through the existing snapshot mapper, and compare every persisted content
+        // field (not timestamps or actor metadata). Changes since the partial write need operator
+        // reconciliation; even a migration-created snapshot must never be overwritten.
+        WorkflowVersion expected = snapshotMapper.toSnapshot(
+                def, LEGACY_PUBLISHED_VERSION, WorkflowVersionSnapshotType.PUBLISHED,
+                null, null, LEGACY_VERSION_MIGRATION_NOTE, null);
+        if (!sameSnapshotContent(existing, expected)) {
+            throw versionMigrationFailure(def, "Legacy definition changed since the migration snapshot; reconcile from backup");
+        }
+        return existing;
+    }
+
+    private boolean sameSnapshotContent(WorkflowVersion existing, WorkflowVersion expected) {
+        return Objects.equals(existing.getName(), expected.getName())
+                && Objects.equals(existing.getTasks(), expected.getTasks())
+                && Objects.equals(existing.getTrigger(), expected.getTrigger())
+                && Objects.equals(existing.getLayout(), expected.getLayout())
+                && Objects.equals(existing.getVariables(), expected.getVariables())
+                && Objects.equals(existing.getInputs(), expected.getInputs())
+                && Objects.equals(existing.getIntegrationId(), expected.getIntegrationId())
+                && Objects.equals(existing.getUseCaseTitle(), expected.getUseCaseTitle())
+                && Objects.equals(existing.getUseCaseDescription(), expected.getUseCaseDescription());
+    }
+
+    private IllegalStateException versionMigrationFailure(WorkflowDefinition def, String reason) {
+        return new IllegalStateException("Workflow version migration failed for workflow " + def.getId() + ": " + reason);
     }
 
     private boolean hasActiveLegacyTrigger(WorkflowDefinition def) {
