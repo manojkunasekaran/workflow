@@ -272,8 +272,8 @@ With Docker Compose, the Core and API containers also expose JVM debug ports (90
 ### Tests
 
 ```bash
-# Backend (unit, integration and architecture tests)
-cd backend && mvn test
+# Backend (unit, architecture and in-process API/engine E2E tests)
+cd backend && mvn -B -ntp verify
 
 # Frontend unit tests (Vitest)
 cd frontend && yarn test:unit:run
@@ -282,7 +282,45 @@ cd frontend && yarn test:unit:run
 cd frontend && yarn test:e2e
 ```
 
-`docker-compose-qa.yml` and `docker-compose-qa-e2e.yml` start the databases the integration and end-to-end tests need (MongoDB, Redis, Neo4j and PostgreSQL).
+The backend E2E suites (`backend/tests/src/test/java/com/app/tests/e2e/*E2E.java`)
+now participate in the regular Maven test phase, including CI's `mvn verify`.
+Leave `E2E_API_BASE_URL` unset or empty for the default in-process mode:
+MockMvc runs the real Spring API filters, controllers, services and workflow
+engine with in-memory repository/transport doubles. No standalone services
+or provider keys are required for these suites. This covers application
+behavior; it is **not** a test of real MongoDB persistence, RabbitMQ delivery,
+Redis behavior, gRPC, or multi-worker durability.
+
+To run just the backend E2E suites locally:
+
+```bash
+cd backend
+E2E_API_BASE_URL= mvn -B -ntp -pl tests -am -Dtest='*E2E' -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+For the live-HTTP mode, first start a **disposable local test stack** using the
+repository's development stack instructions, with its API, Core, MongoDB,
+Redis, RabbitMQ and gRPC services running. The tests create organizations,
+workflows and executions and use demo sign-in; configure demo access only in
+this isolated stack. If using plain HTTP, use local-only insecure-cookie
+configuration as documented above. Never point these tests at production or
+a shared environment with real data. Then run:
+
+```bash
+cd backend
+E2E_API_BASE_URL=http://localhost:8080 mvn -B -ntp -pl tests -am -Dtest='*E2E' -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+Use the deployed API's origin (the client adds the `/rest` path). Adjust the
+port to the isolated stack's actual API port. In live mode, test paths that
+require direct access to in-process repositories or beans return early by
+design, so the reported count must not be interpreted as full live-service
+coverage. Dedicated real-service persistence, broker and concurrency tests
+remain separate work.
+
+`docker-compose-qa.yml` and `docker-compose-qa-e2e.yml` define local QA
+database services; database containers alone do not start the live API/Core
+stack.
 
 ### Repository layout
 
@@ -294,7 +332,7 @@ cd frontend && yarn test:e2e
 │   ├── services/
 │   │   ├── api/        REST API, webhooks, schedules, inbound MCP server
 │   │   └── core/       workflow engine and task executors
-│   └── tests/          architecture tests
+│   └── tests/          architecture and API/engine E2E tests
 ├── frontend/           React app (Studio, executions, integrations, settings)
 ├── docs/               architecture, deployment and feature documentation
 ├── test-fixtures/      workflow topology fixtures
