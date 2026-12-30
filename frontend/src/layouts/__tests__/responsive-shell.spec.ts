@@ -1,6 +1,7 @@
 // Should read the rules before creating/updating the test files
 import { test, expect } from '@playwright/test';
-import { setupAuthenticatedSession } from '@/test-utils/e2e/setupAuthenticatedSession';
+import type { AuthMeResponse } from '@/api/authApi';
+import { E2E_DEFAULT_ORGANIZATION, setupAuthenticatedSession } from '@/test-utils/e2e/setupAuthenticatedSession';
 
 test.describe('Responsive app shell', () => {
     test.beforeEach(async ({ page }) => {
@@ -59,6 +60,49 @@ test.describe('Responsive app shell', () => {
         expect(refreshBounds!.x + refreshBounds!.width).toBeLessThanOrEqual(
             mainBounds!.x + mainBounds!.width + 1,
         );
+        const dimensions = await main.evaluate((element) => ({
+            mainWidth: element.clientWidth,
+            mainScrollWidth: element.scrollWidth,
+            pageWidth: document.documentElement.clientWidth,
+            pageScrollWidth: document.documentElement.scrollWidth,
+        }));
+        expect(dimensions.mainScrollWidth).toBeLessThanOrEqual(dimensions.mainWidth + 1);
+        expect(dimensions.pageScrollWidth).toBeLessThanOrEqual(dimensions.pageWidth + 1);
+    });
+
+    test('member navigation never exposes the platform admin item', async ({ page }) => {
+        const member: AuthMeResponse = {
+            userId: 'member-e2e',
+            email: 'member@workflow.local',
+            displayName: 'Member',
+            signInRequired: true,
+            authMode: 'DEMO',
+            platformAdmin: false,
+            activeOrganizationId: E2E_DEFAULT_ORGANIZATION.id,
+            organizations: [{ ...E2E_DEFAULT_ORGANIZATION, role: 'MEMBER' }],
+        };
+        await page.route('**/auth/me', (route) => route.fulfill({ json: member }));
+        await page.reload();
+        await page.getByTestId('mobile-navigation-trigger').click();
+        await expect(page.getByTestId('nav-link-workflows')).toBeVisible();
+        await expect(page.getByTestId('nav-link-audits')).toBeVisible();
+        await expect(page.getByTestId('nav-link-admin')).toHaveCount(0);
+    });
+
+    test('desktop collapse preference survives mobile drawer interactions', async ({ page }) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        const collapse = page.getByTestId('sidebar-collapse-btn');
+        await expect(collapse).toHaveAttribute('aria-label', 'Collapse sidebar');
+        await collapse.click();
+        await expect(collapse).toHaveAttribute('aria-label', 'Expand sidebar');
+        await page.setViewportSize({ width: 767, height: 667 });
+        await page.getByTestId('mobile-navigation-trigger').click();
+        await expect(collapse).toHaveAttribute('aria-label', 'Close navigation');
+        await collapse.click();
+        await expect(page.getByTestId('mobile-navigation-panel')).not.toBeVisible();
+        await page.setViewportSize({ width: 768, height: 667 });
+        await expect(collapse).toHaveAttribute('aria-label', 'Expand sidebar');
+        await expect(page.getByTestId('mobile-navigation-trigger')).not.toBeVisible();
     });
 
     test('transitioning to tablet width closes the drawer without reopening it on return', async ({ page }) => {

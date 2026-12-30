@@ -24,6 +24,20 @@ const authenticatedSessionFixture = {
  * Mocks auth session and organization-scoped API routes so Playwright tests run without a real backend login.
  */
 export async function setupAuthenticatedSession(page: Page): Promise<void> {
+  if (process.env.WAP_BROWSER_SMOKE === '1') {
+    // Playwright evaluates newer routes first, so the mocks installed here
+    // and in each spec take precedence over this deny-by-default fallback.
+    // Never let a missing test fixture reach a live API or external asset host.
+    await page.route('**/*', (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === 'http://localhost:5173' &&
+          url.pathname !== '/rest' && !url.pathname.startsWith('/rest/')) {
+        return route.continue();
+      }
+      return route.abort('blockedbyclient');
+    });
+  }
+
   await page.route('**/auth/sign-in-options', async (route) => {
     await route.fulfill({
       json: {
