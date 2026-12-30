@@ -211,6 +211,13 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
         E2eResponse afterPublishV2 = client.raw("POST", callbackPath, payload,
                 Map.of("X-Webhook-Signature", computeHmacSha256Hex(secret, payload)), Map.of(), false);
         assertTrue(afterPublishV2.status() >= 400);
+
+        // This accepted asynchronous root may still be running after deactivation.
+        // Wait for its final persisted state before the harness clears repositories
+        // for the next test; otherwise its final save can resurrect a prior-test row.
+        E2eResponse settled = awaitSettledWebhookExecutions(wfId, 1, "prior accepted webhook settles");
+        assertEquals(1, settled.intVal("content[0].workflowVersion"));
+        assertEquals("v1-wh", settled.str("content[0].taskOutputs.t1.result"));
     }
 
     @Test
@@ -379,12 +386,9 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
         assertEquals(200, client.raw("POST", callbackPath, body1,
                 Map.of("X-Webhook-Signature", computeHmacSha256Hex(secret, body1)), Map.of(), false).status());
 
-        pollUntil(Duration.ofSeconds(5), "v1 webhook execution settles", () -> {
-            E2eResponse execs = client.get("/rest/executions?page=0&size=10");
-            return execs.is2xx() && execs.path("content").size() == 1
-                    && "COMPLETED".equals(execs.str("content[0].status"));
-        });
-        assertEquals("v1-payload", client.get("/rest/executions?page=0&size=10").str("content[0].taskOutputs.t1.result"));
+        E2eResponse first = awaitSettledWebhookExecutions(wfId, 1, "v1 webhook execution settles");
+        assertEquals(1, first.intVal("content[0].workflowVersion"));
+        assertEquals("v1-payload", first.str("content[0].taskOutputs.t1.result"));
 
         // Publish v2 -> future webhooks cut over to v2
         assertTrue(publishWorkflow(client, wfId, "v2 cutover").is2xx());
@@ -392,12 +396,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
         assertEquals(200, client.raw("POST", callbackPath, body2,
                 Map.of("X-Webhook-Signature", computeHmacSha256Hex(secret, body2)), Map.of(), false).status());
 
-        pollUntil(Duration.ofSeconds(5), "v2 webhook execution settles", () -> {
-            E2eResponse execs = client.get("/rest/executions?page=0&size=10");
-            return execs.is2xx() && execs.path("content").size() == 2
-                    && "COMPLETED".equals(execs.str("content[0].status"));
-        });
-        E2eResponse latest = client.get("/rest/executions?page=0&size=10");
+        E2eResponse latest = awaitSettledWebhookExecutions(wfId, 2, "v2 webhook execution settles");
         assertEquals(2, latest.intVal("content[0].workflowVersion"));
         assertEquals("v2-payload", latest.str("content[0].taskOutputs.t1.result"));
 
@@ -408,6 +407,43 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
                 Map.of("X-Webhook-Signature", computeHmacSha256Hex(secret, body3)), Map.of(), false);
         assertTrue(afterUnpub.status() >= 400);
         assertEquals(2, client.get("/rest/workflows/" + wfId + "/versions").path("content").size());
+    }
+
+    /** Keep the org-wide cardinality assertion: filtering away resurrected rows hides isolation failures. */
+    private E2eResponse awaitSettledWebhookExecutions(String workflowId, int count, String description) {
+        java.util.concurrent.atomic.AtomicReference<E2eResponse> last = new java.util.concurrent.atomic.AtomicReference<>();
+        try {
+            pollUntil(Duration.ofSeconds(5), description, () -> {
+                E2eResponse execs = client.get("/rest/executions?page=0&size=10");
+                last.set(execs);
+                if (!execs.is2xx() || execs.path("content").size() != count) {
+                    return false;
+                }
+                for (JsonNode row : execs.path("content")) {
+                    if (!workflowId.equals(row.path("workflowDefinitionId").asText())
+                            || !"COMPLETED".equals(row.path("status").asText())) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+        } catch (AssertionError timeout) {
+            E2eResponse observed = last.get();
+            StringBuilder summary = new StringBuilder();
+            if (observed != null && observed.is2xx()) {
+                for (JsonNode row : observed.path("content")) {
+                    summary.append(" [expectedWorkflow=")
+                            .append(workflowId.equals(row.path("workflowDefinitionId").asText()))
+                            .append(", status=").append(row.path("status").asText())
+                            .append(", version=").append(row.path("workflowVersion").asText()).append(']');
+                }
+            }
+            throw new AssertionError(description + ": expected count=" + count
+                    + ", last HTTP status=" + (observed == null ? "none" : observed.status())
+                    + ", last row count=" + (observed != null && observed.is2xx() ? observed.path("content").size() : -1)
+                    + ", rows=" + summary, timeout);
+        }
+        return last.get();
     }
 
     @Test
