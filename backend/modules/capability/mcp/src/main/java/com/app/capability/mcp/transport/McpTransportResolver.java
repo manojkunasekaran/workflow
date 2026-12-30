@@ -1,5 +1,7 @@
 package com.app.capability.mcp.transport;
 
+import com.app.capability.mcp.api.McpStdioPolicy;
+
 import com.app.capability.mcp.auth.McpHttpAuthCustomizer;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.McpTransport;

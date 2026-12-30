@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { ArrowLeft, RefreshCw, ExternalLink } from 'lucide-react';
 import { PageHeader } from '@/layouts/PageHeader';
 import { Button } from '@/components/ui/button';
+import { StatusBadge } from '@/components/ui/status-badge';
 import { ExecutionStatusBadge } from '@/features/executions/ExecutionStatusBadge';
 import { formatExecutionDuration, formatExecutionTimestamp } from '@/features/executions/lib/executionDisplay';
 import type { WorkflowExecution } from '@/api/executionApi';
@@ -19,6 +20,7 @@ interface ExecutionHeaderProps {
     definition: WorkflowDefinition;
     onRefresh: () => void;
     isRefreshing?: boolean;
+    isVersionFallback?: boolean;
     onBack?: () => void;
     embedded?: boolean;
 }
@@ -28,11 +30,13 @@ export function ExecutionHeader({
     definition,
     onRefresh,
     isRefreshing = false,
+    isVersionFallback = false,
     onBack,
     embedded = false,
 }: ExecutionHeaderProps) {
     const duration = formatExecutionDuration(execution.startTime, execution.endTime);
     const isRunning = ['RUNNING', 'QUEUED'].includes(execution.status.toUpperCase());
+    const workflowDefId = execution.workflowDefinitionId || execution.workflowId;
 
     const formatTs = formatExecutionTimestamp;
 
@@ -42,7 +46,7 @@ export function ExecutionHeader({
     return (
         <PageHeader
             title={
-                <div className="flex items-center gap-2">
+                <div className="flex min-w-0 items-center gap-2">
                     {!embedded && onBack && (
                         <Button
                             type="button"
@@ -62,6 +66,37 @@ export function ExecutionHeader({
                                 {embedded ? 'Execution inspect' : 'Execution'}
                             </h1>
                             <ExecutionStatusBadge status={execution.status} size="md" />
+
+                            {execution.workflowVersion != null ? (
+                                <TooltipProvider delayDuration={200}>
+                                    <Tooltip>
+                                        <TooltipTrigger asChild>
+                                            <StatusBadge
+                                                data-testid="execution-workflow-version-badge"
+                                                variant={isVersionFallback ? 'warning' : 'info'}
+                                                size="md"
+                                                className="shrink-0 cursor-help font-mono normal-case tabular-nums"
+                                            >
+                                                {`v${execution.workflowVersion}`}
+                                            </StatusBadge>
+                                        </TooltipTrigger>
+                                        <TooltipContent side="bottom">
+                                            {isVersionFallback
+                                                ? `Pinned version v${execution.workflowVersion} snapshot unavailable; showing current draft.`
+                                                : `Executed against pinned workflow version v${execution.workflowVersion}.`}
+                                        </TooltipContent>
+                                    </Tooltip>
+                                </TooltipProvider>
+                            ) : (
+                                <StatusBadge
+                                    data-testid="execution-draft-badge"
+                                    variant="neutral"
+                                    size="md"
+                                    className="shrink-0"
+                                >
+                                    Draft
+                                </StatusBadge>
+                            )}
 
                             {/* Duration with start/end tooltip */}
                             {isRunning ? (
@@ -92,7 +127,7 @@ export function ExecutionHeader({
                 </div>
             }
             actions={
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                     <Button
                         variant="outline"
                         size="sm"
@@ -108,7 +143,7 @@ export function ExecutionHeader({
                         <Tooltip>
                             <TooltipTrigger asChild>
                                 <Button variant="outline" size="sm" asChild>
-                                    <Link data-testid="open-workflow-definition-link" to={`/workflows/${execution.workflowId}`}>
+                                    <Link data-testid="open-workflow-definition-link" to={`/workflows/${workflowDefId}`}>
                                         <ExternalLink className="h-4 w-4" />
                                         <span className="max-w-[140px] truncate">{definition.name}</span>
                                     </Link>

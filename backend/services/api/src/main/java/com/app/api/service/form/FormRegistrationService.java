@@ -26,17 +26,39 @@ public class FormRegistrationService {
     }
 
     public void syncFromWorkflowDefinition(WorkflowDefinition definition) {
+        syncProdFromWorkflowDefinition(definition);
+        syncTestFromWorkflowDefinition(definition);
+    }
+
+    public void syncTestFromWorkflowDefinition(WorkflowDefinition definition) {
+        syncForEnvironment(definition, FormEnvironment.TEST, true);
+    }
+
+    public void syncProdFromWorkflowDefinition(WorkflowDefinition definition) {
+        syncForEnvironment(definition, FormEnvironment.PROD, true);
+    }
+
+    public void deactivateProd(String workflowDefinitionId) {
+        registrationRepository.findByWorkflowDefinitionIdAndEnvironment(workflowDefinitionId, FormEnvironment.PROD)
+                .ifPresent(reg -> {
+                    reg.setActive(false);
+                    reg.setUpdatedAt(Instant.now());
+                    registrationRepository.save(reg);
+                });
+    }
+
+    private void syncForEnvironment(WorkflowDefinition definition, FormEnvironment environment, boolean allowActive) {
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() != TriggerType.FORM || trigger.getForm() == null) {
-            registrationRepository.findByWorkflowDefinitionId(definition.getId()).forEach(registrationRepository::delete);
+            registrationRepository.findByWorkflowDefinitionIdAndEnvironment(definition.getId(), environment)
+                    .ifPresent(registrationRepository::delete);
             return;
         }
         FormTriggerConfig form = trigger.getForm();
         if (form.getSlug() == null || form.getSlug().isBlank()) {
             throw new ValidationException("Form trigger requires a slug");
         }
-        upsertRegistration(definition, FormEnvironment.PROD, form.isActive());
-        upsertRegistration(definition, FormEnvironment.TEST, true);
+        upsertRegistration(definition, environment, allowActive && form.isActive());
     }
 
     private void upsertRegistration(WorkflowDefinition definition, FormEnvironment environment, boolean active) {

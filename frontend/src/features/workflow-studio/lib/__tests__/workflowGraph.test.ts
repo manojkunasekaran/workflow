@@ -1,5 +1,6 @@
 // Should read the rules before creating/updating the test files
 import { describe, it, expect } from 'vitest';
+import type { WorkflowDefinition } from '@/types/api';
 import {
   definitionToFlow,
   flowToDefinition,
@@ -18,6 +19,7 @@ import {
   isValidStudioConnection,
   applyStudioConnection,
   findFirstTaskValidationError,
+  versionDetailToDefinition,
 } from '../workflowGraph';
 import { getMainSpineIdsFromEdges } from '../branchFlow';
 import { getTaskNodes } from '../canvasNodeUtils';
@@ -301,6 +303,279 @@ describe('Workflow Graph Utilities', () => {
       expect(spine).toContain('t1');
       expect(spine).toContain('switch1');
       expect(spine).not.toContain('b1');
+    });
+  });
+
+  describe('Versioning & Snapshot Helpers', () => {
+    it('[Happy] flowToDefinition preserves draftVersion, publishedVersion, status, and hasUnpublishedChanges from existing definition', () => {
+      const existing: WorkflowDefinition = {
+        id: 'wf-1',
+        name: 'Versioned Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        draftVersion: 4,
+        publishedVersion: 2,
+        status: 'PUBLISHED',
+        hasUnpublishedChanges: true,
+      };
+      const { nodes, edges } = definitionToFlow(existing);
+      const exported = flowToDefinition('Versioned Flow', nodes, edges, existing, 'wf-1');
+
+      expect(exported.draftVersion).toBe(4);
+      expect(exported.publishedVersion).toBe(2);
+      expect(exported.status).toBe('PUBLISHED');
+      expect(exported.hasUnpublishedChanges).toBe(true);
+    });
+
+    it('[Happy] versionDetailToDefinition converts snapshot and deep-clones tasks without mutating cached snapshot', () => {
+      const snapshot = {
+        id: 'ver-3',
+        workflowDefinitionId: 'wf-1',
+        version: 3,
+        snapshotType: 'PUBLISHED' as const,
+        name: 'Snapshot v3',
+        taskCount: 1,
+        publishedAt: '2026-12-24T12:00:00Z',
+        tasks: [
+          {
+            taskId: 'http_1',
+            type: 'HTTP_TASK' as const,
+            parameters: { url: 'https://example.com', headers: { Authorization: 'Bearer x' } },
+          },
+        ],
+        trigger: { type: 'MANUAL' as const },
+        layout: null,
+        variables: null,
+        inputs: [{ name: 'orderId', type: 'string' as const, required: true }],
+      };
+
+      const def = versionDetailToDefinition(snapshot);
+      expect(def.id).toBe('wf-1');
+      expect(def.publishedVersion).toBe(3);
+      expect(def.status).toBe('PUBLISHED');
+
+      // Mutate converted definition and verify snapshot remains untouched
+      (def.tasks[0].parameters as Record<string, unknown>).url = 'https://mutated.example.com';
+      expect(snapshot.tasks[0].parameters.url).toBe('https://example.com');
+
+      // Ensure definitionToFlow works cleanly even when layout is null
+      const flow = definitionToFlow(def);
+      expect(flow.nodes.some((n) => n.id === 'http_1')).toBe(true);
+    });
+
+    it('[Edge] versionDetailToDefinition deep-clones nested WorkflowInput defaultValue objects and arrays', () => {
+      const snapshot = {
+        id: 'ver-3b',
+        workflowDefinitionId: 'wf-1',
+        version: 3,
+        snapshotType: 'PUBLISHED' as const,
+        name: 'Snapshot Inputs',
+        taskCount: 0,
+        publishedAt: '2026-12-24T12:00:00Z',
+        tasks: [],
+        inputs: [
+          {
+            name: 'payload',
+            type: 'object' as const,
+            defaultValue: { nested: 'original', arr: [1, 2] },
+          },
+          {
+            name: 'items',
+            type: 'array' as const,
+            defaultValue: [{ id: 'a' }],
+          },
+        ],
+      };
+
+      const def = versionDetailToDefinition(snapshot);
+      const payloadDefault = def.inputs?.[0]?.defaultValue as { nested: string; arr: number[] };
+      const itemsDefault = def.inputs?.[1]?.defaultValue as Array<{ id: string }>;
+
+      payloadDefault.nested = 'CORRUPTED';
+      payloadDefault.arr.push(3);
+      itemsDefault[0].id = 'mutated';
+      itemsDefault.push({ id: 'extra' });
+
+      expect(snapshot.inputs[0].defaultValue).toEqual({ nested: 'original', arr: [1, 2] });
+      expect(snapshot.inputs[1].defaultValue).toEqual([{ id: 'a' }]);
+    });
+
+    it('[Edge] versionDetailToDefinition handles empty tasks and PRE_RESTORE_BACKUP snapshotType', () => {
+      const backupSnapshot = {
+        id: 'ver-4',
+        workflowDefinitionId: 'wf-2',
+        version: 4,
+        snapshotType: 'PRE_RESTORE_BACKUP' as const,
+        name: 'Backup v4',
+        taskCount: 0,
+        publishedAt: '2026-12-24T12:30:00Z',
+        tasks: [],
+      };
+
+      const def = versionDetailToDefinition(backupSnapshot);
+      expect(def.status).toBe('DRAFT');
+      expect(def.tasks).toEqual([]);
+    });
+
+    it('[Happy] flowToDefinition strips masked bullet placeholders from trigger.webhook.inbound.secret', () => {
+      const existing: WorkflowDefinition = {
+        id: 'wf-sec-1',
+        name: 'Webhook Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'PASSIVE',
+            active: true,
+            inbound: {
+              verificationMode: 'HMAC_SHA256',
+              headerName: 'X-Signature',
+              hasInboundSecret: true,
+              secret: '••••••••',
+            },
+          },
+        },
+      };
+
+      const { nodes, edges } = definitionToFlow(existing);
+      const exported = flowToDefinition('Webhook Flow', nodes, edges, existing, 'wf-sec-1');
+
+      expect(exported.trigger?.webhook?.inbound?.secret).toBeUndefined();
+      expect('secret' in (exported.trigger?.webhook?.inbound ?? {})).toBe(false);
+      expect(exported.trigger?.webhook?.inbound?.hasInboundSecret).toBe(true);
+      expect(exported.trigger?.webhook?.inbound?.headerName).toBe('X-Signature');
+      // Original definition must not be mutated
+      expect(existing.trigger?.webhook?.inbound?.secret).toBe('••••••••');
+    });
+
+    it('[Happy] flowToDefinition strips asterisk-masked placeholders and preserves real user-entered secrets', () => {
+      const asteriskMasked: WorkflowDefinition = {
+        id: 'wf-sec-2',
+        name: 'Asterisk Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'SUBSCRIBE',
+            inbound: {
+              verificationMode: 'HEADER_SECRET',
+              secret: '****',
+            },
+          },
+        },
+      };
+      const flow1 = definitionToFlow(asteriskMasked);
+      const exportedMasked = flowToDefinition('Asterisk Flow', flow1.nodes, flow1.edges, asteriskMasked, 'wf-sec-2');
+      expect(exportedMasked.trigger?.webhook?.inbound?.secret).toBeUndefined();
+
+      const realSecret: WorkflowDefinition = {
+        id: 'wf-sec-3',
+        name: 'Real Secret Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'PASSIVE',
+            inbound: {
+              verificationMode: 'HMAC_SHA256',
+              secret: 'whsec_live_abc123',
+            },
+          },
+        },
+      };
+      const flow2 = definitionToFlow(realSecret);
+      const exportedReal = flowToDefinition('Real Secret Flow', flow2.nodes, flow2.edges, realSecret, 'wf-sec-3');
+      expect(exportedReal.trigger?.webhook?.inbound?.secret).toBe('whsec_live_abc123');
+    });
+
+    it('[Edge] flowToDefinition strips whitespace-padded masked and whitespace-only secrets while keeping leading-* real secrets', () => {
+      const paddedMasked: WorkflowDefinition = {
+        id: 'wf-sec-4',
+        name: 'Padded Masked Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'PASSIVE',
+            inbound: {
+              verificationMode: 'HMAC_SHA256',
+              hasInboundSecret: true,
+              secret: '  ••••••••  ',
+            },
+          },
+        },
+      };
+      const flowPadded = definitionToFlow(paddedMasked);
+      const exportedPadded = flowToDefinition('Padded Masked Flow', flowPadded.nodes, flowPadded.edges, paddedMasked, 'wf-sec-4');
+      expect(exportedPadded.trigger?.webhook?.inbound?.secret).toBeUndefined();
+      expect('secret' in (exportedPadded.trigger?.webhook?.inbound ?? {})).toBe(false);
+      expect(paddedMasked.trigger?.webhook?.inbound?.secret).toBe('  ••••••••  ');
+
+      const paddedAsterisks: WorkflowDefinition = {
+        id: 'wf-sec-4b',
+        name: 'Padded Asterisk Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'SUBSCRIBE',
+            inbound: {
+              verificationMode: 'HEADER_SECRET',
+              hasInboundSecret: true,
+              secret: '  ****  ',
+            },
+          },
+        },
+      };
+      const flowPaddedAsterisks = definitionToFlow(paddedAsterisks);
+      const exportedPaddedAsterisks = flowToDefinition(
+        'Padded Asterisk Flow',
+        flowPaddedAsterisks.nodes,
+        flowPaddedAsterisks.edges,
+        paddedAsterisks,
+        'wf-sec-4b',
+      );
+      expect(exportedPaddedAsterisks.trigger?.webhook?.inbound?.secret).toBeUndefined();
+      expect('secret' in (exportedPaddedAsterisks.trigger?.webhook?.inbound ?? {})).toBe(false);
+      expect(paddedAsterisks.trigger?.webhook?.inbound?.secret).toBe('  ****  ');
+
+      const whitespaceOnly: WorkflowDefinition = {
+        id: 'wf-sec-5',
+        name: 'Whitespace Secret Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'PASSIVE',
+            inbound: {
+              verificationMode: 'HEADER_SECRET',
+              hasInboundSecret: true,
+              secret: '   ',
+            },
+          },
+        },
+      };
+      const flowWhitespace = definitionToFlow(whitespaceOnly);
+      const exportedWhitespace = flowToDefinition('Whitespace Secret Flow', flowWhitespace.nodes, flowWhitespace.edges, whitespaceOnly, 'wf-sec-5');
+      expect(exportedWhitespace.trigger?.webhook?.inbound?.secret).toBeUndefined();
+
+      const starPrefixed: WorkflowDefinition = {
+        id: 'wf-sec-6',
+        name: 'Star Secret Flow',
+        tasks: [{ taskId: 't1', type: 'WAIT', parameters: { duration: 500 } }],
+        trigger: {
+          type: 'WEBHOOK',
+          webhook: {
+            deliveryMode: 'PASSIVE',
+            inbound: {
+              verificationMode: 'HEADER_SECRET',
+              secret: '*mySecret123',
+            },
+          },
+        },
+      };
+      const flowStar = definitionToFlow(starPrefixed);
+      const exportedStar = flowToDefinition('Star Secret Flow', flowStar.nodes, flowStar.edges, starPrefixed, 'wf-sec-6');
+      expect(exportedStar.trigger?.webhook?.inbound?.secret).toBe('*mySecret123');
     });
   });
 });

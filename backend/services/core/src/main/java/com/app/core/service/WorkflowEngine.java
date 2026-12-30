@@ -17,7 +17,6 @@ import com.app.common.model.task.parameters.BranchTaskParameters;
 import com.app.common.model.task.parameters.JoinTaskParameters;
 
 import com.app.core.model.ExecutionContext;
-import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 
@@ -40,7 +39,7 @@ public class WorkflowEngine {
 
     private final List<TaskExecutor> taskExecutors;
 
-    private final WorkflowDefinitionRepository definitionRepository;
+    private final PinnedWorkflowDefinitionResolver definitionResolver;
     private final WorkflowExecutionRepository executionRepository;
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
     private final ExecutionEventPublisher eventPublisher;
@@ -51,14 +50,14 @@ public class WorkflowEngine {
     public WorkflowEngine(List<TaskExecutor> taskExecutors,
             WorkflowExecutionRepository executionRepository,
             WorkflowTaskExecutionRepository taskExecutionRepository,
-            WorkflowDefinitionRepository definitionRepository,
+            PinnedWorkflowDefinitionResolver definitionResolver,
             ExecutionEventPublisher eventPublisher,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.core-pool-size:10}") int corePoolSize,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.max-pool-size:50}") int maxPoolSize,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.queue-capacity:200}") int queueCapacity,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.join-barrier-timeout-ms:300000}") long defaultJoinBarrierTimeoutMs) {
         this.taskExecutors = taskExecutors;
-        this.definitionRepository = definitionRepository;
+        this.definitionResolver = definitionResolver;
         this.executionRepository = executionRepository;
         this.taskExecutionRepository = taskExecutionRepository;
         this.eventPublisher = eventPublisher;
@@ -88,14 +87,11 @@ public class WorkflowEngine {
             return;
         }
 
+        WorkflowDefinition definition = definitionResolver.resolveForExecution(execution);
+
         execution.setStatus(WorkflowExecutionStatus.RUNNING);
         execution.setEndTime(null);
         executionRepository.save(execution);
-
-        String definitionId = execution.getWorkflowDefinitionId();
-        WorkflowDefinition definition = definitionRepository.findById(definitionId)
-                .orElseThrow(() -> new com.app.common.exception.ResourceNotFoundException(
-                        "WorkflowDefinition", definitionId));
 
         publishEvent(execution);
 
@@ -357,6 +353,9 @@ public class WorkflowEngine {
         summary.setTaskExecutionId(taskExecution.getId());
         summary.setTaskDefinitionId(task.getTaskId());
         summary.setStatus(TaskExecutionStatus.valueOf(result.getStatus().name()));
+        if (execution.getTaskExecutionSummaries() == null) {
+            execution.setTaskExecutionSummaries(new ArrayList<>());
+        }
         execution.getTaskExecutionSummaries().add(summary);
     }
 

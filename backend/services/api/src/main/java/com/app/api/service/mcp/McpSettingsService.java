@@ -20,6 +20,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 @Service
@@ -83,6 +84,27 @@ public class McpSettingsService {
 
     public boolean isServerEnabled() {
         return loadSettings().isEnabled();
+    }
+
+    public boolean isAnyServerEnabled() {
+        if (getEffectiveSettings().isEnabled()) {
+            return true;
+        }
+        List<Organization> organizations = organizationRepository.findAll();
+        if (organizations == null) {
+            return false;
+        }
+        for (Organization org : organizations) {
+            Object raw = org != null && org.getSettings() != null ? org.getSettings().get(SETTINGS_KEY) : null;
+            if (raw == null) {
+                continue;
+            }
+            McpSettings parsed = objectMapper.convertValue(raw, McpSettings.class);
+            if (parsed != null && parsed.isEnabled()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public boolean isStdioTransportAllowed() {

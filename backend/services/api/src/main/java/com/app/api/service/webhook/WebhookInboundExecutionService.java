@@ -15,17 +15,20 @@ import com.app.common.model.variable.VariableValue;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.TriggerWebhookLogRepository;
 import com.app.api.service.WorkflowExecutionService;
+import com.app.api.util.PaginationUtils;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -35,6 +38,9 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class WebhookInboundExecutionService {
+
+    private static final Set<String> ALLOWED_WEBHOOK_LOG_SORT_FIELDS = Set.of(
+            "timestamp", "durationMs", "success", "triggeredExecution", "eventType", "_id");
 
     private final WorkflowExecutionService executionService;
     private final WebhookEventDedupService dedupService;
@@ -66,11 +72,13 @@ public class WebhookInboundExecutionService {
 
         Map<String, VariableValue> inputs = payloadMapper.mapPayload(parsedBody, resolved.getInbound().getPayloadPath());
 
-        executionService.triggerExecution(
+        executionService.triggerExecutionForOrganization(
                 definition.getId(),
+                definition.getOrganizationId(),
                 inputs,
                 ExecutionType.ASYNC,
-                resolved.getTriggerType());
+                resolved.getTriggerType(),
+                definition.getPublishedVersion());
 
         if (eventId.isPresent()) {
             dedupService.recordEvent(registration, eventId.get());
@@ -127,8 +135,10 @@ public class WebhookInboundExecutionService {
                     HttpStatus.BAD_REQUEST, "Workflow does not have a passive WEBHOOK trigger configured");
         }
 
+        Pageable clamped = PaginationUtils.clamp(
+                pageable, ALLOWED_WEBHOOK_LOG_SORT_FIELDS, Sort.by(Sort.Direction.DESC, "timestamp"));
         return webhookLogRepository.findByWorkflowDefinitionIdAndEventTypeOrderByTimestampDesc(
-                workflowDefinitionId, TriggerWebhookEventType.INBOUND, pageable);
+                workflowDefinitionId, TriggerWebhookEventType.INBOUND, clamped);
     }
 
     private void recordInboundSuccess(TriggerRegistration registration) {

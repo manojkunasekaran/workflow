@@ -6,6 +6,7 @@ import com.app.api.dto.CreateIntegrationRequest;
 import com.app.api.dto.IntegrationResponse;
 import com.app.api.dto.UpdateIntegrationRequest;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.enums.WorkflowStatus;
 import com.app.persistence.entity.ConnectorManifestEntity;
 import com.app.persistence.entity.IntegrationEntity;
 import com.app.persistence.entity.IntegrationScope;
@@ -21,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -32,6 +34,7 @@ public class IntegrationService {
     private final OrganizationAccess organizationAccess;
     private final ConnectorManifestRepository connectorManifestRepository;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
+    private final WorkflowAuditService workflowAuditService;
 
     @Transactional
     public IntegrationResponse createIntegration(CreateIntegrationRequest request) {
@@ -126,12 +129,17 @@ public class IntegrationService {
             throw new IllegalArgumentException("Only DRAFT integrations can be deleted");
         }
 
-        List<WorkflowDefinition> workflows = workflowDefinitionRepository.findByIntegrationId(id);
+        String organizationId = organizationAccess.requireOrganizationId();
+        List<WorkflowDefinition> workflows = workflowDefinitionRepository
+                .findByIntegrationIdAndOrganizationId(id, organizationId);
         for (WorkflowDefinition workflow : workflows) {
+            WorkflowDefinition before = copyForAudit(workflow);
             workflow.setIntegrationId(null);
             workflow.setUseCaseTitle(null);
             workflow.setUseCaseDescription(null);
-            workflowDefinitionRepository.save(workflow);
+            markDraftModified(workflow);
+            WorkflowDefinition saved = workflowDefinitionRepository.save(workflow);
+            workflowAuditService.recordIntegrationRemoved(before, saved, id);
         }
 
         integrationRepository.delete(entity);
@@ -149,16 +157,27 @@ public class IntegrationService {
             throw new IllegalArgumentException("Workflow is already assigned to another integration");
         }
 
+        WorkflowDefinition before = copyForAudit(workflow);
+        boolean changed = !Objects.equals(workflow.getIntegrationId(), integrationId)
+                || !Objects.equals(workflow.getUseCaseTitle(), request.getUseCaseTitle())
+                || !Objects.equals(workflow.getUseCaseDescription(), request.getUseCaseDescription());
+
         workflow.setIntegrationId(integrationId);
         workflow.setUseCaseTitle(request.getUseCaseTitle());
         workflow.setUseCaseDescription(request.getUseCaseDescription());
-        workflowDefinitionRepository.save(workflow);
+        if (changed) {
+            markDraftModified(workflow);
+        }
+        WorkflowDefinition saved = workflowDefinitionRepository.save(workflow);
+        workflowAuditService.recordIntegrationAssigned(before, saved);
 
         return toResponse(integration);
     }
 
     @Transactional
     public void removeUseCase(String integrationId, String workflowId) {
+        requireIntegrationInOrganization(integrationId);
+
         WorkflowDefinition workflow = workflowDefinitionRepository.findByIdAndOrganizationId(
                         workflowId, organizationAccess.requireOrganizationId())
                 .orElseThrow(() -> new ResourceNotFoundException("Workflow", workflowId));
@@ -167,10 +186,42 @@ public class IntegrationService {
             throw new IllegalArgumentException("Workflow is not assigned to this integration");
         }
 
+        WorkflowDefinition before = copyForAudit(workflow);
         workflow.setIntegrationId(null);
         workflow.setUseCaseTitle(null);
         workflow.setUseCaseDescription(null);
-        workflowDefinitionRepository.save(workflow);
+        markDraftModified(workflow);
+        WorkflowDefinition saved = workflowDefinitionRepository.save(workflow);
+        workflowAuditService.recordIntegrationRemoved(before, saved, integrationId);
+    }
+
+    private void markDraftModified(WorkflowDefinition workflow) {
+        int currentDraft = workflow.getDraftVersion() != null ? workflow.getDraftVersion() : 0;
+        workflow.setDraftVersion(currentDraft + 1);
+        if (workflow.getStatus() == null) {
+            workflow.setStatus(WorkflowStatus.DRAFT);
+        }
+        workflow.setHasUnpublishedChanges(true);
+    }
+
+    private WorkflowDefinition copyForAudit(WorkflowDefinition source) {
+        WorkflowDefinition copy = new WorkflowDefinition();
+        copy.setId(source.getId());
+        copy.setOrganizationId(source.getOrganizationId());
+        copy.setName(source.getName());
+        copy.setTasks(source.getTasks());
+        copy.setTrigger(source.getTrigger());
+        copy.setLayout(source.getLayout());
+        copy.setVariables(source.getVariables());
+        copy.setInputs(source.getInputs());
+        copy.setIntegrationId(source.getIntegrationId());
+        copy.setUseCaseTitle(source.getUseCaseTitle());
+        copy.setUseCaseDescription(source.getUseCaseDescription());
+        copy.setDraftVersion(source.getDraftVersion());
+        copy.setPublishedVersion(source.getPublishedVersion());
+        copy.setStatus(source.getStatus());
+        copy.setHasUnpublishedChanges(source.isHasUnpublishedChanges());
+        return copy;
     }
 
     private IntegrationEntity requireIntegrationInOrganization(String id) {
@@ -181,8 +232,9 @@ public class IntegrationService {
     private IntegrationResponse toResponse(IntegrationEntity entity) {
         ConnectorManifestEntity source = connectorManifestRepository.findFirstByConnectorId(entity.getSourceConnectorId()).orElse(null);
         ConnectorManifestEntity destination = connectorManifestRepository.findFirstByConnectorId(entity.getDestinationConnectorId()).orElse(null);
-        
-        List<WorkflowDefinition> workflows = workflowDefinitionRepository.findByIntegrationId(entity.getId());
+
+        List<WorkflowDefinition> workflows = workflowDefinitionRepository.findByIntegrationIdAndOrganizationId(
+                entity.getId(), organizationAccess.requireOrganizationId());
         int useCaseCount = workflows != null ? workflows.size() : 0;
 
         return IntegrationResponse.builder()

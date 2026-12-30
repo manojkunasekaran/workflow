@@ -58,7 +58,7 @@ public class McpStreamableServerService {
     public void refreshTools() {
         synchronized (serverLock) {
             closeServer();
-            if (!mcpSettingsService.getEffectiveSettings().isEnabled()) {
+            if (!mcpSettingsService.isAnyServerEnabled()) {
                 log.debug("MCP Streamable HTTP server not started (MCP server disabled)");
                 return;
             }
@@ -96,13 +96,15 @@ public class McpStreamableServerService {
     private CallToolResult invokeTool(String toolName, CallToolRequest request) {
         long start = System.currentTimeMillis();
         String endpoint = resolveAuditEndpoint();
+        McpToolCatalogService.ResolvedMcpTool resolved = null;
 
         try {
-            McpToolCatalogService.ResolvedMcpTool resolved = toolCatalogService.resolveGlobalTool(toolName);
+            resolved = toolCatalogService.resolveGlobalTool(toolName);
             Map<String, Object> arguments = toArgumentMap(request);
             McpToolCallResponse response = toolInvocationService.invoke(resolved, arguments);
 
             mcpAuditService.logRequest(
+                    resolved.definition().getOrganizationId(),
                     endpoint,
                     resolved.registration().getId(),
                     resolved.definition().getId(),
@@ -116,7 +118,10 @@ public class McpStreamableServerService {
                     .content(List.of(new McpSchema.TextContent(formatToolResponse(response))))
                     .build();
         } catch (Exception ex) {
-            mcpAuditService.logRequest(endpoint, null, null, toolName, false, ex.getMessage(), null, start);
+            String orgId = resolved != null ? resolved.definition().getOrganizationId() : null;
+            String regId = resolved != null ? resolved.registration().getId() : null;
+            String defId = resolved != null ? resolved.definition().getId() : null;
+            mcpAuditService.logRequest(orgId, endpoint, regId, defId, toolName, false, ex.getMessage(), null, start);
             return CallToolResult.builder()
                     .isError(true)
                     .content(List.of(new McpSchema.TextContent(ex.getMessage() != null ? ex.getMessage() : "Tool call failed")))

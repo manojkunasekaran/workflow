@@ -16,6 +16,7 @@ public class WorkflowPersistenceProperties {
     private boolean enabled = true;
 
     private final Connector connector = new Connector();
+    private final Indexes indexes = new Indexes();
 
     @Data
     public static class Connector {
@@ -33,5 +34,13 @@ public class WorkflowPersistenceProperties {
          * Interval in milliseconds between seed retries when the database is unavailable.
          */
         private long seedRetryIntervalMs = 5000;
+    }
+
+    @Data
+    public static class Indexes {
+        /**
+         * Whether to ensure MongoDB compound and unique indexes on application startup.
+         */
+        private boolean ensureOnStartup = true;
     }
 }

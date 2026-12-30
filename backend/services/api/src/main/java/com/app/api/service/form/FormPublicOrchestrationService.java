@@ -10,6 +10,7 @@ import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.entity.WorkflowTaskExecution;
+import com.app.common.enums.WorkflowStatus;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.form.FormAnswerValidator;
@@ -31,6 +32,8 @@ import com.app.persistence.repository.FormRegistrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -46,6 +49,8 @@ public class FormPublicOrchestrationService {
 
     private final FormRegistrationRepository registrationRepository;
     private final WorkflowDefinitionRepository definitionRepository;
+    private final WorkflowVersionRepository versionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
     private final WorkflowExecutionRepository executionRepository;
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
     private final WorkflowExecutionService executionService;
@@ -55,7 +60,7 @@ public class FormPublicOrchestrationService {
 
     public FormPublicViewDto getPublicForm(String slug, FormEnvironment environment) {
         ResolvedForm resolved = resolveActiveRegistration(slug, environment);
-        WorkflowDefinition definition = loadDefinition(resolved.registration());
+        WorkflowDefinition definition = loadDefinition(resolved.registration(), environment);
         FormTriggerConfig form = requireFormTrigger(definition).getForm();
 
         FormPageDefinition landing = form.getLandingPage() != null ? form.getLandingPage().firstPage() : null;
@@ -72,11 +77,12 @@ public class FormPublicOrchestrationService {
 
     public FormSubmitResponse submitLanding(String slug, FormEnvironment environment, FormSubmitRequest request) {
         ResolvedForm resolved = resolveActiveRegistration(slug, environment);
-        WorkflowDefinition definition = loadDefinition(resolved.registration());
+        WorkflowDefinition definition = loadDefinition(resolved.registration(), environment);
         FormTriggerConfig form = requireFormTrigger(definition).getForm();
         FormPageDefinition landing = form.getLandingPage().firstPage();
         FormAnswerValidator.validatePage(landing, request.getAnswers());
 
+        Integer pinnedVersion = environment == FormEnvironment.PROD ? definition.getPublishedVersion() : null;
         Map<String, VariableValue> inputs = toVariableMap(request.getAnswers());
         try {
             OrganizationContext.setOrganizationId(resolved.registration().getOrganizationId());
@@ -85,7 +91,8 @@ public class FormPublicOrchestrationService {
                     resolved.registration().getOrganizationId(),
                     inputs,
                     com.app.common.constant.ExecutionType.ASYNC,
-                    TriggerType.FORM);
+                    TriggerType.FORM,
+                    pinnedVersion);
             execution = waitForSettle(execution.getId());
 
             FormSubmissionEntity submission = submissionStoreService.ensureSubmission(
@@ -123,7 +130,7 @@ public class FormPublicOrchestrationService {
             throw new ValidationException("Form session does not match current step");
         }
 
-        WorkflowDefinition definition = loadDefinition(resolved.registration());
+        WorkflowDefinition definition = loadDefinitionForExecution(resolved.registration(), environment, execution);
         WorkflowTask task = findTask(definition, session.currentTaskId());
         if (task.getType() != TaskType.FORM || !(task.getParameters() instanceof FormTaskParameters params)) {
             throw new ValidationException("Current step is not a form task");
@@ -297,9 +304,39 @@ public class FormPublicOrchestrationService {
         return definition.getTrigger();
     }
 
-    private WorkflowDefinition loadDefinition(FormRegistrationEntity registration) {
-        return definitionRepository.findById(registration.getWorkflowDefinitionId())
+    private WorkflowDefinition loadDefinitionForExecution(
+            FormRegistrationEntity registration,
+            FormEnvironment environment,
+            WorkflowExecution execution) {
+        if (execution.getWorkflowVersion() != null) {
+            return versionRepository
+                    .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                            execution.getOrganizationId(),
+                            execution.getWorkflowDefinitionId(),
+                            execution.getWorkflowVersion())
+                    .map(snapshotMapper::toReadOnlyDefinition)
+                    .orElseThrow(() -> new ResourceNotFoundException(
+                            "WorkflowVersion",
+                            execution.getWorkflowDefinitionId() + "@v" + execution.getWorkflowVersion()));
+        }
+        return loadDefinition(registration, environment);
+    }
+
+    private WorkflowDefinition loadDefinition(FormRegistrationEntity registration, FormEnvironment environment) {
+        WorkflowDefinition draft = definitionRepository.findById(registration.getWorkflowDefinitionId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", registration.getWorkflowDefinitionId()));
+        if (environment == FormEnvironment.TEST || draft.getStatus() == null) {
+            return draft;
+        }
+        if (draft.getStatus() != WorkflowStatus.PUBLISHED || draft.getPublishedVersion() == null) {
+            throw new ResourceNotFoundException("FormRegistration", registration.getSlug());
+        }
+        return versionRepository
+                .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                        draft.getOrganizationId(), draft.getId(), draft.getPublishedVersion())
+                .map(snapshotMapper::toReadOnlyDefinition)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "WorkflowVersion", draft.getId() + "@v" + draft.getPublishedVersion()));
     }
 
     private ResolvedForm resolveActiveRegistration(String slug, FormEnvironment environment) {

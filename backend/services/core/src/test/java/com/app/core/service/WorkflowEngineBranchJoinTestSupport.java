@@ -21,6 +21,8 @@ import com.app.execution.events.ExecutionEventPublisher;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -46,6 +48,9 @@ abstract class WorkflowEngineBranchJoinTestSupport {
     protected WorkflowDefinitionRepository definitionRepository;
 
     @Mock
+    protected WorkflowVersionRepository workflowVersionRepository;
+
+    @Mock
     protected WorkflowExecutionRepository executionRepository;
 
     @Mock
@@ -55,6 +60,7 @@ abstract class WorkflowEngineBranchJoinTestSupport {
     protected ExecutionEventPublisher eventPublisher;
 
     protected RecordingHttpTaskExecutor httpExecutor;
+    protected PinnedWorkflowDefinitionResolver definitionResolver;
     protected WorkflowEngine engine;
     protected WorkflowExecution execution;
     protected List<WorkflowTaskExecution> recordedTaskExecutions;
@@ -62,11 +68,15 @@ abstract class WorkflowEngineBranchJoinTestSupport {
     @BeforeEach
     void baseSetUp() {
         httpExecutor = new RecordingHttpTaskExecutor();
+        definitionResolver = new PinnedWorkflowDefinitionResolver(
+                definitionRepository,
+                workflowVersionRepository,
+                new WorkflowVersionSnapshotMapper());
         engine = new WorkflowEngine(
                 List.of(new BranchTaskExecutor(), new JoinTaskExecutor(), httpExecutor),
                 executionRepository,
                 taskExecutionRepository,
-                definitionRepository,
+                definitionResolver,
                 eventPublisher,
                 4,
                 8,

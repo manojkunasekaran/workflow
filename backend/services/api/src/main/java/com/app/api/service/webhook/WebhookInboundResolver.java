@@ -5,6 +5,7 @@ import com.app.api.exception.WebhookInboundException;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.enums.WorkflowStatus;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookConfig;
@@ -12,6 +13,8 @@ import com.app.common.model.trigger.WebhookInboundConfig;
 import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import lombok.Builder;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
@@ -35,6 +38,8 @@ public class WebhookInboundResolver {
 
     private final TriggerRegistrationRepository registrationRepository;
     private final WorkflowDefinitionRepository definitionRepository;
+    private final WorkflowVersionRepository versionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
     private final WebhookCallbackTokens callbackTokens;
     private final WorkflowApiProperties apiProperties;
 
@@ -56,9 +61,10 @@ public class WebhookInboundResolver {
             throw notFound();
         }
 
-        WorkflowDefinition definition = definitionRepository
+        WorkflowDefinition rawDefinition = definitionRepository
                 .findById(registration.getWorkflowDefinitionId())
                 .orElseThrow(this::notFound);
+        WorkflowDefinition definition = resolvePublishedOrLegacyDefinition(rawDefinition);
 
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() != TriggerType.WEBHOOK) {
@@ -93,6 +99,23 @@ public class WebhookInboundResolver {
         return registrationRepository.findByWorkflowDefinitionId(presentedId)
                 .filter(registration -> registration.getCallbackTokenHash() == null)
                 .orElseThrow(this::notFound);
+    }
+
+    private WorkflowDefinition resolvePublishedOrLegacyDefinition(WorkflowDefinition raw) {
+        if (raw.getStatus() == WorkflowStatus.DRAFT) {
+            throw notFound();
+        }
+        if (raw.getStatus() == WorkflowStatus.PUBLISHED) {
+            if (raw.getPublishedVersion() == null) {
+                throw notFound();
+            }
+            return versionRepository
+                    .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                            raw.getOrganizationId(), raw.getId(), raw.getPublishedVersion())
+                    .map(snapshotMapper::toReadOnlyDefinition)
+                    .orElseThrow(this::notFound);
+        }
+        return raw;
     }
 
     private WebhookInboundException notFound() {

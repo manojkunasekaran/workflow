@@ -41,8 +41,13 @@ public class McpToolInvocationService {
 
     private McpToolCallResponse invokeAsync(
             WorkflowDefinition definition, McpTriggerConfig mcp, Map<String, VariableValue> inputs) {
-        WorkflowExecution execution = executionService.triggerExecution(
-                definition.getId(), inputs, ExecutionType.ASYNC, TriggerType.MCP);
+        WorkflowExecution execution = executionService.triggerExecutionForOrganization(
+                definition.getId(),
+                definition.getOrganizationId(),
+                inputs,
+                ExecutionType.ASYNC,
+                TriggerType.MCP,
+                definition.getPublishedVersion());
 
         return McpToolCallResponse.builder()
                 .executionId(execution.getId())
@@ -60,8 +65,13 @@ public class McpToolInvocationService {
                 ? mcp.getWaitTimeoutSeconds()
                 : apiProperties.getExecution().getSyncTimeoutSeconds();
 
-        WorkflowExecution completed = executionService.triggerSyncExecutionWithTimeout(
-                definition.getId(), inputs, TriggerType.MCP, timeoutSeconds);
+        WorkflowExecution completed = executionService.triggerSyncExecutionWithTimeoutForOrganization(
+                definition.getId(),
+                definition.getOrganizationId(),
+                inputs,
+                TriggerType.MCP,
+                timeoutSeconds,
+                definition.getPublishedVersion());
 
         Object result = completed.getTaskOutputs() != null
                 ? completed.getTaskOutputs().get(mcp.getResponseTaskId())

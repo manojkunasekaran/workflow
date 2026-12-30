@@ -17,6 +17,8 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -101,5 +103,23 @@ class McpSettingsServiceTest {
         assertNotNull(response.getToken());
         assertTrue(response.getToken().startsWith("mcp_"));
         verify(encryptionService).encrypt(response.getToken());
+    }
+
+    @Test
+    void isAnyServerEnabled_returnsTrueWhenAnotherOrgHasMcpEnabledOrContextIsUnset() {
+        when(organizationAccess.requireOrganization()).thenThrow(new ValidationException("No org context"));
+        Organization orgDisabled = new Organization();
+        orgDisabled.setId("org-1");
+        orgDisabled.setSettings(Map.of(McpSettingsService.SETTINGS_KEY, Map.of("enabled", false)));
+
+        Organization orgEnabled = new Organization();
+        orgEnabled.setId("org-2");
+        orgEnabled.setSettings(Map.of(McpSettingsService.SETTINGS_KEY, Map.of("enabled", true)));
+
+        when(organizationRepository.findAll()).thenReturn(List.of(orgDisabled));
+        assertFalse(service.isAnyServerEnabled());
+
+        when(organizationRepository.findAll()).thenReturn(List.of(orgDisabled, orgEnabled));
+        assertTrue(service.isAnyServerEnabled());
     }
 }

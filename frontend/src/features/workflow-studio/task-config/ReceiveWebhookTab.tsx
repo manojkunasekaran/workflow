@@ -27,6 +27,8 @@ import type {
     WebhookVerificationMode,
 } from '@/types/api';
 
+const MASKED_SECRET_PATTERN = /^[•*]+$/;
+
 const VERIFICATION_OPTIONS: Array<{ value: WebhookVerificationMode; label: string; description: string }> = [
     { value: 'NONE', label: 'None', description: 'Anyone with the URL can send events.' },
     { value: 'HEADER_SECRET', label: 'Shared secret', description: 'Require a secret value in a header.' },
@@ -82,7 +84,39 @@ export function ReceiveWebhookTab({
         };
     }, []);
 
+    const [secretEditState, setSecretEditState] = useState<{
+        workflowId?: string;
+        edited: boolean;
+        lastEmitted?: string;
+    }>({ workflowId, edited: false });
+
+    if (secretEditState.workflowId !== workflowId) {
+        setSecretEditState({ workflowId, edited: false });
+    }
+
     const inbound = webhook.inbound ?? {};
+    const inboundSecret = inbound.secret;
+    const isFreshMaskedServerValue =
+        inboundSecret !== secretEditState.lastEmitted &&
+        typeof inboundSecret === 'string' &&
+        MASKED_SECRET_PATTERN.test(inboundSecret.trim());
+    const hasEditedSecret =
+        secretEditState.edited &&
+        secretEditState.workflowId === workflowId &&
+        !isFreshMaskedServerValue;
+
+    const isMaskedSecret =
+        !hasEditedSecret &&
+        typeof inboundSecret === 'string' &&
+        MASKED_SECRET_PATTERN.test(inboundSecret.trim());
+    const isBlankUneditedSecret =
+        !hasEditedSecret &&
+        typeof inboundSecret === 'string' &&
+        inboundSecret.trim().length === 0;
+    const displayedSecret =
+        isMaskedSecret || isBlankUneditedSecret ? '' : (inboundSecret ?? '');
+    const hasConfiguredSecret = Boolean(inbound.hasInboundSecret) || isMaskedSecret;
+    const showConfiguredSecretHint = hasConfiguredSecret && !displayedSecret;
     const canLoadUrl = !!workflowId && workflowId !== 'NEW_WORKFLOW';
 
     const loadWebhookUrl = useCallback(async () => {
@@ -107,6 +141,16 @@ export function ReceiveWebhookTab({
             ...webhook,
             inbound: { ...inbound, ...patch },
         });
+    };
+
+    const handleSecretChange = (rawValue: string) => {
+        if (rawValue.trim().length === 0) {
+            setSecretEditState({ workflowId, edited: false, lastEmitted: undefined });
+            updateInbound({ secret: undefined });
+            return;
+        }
+        setSecretEditState({ workflowId, edited: true, lastEmitted: rawValue });
+        updateInbound({ secret: rawValue });
     };
 
     const handleCopyUrl = () => {
@@ -345,14 +389,28 @@ export function ReceiveWebhookTab({
                                     />
                                 </div>
                                 <div className="space-y-2">
-                                    <Label>Secret</Label>
+                                    <Label htmlFor="webhook-inbound-secret">Secret</Label>
                                     <Input
+                                        id="webhook-inbound-secret"
+                                        data-testid="webhook-inbound-secret-input"
                                         type="password"
-                                        value={inbound.secret ?? ''}
-                                        onChange={(e) => updateInbound({ secret: e.target.value || undefined })}
-                                        placeholder="Your signing secret"
+                                        value={displayedSecret}
+                                        onChange={(e) => handleSecretChange(e.target.value)}
+                                        placeholder={
+                                            showConfiguredSecretHint
+                                                ? 'Secret configured (enter new value to replace)'
+                                                : 'Your signing secret'
+                                        }
                                         className="font-mono text-sm"
                                     />
+                                    {showConfiguredSecretHint && (
+                                        <p
+                                            data-testid="inbound-secret-configured-hint"
+                                            className="text-xs text-muted-foreground"
+                                        >
+                                            A signing secret is already configured. Leave blank to keep it, or enter a new value to replace it.
+                                        </p>
+                                    )}
                                 </div>
                             </div>
                         )}

@@ -26,6 +26,10 @@ const EXISTING_WORKFLOWS: WorkflowDefinition[] = [
     {
         id: 'wf-1',
         name: 'Existing Workflow',
+        status: 'PUBLISHED',
+        draftVersion: 3,
+        publishedVersion: 2,
+        hasUnpublishedChanges: true,
         tasks: [
             {
                 taskId: 't1',
@@ -34,6 +38,16 @@ const EXISTING_WORKFLOWS: WorkflowDefinition[] = [
             },
         ],
         createdAt: '2026-01-01T00:00:00Z',
+    },
+    {
+        id: 'wf-2',
+        name: 'Draft Pipeline',
+        status: 'DRAFT',
+        draftVersion: 1,
+        publishedVersion: null,
+        hasUnpublishedChanges: true,
+        tasks: [],
+        createdAt: '2026-01-02T00:00:00Z',
     },
 ];
 
@@ -99,6 +113,37 @@ describe('WorkflowListPage Starter Templates', () => {
         });
     });
 
+    it('[Happy] renders Status badges in table rows and switches cleanly to grid view via ViewToggle', async () => {
+        vi.mocked(workflowApi.getAll).mockResolvedValue(EXISTING_WORKFLOWS);
+
+        renderPage();
+
+        await waitFor(() => {
+            expect(screen.getByTestId('workflow-table-container')).toBeInTheDocument();
+        });
+
+        expect(screen.getByTestId('workflow-status-badge-wf-1')).toHaveTextContent('Published');
+        expect(screen.getByTestId('workflow-version-badge-wf-1')).toHaveTextContent('v2');
+        expect(screen.getByTestId('workflow-unpublished-indicator-wf-1')).toHaveTextContent(
+            'Unpublished changes',
+        );
+        expect(screen.getByTestId('workflow-status-badge-wf-2')).toHaveTextContent('Draft');
+        expect(screen.queryByTestId('workflow-version-badge-wf-2')).not.toBeInTheDocument();
+
+        const listToggle = screen.getByTestId('view-toggle-list');
+        const gridToggle = screen.getByTestId('view-toggle-grid');
+        expect(listToggle).toHaveAttribute('aria-pressed', 'true');
+        expect(gridToggle).toHaveAttribute('aria-pressed', 'false');
+
+        fireEvent.click(gridToggle);
+        expect(screen.getByTestId('workflow-card-wf-1')).toBeInTheDocument();
+        expect(screen.getByTestId('workflow-card-wf-2')).toBeInTheDocument();
+        expect(gridToggle).toHaveAttribute('aria-pressed', 'true');
+
+        fireEvent.click(listToggle);
+        expect(screen.getByTestId('workflow-table-container')).toBeInTheDocument();
+    });
+
     it('[Negative] hides empty-state starter templates when loading workflows fails', async () => {
         const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
         vi.mocked(workflowApi.getAll).mockRejectedValue(new Error('Network error'));
@@ -125,5 +170,25 @@ describe('WorkflowListPage Starter Templates', () => {
 
         fireEvent.click(screen.getByTestId('new-workflow-btn-empty'));
         expect(mockNavigate).toHaveBeenCalledWith('/workflows/new');
+    });
+
+    it('[Edge] renders empty-filter message and allows clearing search when no workflows match', async () => {
+        vi.mocked(workflowApi.getAll).mockResolvedValue(EXISTING_WORKFLOWS);
+
+        renderPage();
+
+        await waitFor(() => {
+            expect(screen.getByTestId('workflow-table-container')).toBeInTheDocument();
+        });
+
+        const searchInput = screen.getByPlaceholderText('Search workflows...');
+        fireEvent.change(searchInput, { target: { value: 'does-not-exist' } });
+
+        expect(screen.getByTestId('workflow-filter-empty')).toBeInTheDocument();
+        expect(screen.queryByTestId('workflow-table-container')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+        expect(screen.getByTestId('workflow-table-container')).toBeInTheDocument();
+        expect(screen.getByTestId('workflow-row-wf-1')).toBeInTheDocument();
     });
 });

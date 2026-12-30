@@ -5,6 +5,9 @@ import com.app.api.exception.WebhookInboundException;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookConfig;
@@ -13,6 +16,8 @@ import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.crypto.util.EncryptionService;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -39,6 +44,9 @@ class WebhookInboundResolverTest {
     private WorkflowDefinitionRepository definitionRepository;
 
     @Mock
+    private WorkflowVersionRepository versionRepository;
+
+    @Mock
     private EncryptionService encryptionService;
 
     private WorkflowApiProperties properties;
@@ -49,7 +57,13 @@ class WebhookInboundResolverTest {
     void setUp() {
         properties = new WorkflowApiProperties();
         tokens = new WebhookCallbackTokens(encryptionService, properties);
-        resolver = new WebhookInboundResolver(registrationRepository, definitionRepository, tokens, properties);
+        resolver = new WebhookInboundResolver(
+                registrationRepository,
+                definitionRepository,
+                versionRepository,
+                new WorkflowVersionSnapshotMapper(),
+                tokens,
+                properties);
     }
 
     @Test
@@ -59,6 +73,44 @@ class WebhookInboundResolverTest {
         WebhookInboundResolver.ResolvedWebhookInbound resolved = resolver.resolve("tok-1");
 
         assertEquals("wf-1", resolved.getDefinition().getId());
+    }
+
+    @Test
+    void knownToken_publishedWorkflowResolvesPinnedVersionSnapshot() {
+        WorkflowDefinition draft = definition(WebhookVerificationMode.HMAC_SHA256);
+        draft.setStatus(WorkflowStatus.PUBLISHED);
+        draft.setPublishedVersion(2);
+        draft.setTrigger(TriggerConfig.builder().type(TriggerType.MANUAL).build());
+
+        WorkflowVersion v2 = WorkflowVersion.builder()
+                .organizationId("org-1")
+                .workflowDefinitionId("wf-1")
+                .version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(definition(WebhookVerificationMode.HMAC_SHA256).getTrigger())
+                .build();
+
+        when(registrationRepository.findByCallbackTokenHash(tokens.hash("tok-pub")))
+                .thenReturn(Optional.of(registration(null)));
+        when(definitionRepository.findById("wf-1")).thenReturn(Optional.of(draft));
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "wf-1", 2))
+                .thenReturn(Optional.of(v2));
+
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = resolver.resolve("tok-pub");
+
+        assertEquals(2, resolved.getDefinition().getPublishedVersion());
+        assertEquals(TriggerType.WEBHOOK, resolved.getTriggerType());
+    }
+
+    @Test
+    void knownToken_draftWorkflowRejectedWith404() {
+        WorkflowDefinition draft = definition(WebhookVerificationMode.HMAC_SHA256);
+        draft.setStatus(WorkflowStatus.DRAFT);
+        stubRegistrationByToken("tok-draft", registration(null), draft);
+
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class, () -> resolver.resolve("tok-draft"));
+
+        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
     }
 
     @Test

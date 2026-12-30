@@ -5,14 +5,15 @@ import com.app.api.dto.WebhookSubscribeStateResponse;
 import com.app.api.dto.WebhookSubscribeTestResult;
 import com.app.api.service.poll.PollHttpExecutor;
 import com.app.api.service.poll.PollHttpResult;
+import com.app.api.util.PaginationUtils;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.constant.TriggerWebhookEventType;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.TriggerWebhookLog;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.trigger.PollHttpConfig;
-import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookInboundConfig;
 import com.app.common.model.trigger.WebhookConfig;
@@ -21,16 +22,22 @@ import com.app.crypto.util.EncryptionService;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.TriggerWebhookLogRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -41,7 +48,12 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
 
+    private static final Set<String> ALLOWED_WEBHOOK_LOG_SORT_FIELDS = Set.of(
+            "timestamp", "durationMs", "success", "triggeredExecution", "eventType", "_id");
+
     private final WorkflowDefinitionRepository definitionRepository;
+    private final WorkflowVersionRepository versionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
     private final TriggerRegistrationRepository registrationRepository;
     private final TriggerWebhookLogRepository webhookLogRepository;
     private final PollHttpExecutor httpExecutor;
@@ -78,12 +90,8 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
 
     @Override
     public void onDeactivate(TriggerRegistration registration) {
-        WorkflowDefinition definition = definitionRepository
-                .findById(registration.getWorkflowDefinitionId())
-                .orElse(null);
-        if (definition == null || definition.getTrigger() == null
-                || definition.getTrigger().getWebhook() == null
-                || !definition.getTrigger().getWebhook().isSubscribeMode()) {
+        WorkflowDefinition definition = resolveSubscribeDefinitionForDeactivate(registration);
+        if (definition == null || !hasSubscribeWebhook(definition)) {
             clearSubscriptionState(registration);
             registrationRepository.save(registration);
             return;
@@ -113,6 +121,88 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
 
         clearSubscriptionState(registration);
         registrationRepository.save(registration);
+    }
+
+    private WorkflowDefinition resolveSubscribeDefinitionForDeactivate(TriggerRegistration registration) {
+        String workflowDefinitionId = registration.getWorkflowDefinitionId();
+        WorkflowDefinition draft = definitionRepository.findById(workflowDefinitionId).orElse(null);
+        if (draft == null) {
+            return null;
+        }
+        if (draft.getPublishedVersion() != null) {
+            WorkflowDefinition published = versionRepository
+                    .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                            draft.getOrganizationId(), workflowDefinitionId, draft.getPublishedVersion())
+                    .map(snapshotMapper::toReadOnlyDefinition)
+                    .filter(this::hasSubscribeWebhook)
+                    .orElse(null);
+            if (published != null) {
+                return published;
+            }
+        }
+        if (hasSubscribeWebhook(draft)) {
+            return draft;
+        }
+
+        String expectedFingerprint = registration.getConfigFingerprint();
+        boolean hasExpectedFingerprint = expectedFingerprint != null && !expectedFingerprint.isBlank();
+        WorkflowDefinition firstSubscribeMatch = null;
+        boolean pagedQueryUnsupported = false;
+
+        for (int page = 0; ; page++) {
+            Page<com.app.common.entity.WorkflowVersion> versions = versionRepository
+                    .findByOrganizationIdAndWorkflowDefinitionIdAndSnapshotTypeOrderByVersionDesc(
+                            draft.getOrganizationId(),
+                            workflowDefinitionId,
+                            WorkflowVersionSnapshotType.PUBLISHED,
+                            PageRequest.of(page, 20));
+            if (versions == null) {
+                pagedQueryUnsupported = true;
+                break;
+            }
+            for (com.app.common.entity.WorkflowVersion version : versions.getContent()) {
+                WorkflowDefinition candidate = snapshotMapper.toReadOnlyDefinition(version);
+                if (!hasSubscribeWebhook(candidate)) {
+                    continue;
+                }
+                if (hasExpectedFingerprint) {
+                    String candidateFingerprint = computeFingerprint(candidate.getTrigger().getWebhook());
+                    if (expectedFingerprint.equals(candidateFingerprint)) {
+                        return candidate;
+                    }
+                    if (firstSubscribeMatch == null) {
+                        firstSubscribeMatch = candidate;
+                    }
+                } else {
+                    return candidate;
+                }
+            }
+            if (!versions.hasNext()) {
+                break;
+            }
+        }
+
+        if (firstSubscribeMatch != null) {
+            return firstSubscribeMatch;
+        }
+        if (pagedQueryUnsupported) {
+            Optional<com.app.common.entity.WorkflowVersion> top = versionRepository
+                    .findTopByOrganizationIdAndWorkflowDefinitionIdAndSnapshotTypeOrderByVersionDesc(
+                            draft.getOrganizationId(), workflowDefinitionId, WorkflowVersionSnapshotType.PUBLISHED);
+            if (top != null) {
+                return top.map(snapshotMapper::toReadOnlyDefinition)
+                        .filter(this::hasSubscribeWebhook)
+                        .orElse(null);
+            }
+        }
+        return null;
+    }
+
+    private boolean hasSubscribeWebhook(WorkflowDefinition definition) {
+        return definition != null
+                && definition.getTrigger() != null
+                && definition.getTrigger().getWebhook() != null
+                && definition.getTrigger().getWebhook().isSubscribeMode();
     }
 
     public WebhookSubscribeTestResult testSubscribe(String workflowDefinitionId) {
@@ -179,7 +269,9 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
         if (registrationRepository.findByWorkflowDefinitionId(workflowDefinitionId).isEmpty()) {
             throw new ResourceNotFoundException("TriggerRegistration", workflowDefinitionId);
         }
-        return webhookLogRepository.findByWorkflowDefinitionIdOrderByTimestampDesc(workflowDefinitionId, pageable);
+        Pageable clamped = PaginationUtils.clamp(
+                pageable, ALLOWED_WEBHOOK_LOG_SORT_FIELDS, Sort.by(Sort.Direction.DESC, "timestamp"));
+        return webhookLogRepository.findByWorkflowDefinitionIdOrderByTimestampDesc(workflowDefinitionId, clamped);
     }
 
     private void executeSubscribe(
@@ -286,12 +378,16 @@ public class WebhookSubscribeService implements WebhookSubscribeLifecycle {
     }
 
     private String computeFingerprint(WebhookConfig subscribe) {
+        return computeFingerprint(subscribe, objectMapper);
+    }
+
+    static String computeFingerprint(WebhookConfig subscribe, ObjectMapper mapper) {
         Map<String, Object> canonical = new LinkedHashMap<>();
         canonical.put("subscribeHttp", subscribe.getSubscribeHttp());
         canonical.put("unsubscribeHttp", subscribe.getUnsubscribeHttp());
         canonical.put("subscriptionIdPath", subscribe.getSubscriptionIdPath());
         canonical.put("inbound", subscribe.getInbound());
-        String json = DataTransformUtils.canonicalJson(canonical, objectMapper);
+        String json = DataTransformUtils.canonicalJson(canonical, mapper);
         return DataTransformUtils.sha256Hex(json);
     }
 

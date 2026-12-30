@@ -4,7 +4,6 @@ import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.entity.WorkflowTaskExecution;
-import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.task.HumanTaskAction;
 import com.app.common.model.task.HumanTaskOutcome;
@@ -14,8 +13,8 @@ import com.app.common.model.task.execution.HumanTaskExecutionData;
 import com.app.common.model.task.execution.TaskExecutionResult;
 import com.app.common.model.task.parameters.HumanTaskParameters;
 import com.app.core.model.ExecutionContext;
+import com.app.core.service.PinnedWorkflowDefinitionResolver;
 import com.app.core.service.TaskExecutor;
-import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 
 import lombok.extern.slf4j.Slf4j;
@@ -34,12 +33,12 @@ import java.util.Optional;
 @Component
 public class HumanTaskExecutor implements TaskExecutor {
 
-    private final WorkflowDefinitionRepository definitionRepository;
+    private final PinnedWorkflowDefinitionResolver definitionResolver;
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
 
-    public HumanTaskExecutor(WorkflowDefinitionRepository definitionRepository,
+    public HumanTaskExecutor(PinnedWorkflowDefinitionResolver definitionResolver,
             WorkflowTaskExecutionRepository taskExecutionRepository) {
-        this.definitionRepository = definitionRepository;
+        this.definitionResolver = definitionResolver;
         this.taskExecutionRepository = taskExecutionRepository;
     }
 
@@ -59,7 +58,7 @@ public class HumanTaskExecutor implements TaskExecutor {
                 execution.getId(), task.getTaskId());
 
         if (responded.isPresent()) {
-            return buildResultFromResponse(responded.get(), task, execution);
+            return buildResultFromResponse(responded.get(), task, execution, context);
         }
 
         return pauseForHumanInput(task);
@@ -108,7 +107,7 @@ public class HumanTaskExecutor implements TaskExecutor {
      * can act on without any task-type logic in WorkflowEngine.
      */
     private TaskExecutionResult buildResultFromResponse(WorkflowTaskExecution taskExecution,
-            WorkflowTask task, WorkflowExecution execution) {
+            WorkflowTask task, WorkflowExecution execution, ExecutionContext context) {
 
         if (!(taskExecution.getExecutionData() instanceof HumanTaskExecutionData executionData)) {
             throw new ValidationException("Human task execution data is invalid");
@@ -119,9 +118,9 @@ public class HumanTaskExecutor implements TaskExecutor {
             throw new ValidationException("Human task has not been responded to yet");
         }
 
-        WorkflowDefinition definition = definitionRepository.findById(execution.getWorkflowDefinitionId())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "WorkflowDefinition", execution.getWorkflowDefinitionId()));
+        WorkflowDefinition definition = (context != null && context.getWorkflowDefinition() != null)
+                ? context.getWorkflowDefinition()
+                : definitionResolver.resolveForExecution(execution);
 
         HumanTaskAction action = executionData.getAvailableActions().stream()
                 .filter(a -> a.getId().equals(executionData.getActionTaken()))
@@ -167,10 +166,12 @@ public class HumanTaskExecutor implements TaskExecutor {
             return action.getNextTaskId();
         }
 
-        WorkflowTask task = definition.getTasks().stream()
-                .filter(t -> t.getTaskId().equals(currentTaskId))
-                .findFirst()
-                .orElse(null);
+        WorkflowTask task = definition.getTasks() != null
+                ? definition.getTasks().stream()
+                        .filter(t -> t.getTaskId().equals(currentTaskId))
+                        .findFirst()
+                        .orElse(null)
+                : null;
 
         if (task != null && task.getParameters() instanceof HumanTaskParameters params) {
             if (action.getOutcome() == HumanTaskOutcome.APPROVED && params.getApprovedNextTaskId() != null) {

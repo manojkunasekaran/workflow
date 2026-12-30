@@ -25,6 +25,8 @@ import type {
     WebhookVerificationMode,
 } from '@/types/api';
 
+const MASKED_SECRET_PATTERN = /^[•*]+$/;
+
 const VERIFICATION_OPTIONS: Array<{ value: WebhookVerificationMode; label: string }> = [
     { value: 'NONE', label: 'None' },
     { value: 'HEADER_SECRET', label: 'Shared secret' },
@@ -66,7 +68,39 @@ export function SubscribeTriggerTab({ workflowId, webhook, onChange }: Subscribe
     const [testMessage, setTestMessage] = useState<string | null>(null);
     const [testSuccess, setTestSuccess] = useState<boolean | null>(null);
 
+    const [secretEditState, setSecretEditState] = useState<{
+        workflowId?: string;
+        edited: boolean;
+        lastEmitted?: string;
+    }>({ workflowId, edited: false });
+
+    if (secretEditState.workflowId !== workflowId) {
+        setSecretEditState({ workflowId, edited: false });
+    }
+
     const inbound = webhook.inbound ?? {};
+    const inboundSecret = inbound.secret;
+    const isFreshMaskedServerValue =
+        inboundSecret !== secretEditState.lastEmitted &&
+        typeof inboundSecret === 'string' &&
+        MASKED_SECRET_PATTERN.test(inboundSecret.trim());
+    const hasEditedSecret =
+        secretEditState.edited &&
+        secretEditState.workflowId === workflowId &&
+        !isFreshMaskedServerValue;
+
+    const isMaskedSecret =
+        !hasEditedSecret &&
+        typeof inboundSecret === 'string' &&
+        MASKED_SECRET_PATTERN.test(inboundSecret.trim());
+    const isBlankUneditedSecret =
+        !hasEditedSecret &&
+        typeof inboundSecret === 'string' &&
+        inboundSecret.trim().length === 0;
+    const displayedSecret =
+        isMaskedSecret || isBlankUneditedSecret ? '' : (inboundSecret ?? '');
+    const hasConfiguredSecret = Boolean(inbound.hasInboundSecret) || isMaskedSecret;
+    const showConfiguredSecretHint = hasConfiguredSecret && !displayedSecret;
     const canLoad = !!workflowId && workflowId !== 'NEW_WORKFLOW';
 
     const updateWebhook = (patch: Partial<WebhookConfig>) => {
@@ -78,6 +112,16 @@ export function SubscribeTriggerTab({ workflowId, webhook, onChange }: Subscribe
             ...webhook,
             inbound: { ...inbound, ...patch },
         });
+    };
+
+    const handleSecretChange = (rawValue: string) => {
+        if (rawValue.trim().length === 0) {
+            setSecretEditState({ workflowId, edited: false, lastEmitted: undefined });
+            updateInbound({ secret: undefined });
+            return;
+        }
+        setSecretEditState({ workflowId, edited: true, lastEmitted: rawValue });
+        updateInbound({ secret: rawValue });
     };
 
     const updateSubscribeHttp = (http: Record<string, unknown>) => {
@@ -311,12 +355,25 @@ export function SubscribeTriggerTab({ workflowId, webhook, onChange }: Subscribe
                                         className="font-mono text-sm"
                                     />
                                     <Input
+                                        data-testid="subscribe-inbound-secret-input"
                                         type="password"
-                                        value={inbound.secret ?? ''}
-                                        onChange={(e) => updateInbound({ secret: e.target.value || undefined })}
-                                        placeholder="Secret"
+                                        value={displayedSecret}
+                                        onChange={(e) => handleSecretChange(e.target.value)}
+                                        placeholder={
+                                            showConfiguredSecretHint
+                                                ? 'Secret configured (enter new value to replace)'
+                                                : 'Secret'
+                                        }
                                         className="font-mono text-sm"
                                     />
+                                    {showConfiguredSecretHint && (
+                                        <p
+                                            data-testid="inbound-secret-configured-hint"
+                                            className="text-xs text-muted-foreground"
+                                        >
+                                            A signing secret is already configured. Leave blank to keep it, or enter a new value to replace it.
+                                        </p>
+                                    )}
                                 </div>
                             )}
                         </div>

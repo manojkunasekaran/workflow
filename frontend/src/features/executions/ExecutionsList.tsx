@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { TableVirtuoso, type TableComponents } from 'react-virtuoso';
 import { executionApi, type WorkflowExecution } from '@/api/executionApi';
 import { workflowApi } from '@/api/workflowApi';
+import { versionDetailToDefinition } from '@/features/workflow-studio/lib/workflowGraph';
 import type { WorkflowDefinition, WorkflowTask } from '@/types/api';
 import { PageHeader } from '@/layouts/PageHeader';
 import { Button } from '@/components/ui/button';
 import { ErrorBanner } from '@/components/ui/error-banner';
 import { Hint } from '@/components/ui/hint';
 import { Skeleton } from '@/components/ui/skeleton';
+import { StatusBadge } from '@/components/ui/status-badge';
 import { cn } from '@/lib/utils';
 import { Loader2, RefreshCw, ArrowRight } from 'lucide-react';
 import {
@@ -49,22 +51,27 @@ function findFailedStepId(execution: WorkflowExecution): string | null {
 }
 
 function executionDefinitionId(execution: WorkflowExecution): string {
-    return execution.workflowId;
+    return execution.workflowDefinitionId || execution.workflowId;
+}
+
+function definitionCacheKey(execution: WorkflowExecution): string {
+    const definitionId = executionDefinitionId(execution);
+    return `${definitionId}:${execution.workflowVersion ?? 'draft'}`;
 }
 
 function resolveWorkflowName(
     execution: WorkflowExecution,
     definitions: Record<string, WorkflowDefinition>,
-    failedDefinitionIds: Set<string>,
+    failedDefinitionKeys: Set<string>,
 ) {
-    const definitionId = executionDefinitionId(execution);
-    const definition = definitions[definitionId];
+    const cacheKey = definitionCacheKey(execution);
+    const definition = definitions[cacheKey];
 
     if (definition?.name) {
         return <span>{definition.name}</span>;
     }
 
-    if (failedDefinitionIds.has(definitionId)) {
+    if (failedDefinitionKeys.has(cacheKey)) {
         return <span className="text-muted-foreground">Workflow unavailable</span>;
     }
 
@@ -103,7 +110,7 @@ function primaryStepId(execution: WorkflowExecution): string | null {
 function renderStepLabel(
     execution: WorkflowExecution,
     definitions: Record<string, WorkflowDefinition>,
-    failedDefinitionIds: Set<string>,
+    failedDefinitionKeys: Set<string>,
 ) {
     const status = execution.status.toUpperCase();
     const stepId = primaryStepId(execution);
@@ -114,8 +121,8 @@ function renderStepLabel(
         return '—';
     }
 
-    const definitionId = executionDefinitionId(execution);
-    const displayName = resolveTaskDisplayName(definitions[definitionId], stepId);
+    const cacheKey = definitionCacheKey(execution);
+    const displayName = resolveTaskDisplayName(definitions[cacheKey], stepId);
 
     if (displayName) {
         return (
@@ -125,7 +132,7 @@ function renderStepLabel(
         );
     }
 
-    if (failedDefinitionIds.has(definitionId)) {
+    if (failedDefinitionKeys.has(cacheKey)) {
         return <span className="text-muted-foreground">Step unavailable</span>;
     }
 
@@ -135,16 +142,16 @@ function renderStepLabel(
 function renderProgress(
     execution: WorkflowExecution,
     definitions: Record<string, WorkflowDefinition>,
-    failedDefinitionIds: Set<string>,
+    failedDefinitionKeys: Set<string>,
 ) {
-    const definitionId = executionDefinitionId(execution);
-    const definition = definitions[definitionId];
+    const cacheKey = definitionCacheKey(execution);
+    const definition = definitions[cacheKey];
     const completed = execution.taskExecutionSummaries?.filter(
         (summary) => summary.status.toUpperCase() === 'COMPLETED',
     ).length ?? 0;
 
     if (!definition) {
-        if (failedDefinitionIds.has(definitionId)) {
+        if (failedDefinitionKeys.has(cacheKey)) {
             return <span className="text-muted-foreground">Unavailable</span>;
         }
         return <Skeleton className="h-4 w-16" aria-label="Loading execution progress" />;
@@ -168,32 +175,43 @@ function triggerLabel(execution: WorkflowExecution): string {
 export default function ExecutionsList() {
     const [executions, setExecutions] = useState<WorkflowExecution[]>([]);
     const [definitions, setDefinitions] = useState<Record<string, WorkflowDefinition>>({});
-    const [loadingDefinitionIds, setLoadingDefinitionIds] = useState<Set<string>>(() => new Set());
-    const [failedDefinitionIds, setFailedDefinitionIds] = useState<Set<string>>(() => new Set());
+    const [failedDefinitionKeys, setFailedDefinitionKeys] = useState<Set<string>>(() => new Set());
     const [isLoading, setIsLoading] = useState(true);
     const [isLoadingNextPage, setIsLoadingNextPage] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [nextPageError, setNextPageError] = useState<string | null>(null);
     const [page, setPage] = useState(0);
     const [totalPages, setTotalPages] = useState(0);
+    const inFlightKeysRef = useRef<Set<string>>(new Set());
+    const loadSeqRef = useRef(0);
+    const isMountedRef = useRef(true);
     const navigate = useNavigate();
 
-    const loadExecutions = useCallback(async (pageNumber = 0, mode: 'replace' | 'append' = 'replace') => {
-        try {
-            if (mode === 'replace') {
-                setIsLoading(true);
-                setError(null);
-                setNextPageError(null);
-            } else {
-                setIsLoadingNextPage(true);
-                setNextPageError(null);
-            }
+    useEffect(() => {
+        isMountedRef.current = true;
+        return () => {
+            isMountedRef.current = false;
+        };
+    }, []);
 
+    const fetchExecutionsPage = useCallback(async (pageNumber = 0, mode: 'replace' | 'append' = 'replace') => {
+        const seq = mode === 'replace' ? ++loadSeqRef.current : loadSeqRef.current;
+        try {
             const executionPage = await executionApi.getPage({
                 page: pageNumber,
                 size: PAGE_SIZE,
                 sort: 'startTime,desc',
             });
+
+            if (!isMountedRef.current || seq !== loadSeqRef.current) return;
+
+            if (mode === 'replace') {
+                setError(null);
+                setNextPageError(null);
+                setFailedDefinitionKeys(new Set());
+            } else {
+                setNextPageError(null);
+            }
 
             setExecutions((current) =>
                 mode === 'replace'
@@ -203,6 +221,7 @@ export default function ExecutionsList() {
             setPage(executionPage.number);
             setTotalPages(executionPage.totalPages);
         } catch (err) {
+            if (!isMountedRef.current || seq !== loadSeqRef.current) return;
             console.error('Failed to load executions', err);
             if (mode === 'replace') {
                 setExecutions([]);
@@ -211,67 +230,137 @@ export default function ExecutionsList() {
                 setNextPageError('Could not load more executions');
             }
         } finally {
-            setIsLoading(false);
-            setIsLoadingNextPage(false);
+            if (isMountedRef.current && seq === loadSeqRef.current) {
+                setIsLoading(false);
+                setIsLoadingNextPage(false);
+            }
         }
     }, []);
 
-    useEffect(() => {
-        void loadExecutions();
-    }, [loadExecutions]);
+    const loadExecutions = useCallback(
+        async (pageNumber = 0, mode: 'replace' | 'append' = 'replace') => {
+            if (mode === 'replace') {
+                setIsLoading(true);
+                setError(null);
+                setNextPageError(null);
+                setFailedDefinitionKeys(new Set());
+            } else {
+                setIsLoadingNextPage(true);
+                setNextPageError(null);
+            }
+            await fetchExecutionsPage(pageNumber, mode);
+        },
+        [fetchExecutionsPage],
+    );
 
     useEffect(() => {
-        const missingDefinitionIds = Array.from(
-            new Set(executions.map(executionDefinitionId)),
-        ).filter(
-            (definitionId) =>
-                definitionId
-                && !definitions[definitionId]
-                && !loadingDefinitionIds.has(definitionId)
-                && !failedDefinitionIds.has(definitionId),
-        );
+        const seq = ++loadSeqRef.current;
+        void executionApi
+            .getPage({
+                page: 0,
+                size: PAGE_SIZE,
+                sort: 'startTime,desc',
+            })
+            .then((executionPage) => {
+                if (!isMountedRef.current || seq !== loadSeqRef.current) return;
+                setError(null);
+                setNextPageError(null);
+                setFailedDefinitionKeys(new Set());
+                setExecutions(executionPage.content);
+                setPage(executionPage.number);
+                setTotalPages(executionPage.totalPages);
+            })
+            .catch((err) => {
+                if (!isMountedRef.current || seq !== loadSeqRef.current) return;
+                console.error('Failed to load executions', err);
+                setExecutions([]);
+                setError("We couldn't load executions right now.");
+            })
+            .finally(() => {
+                if (isMountedRef.current && seq === loadSeqRef.current) {
+                    setIsLoading(false);
+                    setIsLoadingNextPage(false);
+                }
+            });
+    }, []);
 
-        if (missingDefinitionIds.length === 0) return;
+    useEffect(() => {
+        const missingByKey = new Map<
+            string,
+            { key: string; definitionId: string; workflowVersion: number | null }
+        >();
 
-        setLoadingDefinitionIds((current) => {
-            const next = new Set(current);
-            missingDefinitionIds.forEach((definitionId) => next.add(definitionId));
-            return next;
-        });
+        for (const execution of executions) {
+            const definitionId = executionDefinitionId(execution);
+            if (!definitionId) continue;
+            const key = definitionCacheKey(execution);
+            if (
+                missingByKey.has(key) ||
+                definitions[key] ||
+                failedDefinitionKeys.has(key) ||
+                inFlightKeysRef.current.has(key)
+            ) {
+                continue;
+            }
+            missingByKey.set(key, {
+                key,
+                definitionId,
+                workflowVersion: execution.workflowVersion ?? null,
+            });
+        }
+
+        const missingEntries = Array.from(missingByKey.values());
+        if (missingEntries.length === 0) return;
+
+        missingEntries.forEach((entry) => inFlightKeysRef.current.add(entry.key));
 
         void Promise.allSettled(
-            missingDefinitionIds.map(async (definitionId) => {
-                const definition = await workflowApi.getById(definitionId);
-                return { definitionId, definition };
+            missingEntries.map(async (entry) => {
+                if (entry.workflowVersion != null) {
+                    try {
+                        const detail = await workflowApi.getVersion(
+                            entry.definitionId,
+                            entry.workflowVersion,
+                        );
+                        return {
+                            key: entry.key,
+                            definition: versionDetailToDefinition(detail),
+                        };
+                    } catch (err) {
+                        console.warn(
+                            `Pinned version v${entry.workflowVersion} unavailable for ${entry.definitionId}, falling back to draft`,
+                            err,
+                        );
+                    }
+                }
+                const definition = await workflowApi.getById(entry.definitionId);
+                return { key: entry.key, definition };
             }),
         ).then((results) => {
+            missingEntries.forEach((entry) => inFlightKeysRef.current.delete(entry.key));
+            if (!isMountedRef.current) return;
+
             setDefinitions((current) => {
                 const next = { ...current };
                 results.forEach((result) => {
                     if (result.status === 'fulfilled') {
-                        next[result.value.definitionId] = result.value.definition;
+                        next[result.value.key] = result.value.definition;
                     }
                 });
                 return next;
             });
 
-            setFailedDefinitionIds((current) => {
+            setFailedDefinitionKeys((current) => {
                 const next = new Set(current);
                 results.forEach((result, index) => {
                     if (result.status === 'rejected') {
-                        next.add(missingDefinitionIds[index]);
+                        next.add(missingEntries[index].key);
                     }
                 });
                 return next;
             });
-
-            setLoadingDefinitionIds((current) => {
-                const next = new Set(current);
-                missingDefinitionIds.forEach((definitionId) => next.delete(definitionId));
-                return next;
-            });
         });
-    }, [definitions, executions, failedDefinitionIds, loadingDefinitionIds]);
+    }, [definitions, executions, failedDefinitionKeys]);
 
     const sortedExecutions = useMemo(
         () => [...executions],
@@ -393,11 +482,32 @@ export default function ExecutionsList() {
                                             data-testid={`execution-row-${execution.id}`}
                                             className="border-b border-border px-4 py-[var(--density-table-cell-p)]"
                                         >
-                                            <div
-                                                data-testid={`execution-workflow-name-${execution.id}`}
-                                                className="min-w-0 text-sm font-medium text-foreground"
-                                            >
-                                                {resolveWorkflowName(execution, definitions, failedDefinitionIds)}
+                                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                                                <div
+                                                    data-testid={`execution-workflow-name-${execution.id}`}
+                                                    className="min-w-0 truncate text-sm font-medium text-foreground"
+                                                >
+                                                    {resolveWorkflowName(execution, definitions, failedDefinitionKeys)}
+                                                </div>
+                                                {execution.workflowVersion != null ? (
+                                                    <StatusBadge
+                                                        data-testid={`execution-version-badge-${execution.id}`}
+                                                        variant="info"
+                                                        size="sm"
+                                                        className="shrink-0 font-mono normal-case tabular-nums"
+                                                    >
+                                                        {`v${execution.workflowVersion}`}
+                                                    </StatusBadge>
+                                                ) : (
+                                                    <StatusBadge
+                                                        data-testid={`execution-draft-badge-${execution.id}`}
+                                                        variant="neutral"
+                                                        size="sm"
+                                                        className="shrink-0"
+                                                    >
+                                                        Draft
+                                                    </StatusBadge>
+                                                )}
                                             </div>
                                         </td>
                                         <td
@@ -410,7 +520,7 @@ export default function ExecutionsList() {
                                             {triggerLabel(execution)}
                                         </td>
                                         <td className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground">
-                                            {renderProgress(execution, definitions, failedDefinitionIds)}
+                                            {renderProgress(execution, definitions, failedDefinitionKeys)}
                                         </td>
                                         <td
                                             data-testid={`execution-timestamp-${execution.id}`}
@@ -429,7 +539,7 @@ export default function ExecutionsList() {
                                             className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground"
                                         >
                                             <div className="truncate">
-                                                {renderStepLabel(execution, definitions, failedDefinitionIds)}
+                                                {renderStepLabel(execution, definitions, failedDefinitionKeys)}
                                             </div>
                                         </td>
                                         <td

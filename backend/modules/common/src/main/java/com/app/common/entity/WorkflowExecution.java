@@ -7,6 +7,7 @@ import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ public class WorkflowExecution extends Auditable {
 
     private String workflowId;
     private String workflowDefinitionId;
+    private Integer workflowVersion;
     private ExecutionType executionType;
     private WorkflowExecutionStatus status;
 
@@ -39,7 +41,7 @@ public class WorkflowExecution extends Auditable {
     private TriggerType triggeredBy;
     private Instant startTime;
     private Instant endTime;
-    private List<TaskExecutionSummary> taskExecutionSummaries;
+    private List<TaskExecutionSummary> taskExecutionSummaries = new ArrayList<>();
 
     /**
      * The task the workflow is on right now (running or paused on).

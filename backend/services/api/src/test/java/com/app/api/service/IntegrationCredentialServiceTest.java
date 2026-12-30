@@ -57,7 +57,7 @@ public class IntegrationCredentialServiceTest {
     private McpSettingsService mcpSettingsService;
 
     @Mock
-    private com.app.capability.mcp.transport.McpStdioPolicy mcpStdioPolicy;
+    private com.app.capability.mcp.api.McpStdioPolicy mcpStdioPolicy;
 
     @Mock
     private com.app.api.config.properties.WorkflowSecurityProperties securityProperties;

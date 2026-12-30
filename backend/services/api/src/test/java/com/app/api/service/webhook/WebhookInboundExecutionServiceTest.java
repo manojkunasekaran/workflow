@@ -6,6 +6,7 @@ import com.app.common.constant.ExecutionType;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.exception.ValidationException;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookConfig;
@@ -17,11 +18,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -69,6 +73,8 @@ class WebhookInboundExecutionServiceTest {
                 .build();
         WorkflowDefinition definition = WorkflowDefinition.builder()
                 .id("def-latest")
+                .organizationId("org-1")
+                .publishedVersion(2)
                 .trigger(TriggerConfig.builder()
                         .type(TriggerType.WEBHOOK)
                         .webhook(WebhookConfig.builder().active(true).build())
@@ -92,8 +98,8 @@ class WebhookInboundExecutionServiceTest {
 
         inboundExecutionService.processInbound(resolved, body);
 
-        verify(executionService).triggerExecution(
-                eq("def-latest"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.WEBHOOK));
+        verify(executionService).triggerExecutionForOrganization(
+                eq("def-latest"), eq("org-1"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.WEBHOOK), eq(2));
         verify(webhookLogRepository).save(any());
     }
 
@@ -106,6 +112,7 @@ class WebhookInboundExecutionServiceTest {
                 .build();
         WorkflowDefinition definition = WorkflowDefinition.builder()
                 .id("def-latest")
+                .organizationId("org-1")
                 .build();
         WebhookInboundConfig inbound = WebhookInboundConfig.builder()
                 .ignoreDuplicates(true)
@@ -128,7 +135,22 @@ class WebhookInboundExecutionServiceTest {
 
         inboundExecutionService.processInbound(resolved, body);
 
-        verify(executionService, never()).triggerExecution(any(), any(), any(), any());
+        verify(executionService, never()).triggerExecutionForOrganization(any(), any(), any(), any(), any(), any());
         verify(webhookLogRepository).save(any());
+    }
+
+    @Test
+    void getWebhookLogs_rejectsUnsupportedSortField() {
+        TriggerRegistration registration = TriggerRegistration.builder()
+                .id("reg-1")
+                .workflowDefinitionId("def-1")
+                .triggerType(TriggerType.WEBHOOK)
+                .status(TriggerRegistrationStatus.ACTIVE)
+                .build();
+        when(registrationRepository.findByWorkflowDefinitionId("def-1"))
+                .thenReturn(Optional.of(registration));
+
+        assertThrows(ValidationException.class, () -> inboundExecutionService.getWebhookLogs(
+                "def-1", PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "$where"))));
     }
 }

@@ -8,18 +8,24 @@ import com.app.api.service.poll.PollExecutionService;
 import com.app.api.service.poll.TriggerRegistrationService;
 import com.app.common.constant.ExecutionType;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.enums.WorkflowStatus;
 import com.app.common.model.trigger.PollConfig;
 import com.app.common.model.trigger.ScheduleConfig;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 
-import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import net.javacrumbs.shedlock.core.LockConfiguration;
 import net.javacrumbs.shedlock.core.LockingTaskExecutor;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.context.event.EventListener;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.stereotype.Service;
@@ -42,6 +48,8 @@ import java.util.concurrent.ScheduledFuture;
 public class WorkflowSchedulerService {
 
     private final WorkflowDefinitionRepository definitionRepository;
+    private final WorkflowVersionRepository versionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
     private final WorkflowExecutionService executionService;
     private final TaskScheduler taskScheduler;
     private final LockingTaskExecutor lockingTaskExecutor;
@@ -59,6 +67,8 @@ public class WorkflowSchedulerService {
 
     public WorkflowSchedulerService(
             WorkflowDefinitionRepository definitionRepository,
+            WorkflowVersionRepository versionRepository,
+            WorkflowVersionSnapshotMapper snapshotMapper,
             WorkflowExecutionService executionService,
             LockingTaskExecutor lockingTaskExecutor,
             WorkflowApiProperties apiProperties,
@@ -67,6 +77,8 @@ public class WorkflowSchedulerService {
             TriggerRegistrationService triggerRegistrationService,
             @Lazy PollExecutionService pollExecutionService) {
         this.definitionRepository = definitionRepository;
+        this.versionRepository = versionRepository;
+        this.snapshotMapper = snapshotMapper;
         this.executionService = executionService;
         this.lockingTaskExecutor = lockingTaskExecutor;
         this.apiProperties = apiProperties;
@@ -84,15 +96,23 @@ public class WorkflowSchedulerService {
     }
 
     /**
-     * Load all active SCHEDULE and POLL triggers on application startup.
+     * Load all active published SCHEDULE and POLL triggers after startup migrations complete.
      */
-    @PostConstruct
+    @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.LOWEST_PRECEDENCE)
     public void loadSchedules() {
         List<WorkflowDefinition> definitions = definitionRepository.findAll();
         int scheduleCount = 0;
         int pollCount = 0;
 
-        for (WorkflowDefinition definition : definitions) {
+        for (WorkflowDefinition rawDefinition : definitions) {
+            if (rawDefinition.getId() != null && rawDefinition.getId().startsWith("draft_")) {
+                continue;
+            }
+            WorkflowDefinition definition = resolvePublishedOrLegacyDefinition(rawDefinition);
+            if (definition == null) {
+                continue;
+            }
             TriggerConfig trigger = definition.getTrigger();
             if (trigger == null) {
                 continue;
@@ -173,10 +193,14 @@ public class WorkflowSchedulerService {
 
     private void triggerWorkflow(String workflowId) {
         try {
-            WorkflowDefinition definition = definitionRepository.findById(workflowId)
-                    .orElse(null);
-            if (definition == null) {
+            WorkflowDefinition raw = definitionRepository.findById(workflowId).orElse(null);
+            if (raw == null) {
                 log.warn("Cannot trigger scheduled workflow {}: definition not found", workflowId);
+                return;
+            }
+            WorkflowDefinition definition = resolvePublishedOrLegacyDefinition(raw);
+            if (definition == null) {
+                log.info("Skipping scheduled workflow {}: workflow is not published", workflowId);
                 return;
             }
             if (definition.getOrganizationId() == null || definition.getOrganizationId().isBlank()) {
@@ -184,6 +208,7 @@ public class WorkflowSchedulerService {
                 return;
             }
 
+            Integer pinnedVersion = definition.getPublishedVersion();
             String lockName = "wf-schedule-" + workflowId + "-" + (System.currentTimeMillis() / 60000);
 
             LockConfiguration lockConfig = new LockConfiguration(
@@ -194,13 +219,39 @@ public class WorkflowSchedulerService {
 
             lockingTaskExecutor.executeWithLock((Runnable) () -> {
                 executionService.triggerExecutionForOrganization(
-                        workflowId, definition.getOrganizationId(), null, ExecutionType.ASYNC, TriggerType.SCHEDULE);
-                log.info("Schedule-triggered workflow execution: workflowId={}, orgId={}",
-                        workflowId, definition.getOrganizationId());
+                        workflowId,
+                        definition.getOrganizationId(),
+                        null,
+                        ExecutionType.ASYNC,
+                        TriggerType.SCHEDULE,
+                        pinnedVersion);
+                log.info("Schedule-triggered workflow execution: workflowId={}, orgId={}, version={}",
+                        workflowId, definition.getOrganizationId(), pinnedVersion);
             }, lockConfig);
         } catch (Exception e) {
             log.error("Failed to schedule-trigger workflow {}: {}", workflowId, e.getMessage(), e);
         }
+    }
+
+    private WorkflowDefinition resolvePublishedOrLegacyDefinition(WorkflowDefinition raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw.getStatus() == WorkflowStatus.DRAFT) {
+            return null;
+        }
+        if (raw.getStatus() == WorkflowStatus.PUBLISHED) {
+            if (raw.getPublishedVersion() == null) {
+                return null;
+            }
+            return versionRepository
+                    .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                            raw.getOrganizationId(), raw.getId(), raw.getPublishedVersion())
+                    .map(snapshotMapper::toReadOnlyDefinition)
+                    .orElse(null);
+        }
+        // Legacy pre-migration workflow (status == null)
+        return raw;
     }
 
     public boolean hasActiveSchedule(String workflowId) {

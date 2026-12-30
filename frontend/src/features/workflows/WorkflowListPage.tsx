@@ -19,6 +19,7 @@ import {
     DialogTitle,
 } from '@/components/ui/dialog';
 import { WorkflowCard } from './components/WorkflowCard';
+import { WorkflowStatusBadges } from './components/WorkflowStatusBadges';
 import { STARTER_TEMPLATES, type StarterTemplate } from './starterTemplates';
 
 export default function WorkflowListPage() {
@@ -58,7 +59,28 @@ export default function WorkflowListPage() {
     };
 
     useEffect(() => {
-        loadWorkflows();
+        let active = true;
+        void workflowApi
+            .getAll()
+            .then((data) => {
+                if (!active) return;
+                setError(null);
+                setWorkflows([...data].reverse());
+            })
+            .catch((err) => {
+                if (!active) return;
+                console.error('Failed to load workflows', err);
+                setWorkflows([]);
+                setError("We couldn't load workflows right now.");
+            })
+            .finally(() => {
+                if (active) {
+                    setIsLoading(false);
+                }
+            });
+        return () => {
+            active = false;
+        };
     }, []);
 
     const formatDate = (dateString?: string) => {
@@ -112,12 +134,12 @@ export default function WorkflowListPage() {
                 ) : null}
 
                 {workflows.length > 0 && !error && (
-                    <div className="mb-4 flex items-center justify-between">
-                        <SearchInput 
-                            className="w-72" 
-                            placeholder="Search workflows..." 
-                            value={searchQuery} 
-                            onChange={(e) => setSearchQuery(e.target.value)} 
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <SearchInput
+                            className="w-full sm:w-72"
+                            placeholder="Search workflows..."
+                            value={searchQuery}
+                            onChange={(e) => setSearchQuery(e.target.value)}
                         />
                         <ViewToggle value={viewMode} onChange={setViewMode} />
                     </div>
@@ -194,7 +216,28 @@ export default function WorkflowListPage() {
                         </div>
                     </div>
                 ) : workflows.length > 0 ? (
-                    viewMode === 'grid' ? (
+                    filteredWorkflows.length === 0 ? (
+                        <div
+                            data-testid="workflow-filter-empty"
+                            className="flex flex-col items-center justify-center rounded-lg border border-border bg-card px-6 py-12 text-center"
+                        >
+                            <p className="text-sm font-medium text-foreground">
+                                No workflows match &ldquo;{searchQuery}&rdquo;
+                            </p>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                                Try adjusting or clearing your search query.
+                            </p>
+                            <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="mt-4"
+                                onClick={() => setSearchQuery('')}
+                            >
+                                Clear search
+                            </Button>
+                        </div>
+                    ) : viewMode === 'grid' ? (
                         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
                             {filteredWorkflows.map(workflow => (
                                 <WorkflowCard 
@@ -205,12 +248,15 @@ export default function WorkflowListPage() {
                             ))}
                         </div>
                     ) : (
-                    <div data-testid="workflow-table-container" className="overflow-hidden rounded-lg border border-border bg-card">
+                    <div data-testid="workflow-table-container" className="overflow-x-auto rounded-lg border border-border bg-card">
                         <Table>
                             <TableHeader className="bg-muted/50">
                                 <TableRow>
                                     <TableHead className="px-4 text-xs font-medium uppercase text-muted-foreground">
                                         Name
+                                    </TableHead>
+                                    <TableHead className="px-4 text-xs font-medium uppercase text-muted-foreground">
+                                        Status
                                     </TableHead>
                                     <TableHead className="px-4 text-xs font-medium uppercase text-muted-foreground">
                                         Tasks
@@ -232,16 +278,22 @@ export default function WorkflowListPage() {
                                         className="cursor-pointer transition-colors hover:bg-muted/30"
                                         onClick={() => navigate(`/workflows/${workflow.id}`)}
                                     >
-                                        <TableCell data-testid={`workflow-name-${workflow.id}`} className="px-4 font-medium text-foreground">
+                                        <TableCell
+                                            data-testid={`workflow-name-${workflow.id}`}
+                                            className="min-w-0 max-w-md break-words px-4 font-medium text-foreground"
+                                        >
                                             {workflow.name}
                                         </TableCell>
-                                        <TableCell data-testid={`task-count-${workflow.id}`} className="px-4 text-muted-foreground">
+                                        <TableCell className="px-4">
+                                            <WorkflowStatusBadges workflow={workflow} />
+                                        </TableCell>
+                                        <TableCell data-testid={`task-count-${workflow.id}`} className="px-4 text-muted-foreground tabular-nums">
                                             {workflow.tasks?.length ?? 0}
                                         </TableCell>
-                                        <TableCell data-testid={`updated-at-${workflow.id}`} className="px-4 text-muted-foreground">
+                                        <TableCell data-testid={`updated-at-${workflow.id}`} className="px-4 text-muted-foreground whitespace-nowrap">
                                             {formatDate(workflow.updatedAt ?? workflow.createdAt)}
                                         </TableCell>
-                                        <TableCell data-testid={`workflow-id-${workflow.id}`} className="px-4 font-mono text-xs text-muted-foreground">
+                                        <TableCell data-testid={`workflow-id-${workflow.id}`} className="px-4 font-mono text-xs text-muted-foreground whitespace-nowrap">
                                             {workflow.id ? `${workflow.id.substring(0, 8)}…` : '—'}
                                         </TableCell>
                                         <TableCell className="px-4">

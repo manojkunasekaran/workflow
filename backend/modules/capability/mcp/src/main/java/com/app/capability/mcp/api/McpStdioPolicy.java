@@ -1,4 +1,4 @@
-package com.app.capability.mcp.transport;
+package com.app.capability.mcp.api;
 
 /**
  * Decides whether an MCP server may be started as a local STDIO process on this host.

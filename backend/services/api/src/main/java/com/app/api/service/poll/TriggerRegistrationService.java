@@ -1,6 +1,7 @@
 package com.app.api.service.poll;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.util.PaginationUtils;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.TriggerPollLog;
 import com.app.common.entity.TriggerPollState;
@@ -16,10 +17,12 @@ import com.app.persistence.repository.TriggerRegistrationRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -28,6 +31,10 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 public class TriggerRegistrationService {
+
+    private static final Set<String> ALLOWED_POLL_LOG_SORT_FIELDS = Set.of(
+            "polledAt", "durationMs", "itemsFetched", "itemsNew", "itemsSkipped",
+            "itemsUpdated", "triggeredExecution", "reprocess", "_id");
 
     private final TriggerRegistrationRepository registrationRepository;
     private final TriggerPollStateRepository pollStateRepository;
@@ -45,6 +52,8 @@ public class TriggerRegistrationService {
                         .status(TriggerRegistrationStatus.ACTIVE)
                         .activatedAt(Instant.now())
                         .build());
+        registration.setTriggerType(TriggerType.POLL);
+        registration.setMcpToolName(null);
         registration.setStatus(poll.isActive()
                 ? TriggerRegistrationStatus.ACTIVE
                 : TriggerRegistrationStatus.PAUSED);
@@ -60,8 +69,10 @@ public class TriggerRegistrationService {
     public void deactivate(String workflowDefinitionId) {
         registrationRepository.findByWorkflowDefinitionId(workflowDefinitionId)
                 .ifPresent(reg -> {
-                    reg.setStatus(TriggerRegistrationStatus.DISABLED);
-                    registrationRepository.save(reg);
+                    if (reg.getTriggerType() == TriggerType.POLL) {
+                        reg.setStatus(TriggerRegistrationStatus.DISABLED);
+                        registrationRepository.save(reg);
+                    }
                 });
     }
 
@@ -156,7 +167,9 @@ public class TriggerRegistrationService {
         if (registrationRepository.findByWorkflowDefinitionId(workflowDefinitionId).isEmpty()) {
             throw new ResourceNotFoundException("TriggerRegistration", workflowDefinitionId);
         }
-        return pollLogRepository.findByWorkflowDefinitionIdOrderByPolledAtDesc(workflowDefinitionId, pageable);
+        Pageable clamped = PaginationUtils.clamp(
+                pageable, ALLOWED_POLL_LOG_SORT_FIELDS, Sort.by(Sort.Direction.DESC, "polledAt"));
+        return pollLogRepository.findByWorkflowDefinitionIdOrderByPolledAtDesc(workflowDefinitionId, clamped);
     }
 
     private void ensurePollState(TriggerRegistration registration, PollConfig poll) {

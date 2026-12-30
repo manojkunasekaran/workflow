@@ -85,6 +85,7 @@ export interface WebhookInboundConfig {
     /** Set by the server when open (NONE) delivery is accepted. Read-only for the client. */
     openAcceptedBy?: string;
     openAcceptedAt?: string;
+    hasInboundSecret?: boolean;
 }
 
 export interface WebhookConfig {
@@ -171,6 +172,34 @@ export interface TriggerConfig {
     form?: FormTriggerConfig;
 }
 
+export type WorkflowStatus = 'DRAFT' | 'PUBLISHED';
+
+export type WorkflowVersionSnapshotType = 'PUBLISHED' | 'PRE_RESTORE_BACKUP';
+
+export type WorkflowAuditAction =
+    | 'CREATED'
+    | 'DRAFT_UPDATED'
+    | 'PUBLISHED'
+    | 'UNPUBLISHED'
+    | 'VERSION_RESTORED'
+    | 'INTEGRATION_ASSIGNED'
+    | 'INTEGRATION_REMOVED'
+    | 'DELETED';
+
+export interface WorkflowAuditChange {
+    field: string;
+    changeType: string;
+    detail?: string | null;
+}
+
+export interface PageResponse<T> {
+    content: T[];
+    totalElements: number;
+    totalPages: number;
+    number: number;
+    size: number;
+}
+
 export interface WorkflowDefinition {
     id?: string;
     name: string;
@@ -185,6 +214,78 @@ export interface WorkflowDefinition {
     integrationId?: string;
     useCaseTitle?: string;
     useCaseDescription?: string;
+    draftVersion?: number;
+    publishedVersion?: number | null;
+    status?: WorkflowStatus;
+    hasUnpublishedChanges?: boolean;
+}
+
+export interface WorkflowVersionSummary {
+    id: string;
+    workflowDefinitionId: string;
+    version: number;
+    snapshotType: WorkflowVersionSnapshotType;
+    name: string;
+    taskCount: number;
+    triggerType?: TriggerType | null;
+    publishedAt: string;
+    publishedBy?: string | null;
+    publishedByEmail?: string | null;
+    changeNote?: string | null;
+    restoredFromVersion?: number | null;
+}
+
+export interface WorkflowVersionDetail extends WorkflowVersionSummary {
+    tasks: WorkflowTask[];
+    trigger?: TriggerConfig | null;
+    layout?: Record<string, NodePosition> | null;
+    variables?: Record<string, VariableValue> | null;
+    inputs?: WorkflowInput[] | null;
+    integrationId?: string | null;
+    useCaseTitle?: string | null;
+    useCaseDescription?: string | null;
+}
+
+export interface PublishWorkflowRequest {
+    changeNote?: string;
+}
+
+export interface UnpublishWorkflowRequest {
+    note?: string;
+}
+
+export interface PublishWorkflowResponse {
+    workflow: WorkflowDefinition;
+    version: WorkflowVersionDetail;
+}
+
+export interface RestoreWorkflowVersionRequest {
+    publish?: boolean;
+    changeNote?: string;
+}
+
+export interface RestoreWorkflowVersionResponse {
+    workflow: WorkflowDefinition;
+    restoredFromVersion: number;
+    published: boolean;
+    publishedVersion?: WorkflowVersionDetail | null;
+    backupVersion?: WorkflowVersionSummary | null;
+}
+
+export interface WorkflowAuditLog {
+    id: string;
+    organizationId: string;
+    workflowDefinitionId: string;
+    workflowName?: string | null;
+    action: WorkflowAuditAction;
+    actorUserId?: string | null;
+    actorEmail?: string | null;
+    version?: number | null;
+    publishedVersion?: number | null;
+    restoredFromVersion?: number | null;
+    summary: string;
+    changes?: WorkflowAuditChange[];
+    timestamp: string;
 }
 
 export interface NodePosition {

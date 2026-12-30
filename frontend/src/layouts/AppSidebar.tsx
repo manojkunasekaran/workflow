@@ -11,9 +11,10 @@ import {
     Puzzle, 
     Plug, 
     ShieldCheck, 
-    ChevronsUpDown, 
-    LogOut, 
-    Palette 
+    ChevronsUpDown,
+    LogOut,
+    Palette,
+    ScrollText,
 } from 'lucide-react';
 import {
     Sidebar,
@@ -48,6 +49,7 @@ const BASE_ITEMS = [
     { title: 'Home', url: '/', icon: Home },
     { title: 'Workflows', url: '/workflows', icon: Workflow },
     { title: 'Executions', url: '/executions', icon: PlayCircle },
+    { title: 'Audits', url: '/audits', icon: ScrollText, testId: 'nav-link-audits' },
     { title: 'Apps', url: '/apps', icon: Blocks, testId: 'nav-link-apps' },
     { title: 'Integrations', url: '/integrations', icon: Puzzle, testId: 'nav-link-integrations' },
     { title: 'Credentials', url: '/credentials', icon: KeyRound },

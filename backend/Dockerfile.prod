@@ -30,7 +30,7 @@ RUN mvn -f modules/pom.xml install -DskipTests \
     && mvn -f services/pom.xml -pl ${APP_MODULE} -am package -DskipTests
 
 # Find the built jar and copy it to a known fixed name for stage 2.
-RUN cp services/${APP_MODULE}/target/*.jar /app/app.jar
+RUN cp services/${APP_MODULE}/target/*-exec.jar /app/app.jar
 
 # ---- Stage 2: Runtime --------------------------------------------------------
 FROM eclipse-temurin:21-jre-alpine AS runtime

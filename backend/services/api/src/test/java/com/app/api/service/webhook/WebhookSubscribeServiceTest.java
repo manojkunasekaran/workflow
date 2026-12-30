@@ -8,6 +8,10 @@ import com.app.common.constant.TriggerWebhookEventType;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.TriggerWebhookLog;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.exception.ValidationException;
 import com.app.common.model.trigger.PollHttpConfig;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
@@ -17,6 +21,8 @@ import com.app.crypto.util.EncryptionService;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.TriggerWebhookLogRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,7 +30,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
 
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -32,6 +42,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -42,6 +53,8 @@ class WebhookSubscribeServiceTest {
 
     @Mock
     private WorkflowDefinitionRepository definitionRepository;
+    @Mock
+    private WorkflowVersionRepository versionRepository;
     @Mock
     private TriggerRegistrationRepository registrationRepository;
     @Mock
@@ -60,6 +73,8 @@ class WebhookSubscribeServiceTest {
         WorkflowApiProperties properties = new WorkflowApiProperties();
         service = new WebhookSubscribeService(
                 definitionRepository,
+                versionRepository,
+                new WorkflowVersionSnapshotMapper(),
                 registrationRepository,
                 webhookLogRepository,
                 httpExecutor,
@@ -147,6 +162,122 @@ class WebhookSubscribeServiceTest {
         ArgumentCaptor<TriggerWebhookLog> logCaptor = ArgumentCaptor.forClass(TriggerWebhookLog.class);
         verify(webhookLogRepository).save(logCaptor.capture());
         assertEquals(TriggerWebhookEventType.UNSUBSCRIBE, logCaptor.getValue().getEventType());
+    }
+
+    @Test
+    void onDeactivate_usesPublishedSnapshotWhenDraftChangedToManual() {
+        WorkflowDefinition draftManual = new WorkflowDefinition();
+        draftManual.setId("def-1");
+        draftManual.setOrganizationId("org-1");
+        draftManual.setStatus(WorkflowStatus.PUBLISHED);
+        draftManual.setPublishedVersion(1);
+        draftManual.setTrigger(TriggerConfig.builder().type(TriggerType.MANUAL).build());
+
+        WorkflowVersion v1 = WorkflowVersion.builder()
+                .organizationId("org-1")
+                .workflowDefinitionId("def-1")
+                .version(1)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(subscribeDefinition().getTrigger())
+                .build();
+
+        TriggerRegistration registration = registration("reg-1", "vendor-sub-99", "fp-1");
+
+        when(definitionRepository.findById("def-1")).thenReturn(Optional.of(draftManual));
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "def-1", 1))
+                .thenReturn(Optional.of(v1));
+        when(webhookUrlBuilder.buildCallbackUrl(any()))
+                .thenReturn(Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
+        when(httpExecutor.execute(any(), any())).thenReturn(PollHttpResult.builder()
+                .success(true)
+                .statusCode(200)
+                .durationMs(20L)
+                .build());
+        when(registrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(webhookLogRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.onDeactivate(registration);
+
+        verify(httpExecutor).execute(any(), any());
+        assertNull(registration.getExternalSubscriptionId());
+    }
+
+    @Test
+    void onDeactivate_scansPriorPublishedSnapshotsWhenV2PassiveOrManualAlreadySaved() {
+        WorkflowDefinition draftManualV2 = new WorkflowDefinition();
+        draftManualV2.setId("def-1");
+        draftManualV2.setOrganizationId("org-1");
+        draftManualV2.setStatus(WorkflowStatus.PUBLISHED);
+        draftManualV2.setPublishedVersion(3);
+        draftManualV2.setTrigger(TriggerConfig.builder()
+                .type(TriggerType.WEBHOOK)
+                .webhook(WebhookConfig.builder().deliveryMode(WebhookDeliveryMode.PASSIVE).active(true).build())
+                .build());
+
+        WorkflowVersion v3Passive = WorkflowVersion.builder()
+                .organizationId("org-1")
+                .workflowDefinitionId("def-1")
+                .version(3)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(draftManualV2.getTrigger())
+                .build();
+
+        WorkflowDefinition v2SubscribeDef = subscribeDefinition();
+        v2SubscribeDef.getTrigger().getWebhook().getUnsubscribeHttp()
+                .setUrl("https://vendor.example.com/v2/unsubscribe/{{subscriptionId}}");
+        String fpV2 = WebhookSubscribeService.computeFingerprint(
+                v2SubscribeDef.getTrigger().getWebhook(), new ObjectMapper());
+
+        WorkflowVersion v2Subscribe = WorkflowVersion.builder()
+                .organizationId("org-1")
+                .workflowDefinitionId("def-1")
+                .version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(v2SubscribeDef.getTrigger())
+                .build();
+
+        WorkflowVersion v1Subscribe = WorkflowVersion.builder()
+                .organizationId("org-1")
+                .workflowDefinitionId("def-1")
+                .version(1)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(subscribeDefinition().getTrigger())
+                .build();
+
+        TriggerRegistration registration = registration("reg-1", "vendor-sub-v2", fpV2);
+
+        when(definitionRepository.findById("def-1")).thenReturn(Optional.of(draftManualV2));
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "def-1", 3))
+                .thenReturn(Optional.of(v3Passive));
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndSnapshotTypeOrderByVersionDesc(
+                eq("org-1"), eq("def-1"), eq(WorkflowVersionSnapshotType.PUBLISHED), eq(PageRequest.of(0, 20))))
+                .thenReturn(new PageImpl<>(List.of(v3Passive, v1Subscribe, v2Subscribe)));
+        when(webhookUrlBuilder.buildCallbackUrl(any()))
+                .thenReturn(Optional.of("https://api.example.com/rest/webhook-events/tok-1"));
+        when(httpExecutor.execute(any(), any())).thenReturn(PollHttpResult.builder()
+                .success(true)
+                .statusCode(200)
+                .durationMs(25L)
+                .build());
+        when(registrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(webhookLogRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.onDeactivate(registration);
+
+        ArgumentCaptor<PollHttpConfig> httpCaptor = ArgumentCaptor.forClass(PollHttpConfig.class);
+        verify(httpExecutor).execute(httpCaptor.capture(), eq("org-1"));
+        assertEquals("https://vendor.example.com/v2/unsubscribe/vendor-sub-v2", httpCaptor.getValue().getUrl());
+        assertNull(registration.getExternalSubscriptionId());
+        assertNull(registration.getConfigFingerprint());
+    }
+
+    @Test
+    void getSubscribeLogs_rejectsUnsupportedSortField() {
+        when(registrationRepository.findByWorkflowDefinitionId("def-1"))
+                .thenReturn(Optional.of(registration("reg-1", null, null)));
+
+        org.junit.jupiter.api.Assertions.assertThrows(ValidationException.class, () -> service.getSubscribeLogs(
+                "def-1", PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "$where"))));
     }
 
     private WorkflowDefinition subscribeDefinition() {

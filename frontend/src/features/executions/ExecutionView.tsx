@@ -1,6 +1,6 @@
-﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Connection, Edge, NodeChange } from '@xyflow/react';
-import { Loader2, RefreshCw, XCircle } from 'lucide-react';
+import { AlertTriangle, Loader2, RefreshCw, XCircle } from 'lucide-react';
 import { ExecutionHeader } from '@/features/executions/ExecutionHeader';
 import {
     loadExecutionGraph,
@@ -38,9 +38,16 @@ export function ExecutionView({
     const [isLoading, setIsLoading] = useState(true);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-    const [dialogOpen, setDialogOpen] = useState(false);
+    const [dialogState, setDialogState] = useState<{
+        executionId: string;
+        taskId: string | null;
+        open: boolean;
+    }>({ executionId, taskId: null, open: false });
     const reconnectAttemptRef = useRef(0);
+    const loadSeqRef = useRef(0);
+
+    const selectedTaskId = dialogState.executionId === executionId ? dialogState.taskId : null;
+    const dialogOpen = dialogState.executionId === executionId ? dialogState.open : false;
 
     const [nodes, setNodes, onNodesChange] = useNodesState<StudioCanvasNode>([]);
     const [edges, setEdges] = useEdgesState<Edge>([]);
@@ -50,40 +57,74 @@ export function ExecutionView({
         setEdges(nextEdges);
     }, [setNodes, setEdges]);
 
-    const load = useCallback(
-        async (refresh = false) => {
-            if (!executionId) return;
+    const fetchAndApply = useCallback(
+        async (id: string) => {
+            const seq = ++loadSeqRef.current;
             try {
-                if (refresh) setIsRefreshing(true);
-                else setIsLoading(true);
+                const graph = await loadExecutionGraph(id);
+                if (seq !== loadSeqRef.current) return;
                 setError(null);
-                const graph = await loadExecutionGraph(executionId);
                 setData(graph);
                 resetCanvas(graph.nodes, graph.edges);
             } catch (err) {
+                if (seq !== loadSeqRef.current) return;
                 console.error('Failed to load execution graph', err);
                 setError('Failed to load execution details');
                 setData(null);
             } finally {
-                setIsLoading(false);
-                setIsRefreshing(false);
+                if (seq === loadSeqRef.current) {
+                    setIsLoading(false);
+                    setIsRefreshing(false);
+                }
             }
         },
-        [executionId, resetCanvas],
+        [resetCanvas],
     );
 
-    useEffect(() => {
-        void load(false);
-    }, [load]);
+    const refreshExecution = useCallback(async () => {
+        if (!executionId) return;
+        setIsRefreshing(true);
+        setError(null);
+        await fetchAndApply(executionId);
+    }, [executionId, fetchAndApply]);
 
     useEffect(() => {
         if (!executionId) return;
+        const seq = ++loadSeqRef.current;
+        void loadExecutionGraph(executionId)
+            .then((graph) => {
+                if (seq !== loadSeqRef.current) return;
+                setError(null);
+                setData(graph);
+                resetCanvas(graph.nodes, graph.edges);
+            })
+            .catch((err) => {
+                if (seq !== loadSeqRef.current) return;
+                console.error('Failed to load execution graph', err);
+                setError('Failed to load execution details');
+                setData(null);
+            })
+            .finally(() => {
+                if (seq === loadSeqRef.current) {
+                    setIsLoading(false);
+                    setIsRefreshing(false);
+                }
+            });
+        return () => {
+            loadSeqRef.current += 1;
+        };
+    }, [executionId, resetCanvas]);
+
+    useEffect(() => {
+        if (!executionId) return;
+        reconnectAttemptRef.current = 0;
 
         let source: EventSource | null = null;
         let reconnectTimer: number | null = null;
         let closed = false;
 
         const connect = () => {
+            if (closed) return;
             source = new EventSource(executionStreamUrl(executionId));
 
             source.addEventListener('execution', (event) => {
@@ -94,7 +135,7 @@ export function ExecutionView({
                     if (!payload.status) return;
 
                     setData((prev) => {
-                        if (!prev) return prev;
+                        if (!prev || prev.execution.id !== executionId) return prev;
                         return {
                             ...prev,
                             execution: { ...prev.execution, status: payload.status! },
@@ -102,7 +143,7 @@ export function ExecutionView({
                     });
 
                     if (TERMINAL_STATUSES.has(payload.status) || payload.status === 'PAUSED') {
-                        void load(true);
+                        void refreshExecution();
                     }
                 } catch (err) {
                     console.warn('Failed to parse execution SSE event', err);
@@ -115,7 +156,9 @@ export function ExecutionView({
                 const delay = Math.min(30_000, 1000 * 2 ** reconnectAttemptRef.current);
                 reconnectAttemptRef.current += 1;
                 reconnectTimer = window.setTimeout(() => {
-                    void load(true).finally(connect);
+                    void refreshExecution().finally(() => {
+                        if (!closed) connect();
+                    });
                 }, delay);
             };
 
@@ -131,12 +174,7 @@ export function ExecutionView({
             source?.close();
             if (reconnectTimer) window.clearTimeout(reconnectTimer);
         };
-    }, [executionId, load]);
-
-    useEffect(() => {
-        setSelectedTaskId(null);
-        setDialogOpen(false);
-    }, [executionId]);
+    }, [executionId, refreshExecution]);
 
     const executionNodeStatuses = useMemo(() => {
         if (!data) return undefined;
@@ -151,7 +189,11 @@ export function ExecutionView({
         [onNodesChange],
     );
 
-    if (isLoading) {
+    const isSwitchingExecution = Boolean(
+        executionId && !error && data && data.execution.id !== executionId,
+    );
+
+    if (isLoading || isSwitchingExecution) {
         return (
             <div className="flex h-full flex-col bg-background">
                 <div className="flex flex-1 items-center justify-center">
@@ -183,8 +225,9 @@ export function ExecutionView({
                 <ExecutionHeader
                     execution={data.execution}
                     definition={data.definition}
-                    onRefresh={() => void load(true)}
+                    onRefresh={() => void refreshExecution()}
                     isRefreshing={isRefreshing}
+                    isVersionFallback={data.isVersionFallback}
                     onBack={onBack}
                     embedded={embedded}
                 />
@@ -193,7 +236,7 @@ export function ExecutionView({
                     <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => void load(true)}
+                        onClick={() => void refreshExecution()}
                         disabled={isRefreshing}
                     >
                         <RefreshCw className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
@@ -201,6 +244,19 @@ export function ExecutionView({
                     </Button>
                 </div>
             )}
+
+            {data.isVersionFallback ? (
+                <div
+                    data-testid="execution-version-fallback-banner"
+                    role="status"
+                    className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-warning-muted/30 px-4 py-2 text-xs text-foreground sm:px-6"
+                >
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-warning" aria-hidden />
+                    <span>
+                        {`Pinned snapshot ${data.fallbackVersion != null ? `v${data.fallbackVersion}` : ''} could not be loaded. Displaying the current draft definition instead.`}
+                    </span>
+                </div>
+            ) : null}
 
             <div data-testid="execution-canvas-container" className="relative min-h-0 min-w-0 flex-1">
                 <WorkflowCanvas
@@ -220,12 +276,10 @@ export function ExecutionView({
                     onEdgeDelete={noop as (e: Edge) => void}
                     onTaskSelect={(id) => {
                         if (!id) {
-                            setSelectedTaskId(null);
-                            setDialogOpen(false);
+                            setDialogState({ executionId, taskId: null, open: false });
                             return;
                         }
-                        setSelectedTaskId(id);
-                        setDialogOpen(true);
+                        setDialogState({ executionId, taskId: id, open: true });
                     }}
                     onTaskDelete={noop}
                     onTidyUp={noop}
@@ -237,8 +291,14 @@ export function ExecutionView({
                     definition={data.definition}
                     execution={data.execution}
                     taskExecutions={data.taskExecutions}
-                    onOpenChange={setDialogOpen}
-                    onRefresh={() => void load(true)}
+                    onOpenChange={(open) =>
+                        setDialogState((prev) => ({
+                            executionId,
+                            taskId: prev.executionId === executionId ? prev.taskId : null,
+                            open,
+                        }))
+                    }
+                    onRefresh={() => void refreshExecution()}
                 />
             </div>
         </div>

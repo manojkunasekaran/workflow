@@ -250,4 +250,39 @@ class IntegrationInsightsOperationsServiceTest {
         assertEquals(0, response.getTriggerFailureCount());
         assertEquals("exec-new", response.getResults().get(0).getNewExecutionId());
     }
+
+    @Test
+    void retryFailedExecutions_preservesPinnedWorkflowVersion() {
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
+        WorkflowDefinition def = new WorkflowDefinition();
+        def.setId("wf-1");
+        when(workflowDefinitionRepository.findByIntegrationIdAndOrganizationId("int-1", ORG_ID)).thenReturn(List.of(def));
+        when(workflowExecutionRepository.countByWorkflowDefinitionIdAndTargetTaskIdIsNullAndStatus(
+                eq("wf-1"), eq(WorkflowExecutionStatus.FAILED))).thenReturn(1L);
+
+        WorkflowExecution failed = new WorkflowExecution();
+        failed.setId("exec-failed-v1");
+        failed.setWorkflowDefinitionId("wf-1");
+        failed.setWorkflowVersion(1);
+        failed.setExecutionType(ExecutionType.ASYNC);
+
+        when(workflowExecutionRepository.findByWorkflowDefinitionIdAndTargetTaskIdIsNullAndStatus(
+                eq("wf-1"), eq(WorkflowExecutionStatus.FAILED), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(failed)));
+
+        WorkflowExecution queued = new WorkflowExecution();
+        queued.setId("exec-retry-v1");
+        queued.setWorkflowVersion(1);
+        when(workflowExecutionService.triggerExecution(
+                eq("wf-1"), any(), eq(ExecutionType.ASYNC), any(), eq(1)))
+                .thenReturn(queued);
+
+        IntegrationInsightsRetryResponse response =
+                service.retryFailedExecutions("int-1", Optional.empty());
+
+        assertEquals(1, response.getQueuedCount());
+        assertEquals("exec-retry-v1", response.getResults().get(0).getNewExecutionId());
+        verify(workflowExecutionService).triggerExecution(
+                eq("wf-1"), any(), eq(ExecutionType.ASYNC), any(), eq(1));
+    }
 }

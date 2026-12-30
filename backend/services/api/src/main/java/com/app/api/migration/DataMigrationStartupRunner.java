@@ -1,16 +1,26 @@
 package com.app.api.migration;
 
+import com.app.api.service.TriggerActivationService;
 import com.app.api.service.auth.DemoSignInService;
+import com.app.api.service.form.FormRegistrationService;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
 import com.app.common.connector.ConnectorScope;
+import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.CredentialScope;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.Organization;
 import com.app.common.entity.OrganizationMembership;
+import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.UserAccount;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.model.trigger.FormEnvironment;
+import com.app.common.model.trigger.TriggerConfig;
+import com.app.common.model.trigger.TriggerType;
 import com.app.persistence.entity.ConnectorManifestEntity;
 import com.app.persistence.entity.FormRegistrationEntity;
 import com.app.persistence.entity.FormSubmissionEntity;
@@ -26,9 +36,12 @@ import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.OAuthStateRepository;
 import com.app.persistence.repository.OrganizationMembershipRepository;
 import com.app.persistence.repository.OrganizationRepository;
+import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.UserAccountRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.bson.types.ObjectId;
@@ -43,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -65,6 +79,11 @@ public class DataMigrationStartupRunner {
     private final OrganizationMembershipRepository membershipRepository;
     private final UserAccountRepository userAccountRepository;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
+    private final WorkflowVersionRepository workflowVersionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
+    private final TriggerRegistrationRepository triggerRegistrationRepository;
+    private final TriggerActivationService triggerActivationService;
+    private final FormRegistrationService formRegistrationService;
     private final IntegrationCredentialRepository credentialRepository;
     private final WorkflowExecutionRepository executionRepository;
     private final IntegrationRepository integrationRepository;
@@ -82,6 +101,7 @@ public class DataMigrationStartupRunner {
 
         executeMigrationStep("ensureOrganizationSettingsInitialized", this::ensureOrganizationSettingsInitialized);
         executeMigrationStep("migrateOrphanWorkflowDefinitions", () -> migrateOrphanWorkflowDefinitions(defaultOrgId));
+        executeMigrationStep("migrateLegacyWorkflowVersioning", this::migrateLegacyWorkflowVersioning);
         executeMigrationStep("migrateOrphanCredentials", () -> migrateOrphanCredentials(defaultOrgId));
         executeMigrationStep("migrateOrphanExecutions", () -> migrateOrphanExecutions(defaultOrgId));
         executeMigrationStep("migrateOrphanIntegrations", () -> migrateOrphanIntegrations(defaultOrgId));
@@ -405,6 +425,131 @@ public class DataMigrationStartupRunner {
         if (migrated > 0) {
             log.info("Successfully migrated {} workflow definition(s) to organization '{}'",
                     migrated, defaultOrgId);
+        }
+    }
+
+    private void migrateLegacyWorkflowVersioning() {
+        List<WorkflowDefinition> definitions = workflowDefinitionRepository.findAll();
+        int publishedMigrated = 0;
+        int draftMigrated = 0;
+
+        for (WorkflowDefinition def : definitions) {
+            if (def.getId() != null && def.getId().startsWith("draft_")) {
+                continue;
+            }
+            if (def.getStatus() != null) {
+                continue;
+            }
+            String orgId = def.getOrganizationId();
+            String defId = def.getId();
+            if (orgId == null || orgId.isBlank() || defId == null || defId.isBlank()) {
+                continue;
+            }
+
+            if (def.getDraftVersion() == null || def.getDraftVersion() < 1) {
+                def.setDraftVersion(1);
+            }
+
+            if (hasActiveLegacyTrigger(def)) {
+                def.setPublishedVersion(1);
+                def.setStatus(WorkflowStatus.PUBLISHED);
+                def.setHasUnpublishedChanges(false);
+                WorkflowDefinition saved = workflowDefinitionRepository.save(def);
+
+                WorkflowVersion v1 = null;
+                if (!workflowVersionRepository.existsByOrganizationIdAndWorkflowDefinitionId(orgId, defId)) {
+                    v1 = snapshotMapper.toSnapshot(
+                            saved,
+                            1,
+                            WorkflowVersionSnapshotType.PUBLISHED,
+                            null,
+                            null,
+                            "Migrated legacy workflow",
+                            null);
+                    if (v1.getId() == null) {
+                        v1.setId(UUID.randomUUID().toString());
+                    }
+                    v1 = workflowVersionRepository.save(v1);
+                }
+
+                WorkflowDefinition publishedView = v1 != null ? snapshotMapper.toReadOnlyDefinition(v1) : saved;
+                ensureLegacyTriggerRegistrationSynced(publishedView);
+                publishedMigrated++;
+            } else {
+                def.setPublishedVersion(null);
+                def.setStatus(WorkflowStatus.DRAFT);
+                def.setHasUnpublishedChanges(true);
+                workflowDefinitionRepository.save(def);
+                draftMigrated++;
+            }
+        }
+
+        if (publishedMigrated > 0 || draftMigrated > 0) {
+            log.info("Migrated legacy workflow versioning: {} published, {} draft",
+                    publishedMigrated, draftMigrated);
+        }
+    }
+
+    private boolean hasActiveLegacyTrigger(WorkflowDefinition def) {
+        TriggerConfig trigger = def.getTrigger();
+        if (trigger != null && trigger.getType() != null) {
+            switch (trigger.getType()) {
+                case SCHEDULE:
+                    if (trigger.getSchedule() != null && trigger.getSchedule().isActive()) {
+                        return true;
+                    }
+                    break;
+                case POLL:
+                    if (trigger.getPoll() != null && trigger.getPoll().isActive()) {
+                        return true;
+                    }
+                    break;
+                case WEBHOOK:
+                    if (trigger.getWebhook() != null && trigger.getWebhook().isActive()) {
+                        return true;
+                    }
+                    break;
+                case MCP:
+                    if (trigger.getMcp() != null && trigger.getMcp().isActive()) {
+                        return true;
+                    }
+                    break;
+                case FORM:
+                    if (trigger.getForm() != null && trigger.getForm().isActive()) {
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+        boolean activeReg = triggerRegistrationRepository.findByWorkflowDefinitionId(def.getId())
+                .filter(reg -> reg.getStatus() == TriggerRegistrationStatus.ACTIVE)
+                .isPresent();
+        if (activeReg) {
+            return true;
+        }
+        return formRegistrationRepository.findByWorkflowDefinitionIdAndEnvironment(def.getId(), FormEnvironment.PROD)
+                .filter(FormRegistrationEntity::isActive)
+                .isPresent();
+    }
+
+    private void ensureLegacyTriggerRegistrationSynced(WorkflowDefinition publishedDef) {
+        TriggerConfig trigger = publishedDef.getTrigger();
+        if (trigger == null || trigger.getType() == null) {
+            return;
+        }
+        if (trigger.getType() == TriggerType.FORM) {
+            if (formRegistrationRepository
+                    .findByWorkflowDefinitionIdAndEnvironment(publishedDef.getId(), FormEnvironment.PROD)
+                    .isEmpty()) {
+                formRegistrationService.syncProdFromWorkflowDefinition(publishedDef);
+            }
+            return;
+        }
+        if (trigger.getType() != TriggerType.MANUAL
+                && triggerRegistrationRepository.findByWorkflowDefinitionId(publishedDef.getId()).isEmpty()) {
+            triggerActivationService.sync(publishedDef);
         }
     }
 

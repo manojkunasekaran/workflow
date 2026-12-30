@@ -3,7 +3,7 @@ package com.app.capability.mcp.spring;
 import com.app.capability.mcp.api.McpClientFactory;
 import com.app.capability.mcp.api.McpToolDiscoveryService;
 import com.app.capability.mcp.api.McpToolInvoker;
-import com.app.capability.mcp.transport.McpStdioPolicy;
+import com.app.capability.mcp.api.McpStdioPolicy;
 import com.app.capability.mcp.transport.McpTransportResolver;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;

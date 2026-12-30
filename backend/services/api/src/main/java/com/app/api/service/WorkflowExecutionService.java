@@ -2,6 +2,7 @@ package com.app.api.service;
 
 import com.app.api.dto.HumanTaskResponse;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.util.PaginationUtils;
 import com.app.common.constant.ExecutionType;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
@@ -15,11 +16,12 @@ import com.app.messaging.dispatch.ExecutionMessageDispatcherRegistry;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
 
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -27,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import com.app.api.config.properties.WorkflowApiProperties;
@@ -35,9 +38,13 @@ import com.app.api.config.properties.WorkflowApiProperties;
 @Service
 public class WorkflowExecutionService {
 
+    private static final Set<String> ALLOWED_EXECUTION_SORT_FIELDS = Set.of(
+            "_id", "startTime", "endTime", "status", "triggeredBy", "executionType", "workflowVersion");
+
     private final WorkflowExecutionRepository executionRepository;
     private final WorkflowDefinitionRepository definitionRepository;
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
+    private final WorkflowVersionRepository versionRepository;
     private final ExecutionMessageDispatcherRegistry messageDispatcherRegistry;
     private final ExecutionSyncWaiter syncWaiter;
     private final HumanTaskResponseService humanTaskResponseService;
@@ -48,6 +55,7 @@ public class WorkflowExecutionService {
             WorkflowExecutionRepository executionRepository,
             WorkflowDefinitionRepository definitionRepository,
             WorkflowTaskExecutionRepository taskExecutionRepository,
+            WorkflowVersionRepository versionRepository,
             ExecutionMessageDispatcherRegistry messageDispatcherRegistry,
             ExecutionSyncWaiter syncWaiter,
             HumanTaskResponseService humanTaskResponseService,
@@ -56,6 +64,7 @@ public class WorkflowExecutionService {
         this.executionRepository = executionRepository;
         this.definitionRepository = definitionRepository;
         this.taskExecutionRepository = taskExecutionRepository;
+        this.versionRepository = versionRepository;
         this.messageDispatcherRegistry = messageDispatcherRegistry;
         this.syncWaiter = syncWaiter;
         this.humanTaskResponseService = humanTaskResponseService;
@@ -69,7 +78,7 @@ public class WorkflowExecutionService {
      */
     public WorkflowExecution triggerExecution(
             String definitionId, Map<String, VariableValue> inputs, ExecutionType executionType) {
-        return triggerExecution(definitionId, inputs, executionType, TriggerType.MANUAL);
+        return triggerExecution(definitionId, inputs, executionType, TriggerType.MANUAL, null);
     }
 
     public WorkflowExecution triggerExecutionForOrganization(
@@ -78,10 +87,23 @@ public class WorkflowExecutionService {
             Map<String, VariableValue> inputs,
             ExecutionType executionType,
             TriggerType triggeredBy) {
+        return triggerExecutionForOrganization(
+                definitionId, organizationId, inputs, executionType, triggeredBy, null);
+    }
+
+    public WorkflowExecution triggerExecutionForOrganization(
+            String definitionId,
+            String organizationId,
+            Map<String, VariableValue> inputs,
+            ExecutionType executionType,
+            TriggerType triggeredBy,
+            Integer workflowVersion) {
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
+        assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
 
-        WorkflowExecution execution = createQueuedExecution(definition, executionType, inputs, triggeredBy);
+        WorkflowExecution execution = createQueuedExecution(
+                definition, executionType, inputs, triggeredBy, workflowVersion);
         messageDispatcherRegistry.dispatch(executionType, execution.getId());
         return execution;
     }
@@ -121,12 +143,22 @@ public class WorkflowExecutionService {
     public WorkflowExecution triggerExecution(
             String definitionId, Map<String, VariableValue> inputs,
             ExecutionType executionType, TriggerType triggeredBy) {
-        var definition = definitionRepository.findByIdAndOrganizationId(
-                        definitionId, organizationAccess.requireOrganizationId())
+        return triggerExecution(definitionId, inputs, executionType, triggeredBy, null);
+    }
+
+    public WorkflowExecution triggerExecution(
+            String definitionId,
+            Map<String, VariableValue> inputs,
+            ExecutionType executionType,
+            TriggerType triggeredBy,
+            Integer workflowVersion) {
+        String organizationId = organizationAccess.requireOrganizationId();
+        var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
+        assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
 
         WorkflowExecution execution = createQueuedExecution(
-                definition, executionType, inputs, triggeredBy);
+                definition, executionType, inputs, triggeredBy, workflowVersion);
         String executionId = execution.getId();
 
         if (executionType == ExecutionType.SYNC) {
@@ -142,13 +174,34 @@ public class WorkflowExecutionService {
             Map<String, VariableValue> inputs,
             TriggerType triggeredBy,
             long timeoutSeconds) {
-        var definition = definitionRepository.findByIdAndOrganizationId(
-                        definitionId, organizationAccess.requireOrganizationId())
+        return triggerSyncExecutionWithTimeoutForOrganization(
+                definitionId, organizationAccess.requireOrganizationId(), inputs, triggeredBy, timeoutSeconds, null);
+    }
+
+    public WorkflowExecution triggerSyncExecutionWithTimeoutForOrganization(
+            String definitionId,
+            String organizationId,
+            Map<String, VariableValue> inputs,
+            TriggerType triggeredBy,
+            long timeoutSeconds,
+            Integer workflowVersion) {
+        var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
+        assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
 
         WorkflowExecution execution = createQueuedExecution(
-                definition, ExecutionType.SYNC, inputs, triggeredBy);
+                definition, ExecutionType.SYNC, inputs, triggeredBy, workflowVersion);
         return awaitSyncExecution(execution.getId(), timeoutSeconds);
+    }
+
+    private void assertVersionExistsIfPinned(String organizationId, String definitionId, Integer workflowVersion) {
+        if (workflowVersion == null) {
+            return;
+        }
+        versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                        organizationId, definitionId, workflowVersion)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "WorkflowVersion", definitionId + "@v" + workflowVersion));
     }
 
     private WorkflowExecution awaitSyncExecution(String executionId, long timeoutSeconds) {
@@ -182,13 +235,17 @@ public class WorkflowExecutionService {
     }
 
     private WorkflowExecution createQueuedExecution(
-            com.app.common.entity.WorkflowDefinition definition, ExecutionType executionType,
-            Map<String, VariableValue> inputs, TriggerType triggeredBy) {
+            com.app.common.entity.WorkflowDefinition definition,
+            ExecutionType executionType,
+            Map<String, VariableValue> inputs,
+            TriggerType triggeredBy,
+            Integer workflowVersion) {
         String definitionId = definition.getId();
         WorkflowExecution execution = new WorkflowExecution();
         execution.setWorkflowId(definitionId);
         execution.setWorkflowDefinitionId(definitionId);
         execution.setOrganizationId(definition.getOrganizationId());
+        execution.setWorkflowVersion(workflowVersion);
         execution.setExecutionType(executionType);
         execution.setTriggeredBy(triggeredBy != null ? triggeredBy : TriggerType.MANUAL);
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
@@ -203,8 +260,10 @@ public class WorkflowExecutionService {
     }
 
     public Page<WorkflowExecution> getAllExecutions(Pageable pageable) {
+        Pageable clamped = PaginationUtils.clamp(
+                pageable, ALLOWED_EXECUTION_SORT_FIELDS, Sort.by(Sort.Direction.DESC, "_id"));
         return executionRepository.findByOrganizationIdAndTargetTaskIdIsNull(
-                organizationAccess.requireOrganizationId(), pageable);
+                organizationAccess.requireOrganizationId(), clamped);
     }
 
     public WorkflowExecution getExecutionById(String id) {

@@ -1,6 +1,8 @@
 import axios from 'axios';
-import type { ExecutionType, TriggerType } from '@/types/api';
+import type { ExecutionType, PageResponse, TriggerType } from '@/types/api';
 import { API_BASE_URL } from '@/api/config';
+
+export type { PageResponse } from '@/types/api';
 
 export const executionStreamUrl = (executionId: string) =>
     `${API_BASE_URL}/executions/${executionId}/stream`;
@@ -9,6 +11,7 @@ export interface WorkflowExecution {
     id: string;
     workflowId: string;
     workflowDefinitionId?: string;
+    workflowVersion?: number | null;
     executionType?: ExecutionType;
     triggeredBy?: TriggerType | 'TEST';
     status: string;
@@ -37,14 +40,6 @@ export interface WorkflowTaskExecution {
     endTime?: string;
     executionData?: any;
     errorMessage?: string;
-}
-
-export interface PageResponse<T> {
-    content: T[];
-    totalElements: number;
-    totalPages: number;
-    number: number;
-    size: number;
 }
 
 export interface ExecutionPageParams {

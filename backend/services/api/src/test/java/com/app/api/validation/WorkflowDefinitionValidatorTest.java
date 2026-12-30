@@ -1,11 +1,14 @@
 package com.app.api.validation;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.common.constant.IntegrationCredentialTypes;
+import com.app.common.entity.CredentialScope;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.task.TaskType;
 import com.app.common.model.task.WorkflowTask;
 import com.app.common.entity.IntegrationCredential;
+import com.app.common.model.task.parameters.McpToolTaskParameters;
 import com.app.common.model.task.parameters.AgentsTaskParameters;
 import com.app.common.model.task.parameters.BranchTaskParameters;
 import com.app.common.model.task.parameters.HttpTaskParameters;
@@ -227,16 +230,74 @@ class WorkflowDefinitionValidatorTest {
     void validateAgentsTask_rejectsDuplicateLlmToolNames() {
         IntegrationCredential credential = new IntegrationCredential();
         credential.setId("cred-1");
+        credential.setOrganizationId("org-1");
+        credential.setCredentialScope(CredentialScope.ORG_SHARED);
         credential.setName("My Server");
-        when(integrationCredentialRepository.findById("cred-1")).thenReturn(Optional.of(credential));
+        when(integrationCredentialRepository.findByIdAndOrganizationId("cred-1", "org-1"))
+                .thenReturn(Optional.of(credential));
 
         AgentsTaskParameters.AgentTool first = mcpTool("cred-1", "search", null);
         AgentsTaskParameters.AgentTool second = mcpTool("cred-1", "search", null);
         WorkflowDefinition definition = agentsTaskDefinition(first, second);
+        definition.setOrganizationId("org-1");
 
         assertThatThrownBy(() -> validator.validate(definition))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("duplicate LLM tool name");
+    }
+
+    @Test
+    void validateAgentsTask_doesNotLeakForeignCredentialName() {
+        IntegrationCredential foreignCred = new IntegrationCredential();
+        foreignCred.setId("cred-foreign");
+        foreignCred.setOrganizationId("org-other");
+        foreignCred.setCredentialScope(CredentialScope.ORG_SHARED);
+        foreignCred.setName("SecretVendorOrgA");
+
+        when(integrationCredentialRepository.findByIdAndOrganizationId("cred-foreign", "org-1"))
+                .thenReturn(Optional.empty());
+        when(integrationCredentialRepository.findById("cred-foreign"))
+                .thenReturn(Optional.of(foreignCred));
+
+        AgentsTaskParameters.AgentTool first = mcpTool("cred-foreign", "search", null);
+        AgentsTaskParameters.AgentTool second = mcpTool("cred-foreign", "search", null);
+        WorkflowDefinition definition = agentsTaskDefinition(first, second);
+        definition.setOrganizationId("org-1");
+
+        assertThatThrownBy(() -> validator.validate(definition))
+                .isInstanceOf(ValidationException.class)
+                .satisfies(ex -> org.assertj.core.api.Assertions.assertThat(ex.getMessage())
+                        .doesNotContain("SecretVendorOrgA"));
+    }
+
+    @Test
+    void validateMcpToolTask_rejectsForeignOrgCredential() {
+        IntegrationCredential foreignCred = new IntegrationCredential();
+        foreignCred.setId("cred-foreign");
+        foreignCred.setOrganizationId("org-other");
+        foreignCred.setCredentialScope(CredentialScope.ORG_SHARED);
+        foreignCred.setType(IntegrationCredentialTypes.MCP_SERVER);
+        foreignCred.setName("SecretVendorOrgA");
+
+        when(integrationCredentialRepository.findByIdAndOrganizationId("cred-foreign", "org-1"))
+                .thenReturn(Optional.empty());
+        when(integrationCredentialRepository.findById("cred-foreign"))
+                .thenReturn(Optional.of(foreignCred));
+
+        McpToolTaskParameters params = new McpToolTaskParameters();
+        params.setCredentialId("cred-foreign");
+        params.setRemoteToolName("search");
+
+        WorkflowDefinition definition = new WorkflowDefinition();
+        definition.setOrganizationId("org-1");
+        definition.setName("mcp-tool-wf");
+        definition.setTasks(List.of(task("mcp_1", TaskType.MCP_TOOL, params, null)));
+
+        assertThatThrownBy(() -> validator.validate(definition))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("unknown credential")
+                .satisfies(ex -> org.assertj.core.api.Assertions.assertThat(ex.getMessage())
+                        .doesNotContain("SecretVendorOrgA"));
     }
 
     @Test
@@ -344,6 +405,7 @@ class WorkflowDefinitionValidatorTest {
     void validateMcpTrigger_rejectsDuplicateToolName() {
         WorkflowDefinition current = minimalDefinition();
         current.setId("wf-1");
+        current.setOrganizationId("org-1");
         current.setTrigger(TriggerConfig.builder()
                 .type(TriggerType.MCP)
                 .mcp(McpTriggerConfig.builder().toolName("shared_tool").active(true).build())
@@ -351,16 +413,41 @@ class WorkflowDefinitionValidatorTest {
 
         WorkflowDefinition other = minimalDefinition();
         other.setId("wf-2");
+        other.setOrganizationId("org-1");
         other.setTrigger(TriggerConfig.builder()
                 .type(TriggerType.MCP)
                 .mcp(McpTriggerConfig.builder().toolName("shared_tool").active(true).build())
                 .build());
 
-        when(definitionRepository.findAll()).thenReturn(List.of(current, other));
+        when(definitionRepository.findByOrganizationId("org-1")).thenReturn(List.of(current, other));
 
         assertThatThrownBy(() -> validator.validateMcpTrigger(current, current.getTrigger().getMcp()))
                 .isInstanceOf(com.app.common.exception.ValidationException.class)
                 .hasMessageContaining("unique");
+    }
+
+    @Test
+    void validateMcpTrigger_allowsSameToolNameAcrossDifferentOrganizations() {
+        WorkflowDefinition orgA = minimalDefinition();
+        orgA.setId("wf-a");
+        orgA.setOrganizationId("org-a");
+        orgA.setTrigger(TriggerConfig.builder()
+                .type(TriggerType.MCP)
+                .mcp(McpTriggerConfig.builder().toolName("shared_tool").active(true).build())
+                .build());
+
+        WorkflowDefinition orgB = minimalDefinition();
+        orgB.setId("wf-b");
+        orgB.setOrganizationId("org-b");
+        orgB.setTrigger(TriggerConfig.builder()
+                .type(TriggerType.MCP)
+                .mcp(McpTriggerConfig.builder().toolName("shared_tool").active(true).build())
+                .build());
+
+        when(definitionRepository.findByOrganizationId("org-b")).thenReturn(List.of(orgB));
+
+        assertThatCode(() -> validator.validateMcpTrigger(orgB, orgB.getTrigger().getMcp()))
+                .doesNotThrowAnyException();
     }
 
     @Test

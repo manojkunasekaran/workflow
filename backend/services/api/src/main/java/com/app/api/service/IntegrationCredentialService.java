@@ -13,7 +13,7 @@ import com.app.api.context.OrganizationContext;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.crypto.util.EncryptionService;
 import com.app.capability.mcp.api.McpToolDiscoveryService;
-import com.app.capability.mcp.transport.McpStdioPolicy;
+import com.app.capability.mcp.api.McpStdioPolicy;
 import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.service.auth.CredentialLookup;
 import com.app.common.net.OutboundUrlGuard;

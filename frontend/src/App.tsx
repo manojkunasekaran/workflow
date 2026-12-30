@@ -9,6 +9,7 @@ import WorkflowListPage from '@/features/workflows/WorkflowListPage';
 import WorkflowStudioPage from '@/features/workflow-studio/WorkflowStudioPage';
 import ExecutionsList from '@/features/executions/ExecutionsList';
 import ExecutionDetail from '@/features/executions/ExecutionDetail';
+import WorkflowAuditsPage from '@/features/audits/WorkflowAuditsPage';
 import SettingsPage from '@/features/settings/SettingsPage';
 import IntegrationsPage from '@/features/integrations/IntegrationsPage';
 import AppsPage from '@/features/apps/AppsPage';
@@ -47,6 +48,7 @@ const router = createBrowserRouter([
             { path: 'workflows/:id', element: <WorkflowStudioPage /> },
             { path: 'executions', element: <ExecutionsList /> },
             { path: 'executions/:id', element: <ExecutionDetail /> },
+            { path: 'audits', element: <WorkflowAuditsPage /> },
             { path: 'apps', element: <AppsPage /> },
             { path: 'apps/:connectorId', element: <ConnectorBuilderPage scope="ORGANIZATION" /> },
             { path: 'integrations', element: <IntegrationsPage /> },

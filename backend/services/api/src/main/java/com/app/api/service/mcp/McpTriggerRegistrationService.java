@@ -29,6 +29,7 @@ public class McpTriggerRegistrationService {
     public void sync(WorkflowDefinition definition) {
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() == null || !MCP_TYPES.contains(trigger.getType())) {
+            deactivate(definition.getId());
             return;
         }
 

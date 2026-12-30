@@ -273,11 +273,18 @@ public class IntegrationInsightsOperationsService {
         Map<String, VariableValue> inputs = copyTriggerInputs(source.getTriggerInputs());
 
         try {
-            WorkflowExecution newExecution = workflowExecutionService.triggerExecution(
-                    definitionId,
-                    inputs,
-                    executionType,
-                    TriggerType.MANUAL);
+            WorkflowExecution newExecution = source.getWorkflowVersion() != null
+                    ? workflowExecutionService.triggerExecution(
+                            definitionId,
+                            inputs,
+                            executionType,
+                            TriggerType.MANUAL,
+                            source.getWorkflowVersion())
+                    : workflowExecutionService.triggerExecution(
+                            definitionId,
+                            inputs,
+                            executionType,
+                            TriggerType.MANUAL);
 
             log.info(
                     "Retried failed execution: integrationId={}, sourceExecutionId={}, newExecutionId={}, workflowDefinitionId={}",

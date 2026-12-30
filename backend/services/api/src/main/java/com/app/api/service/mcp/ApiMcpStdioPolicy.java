@@ -2,7 +2,7 @@ package com.app.api.service.mcp;
 
 import com.app.api.config.properties.WorkflowMcpProperties;
 import com.app.api.context.AuthContext;
-import com.app.capability.mcp.transport.McpStdioPolicy;
+import com.app.capability.mcp.api.McpStdioPolicy;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
 
