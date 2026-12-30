@@ -23,6 +23,7 @@ describe('McpServerPage Layout and Sidebar (Vitest)', () => {
   it('[Happy Path] renders vertical tab group with Server subheading and tabs', async () => {
     vi.mocked(mcpSettingsApi.get).mockResolvedValueOnce({
       enabled: true,
+      inboundAvailable: true,
       exposureMode: 'GLOBAL',
       globalEndpointPath: '/api/mcp',
       globalEndpointUrl: 'https://example.com/api/mcp',
@@ -53,6 +54,7 @@ describe('McpServerPage Layout and Sidebar (Vitest)', () => {
   it('[Happy Path] renders hover-revealed sidebar toggle on outer edge and toggles collapse state', async () => {
     vi.mocked(mcpSettingsApi.get).mockResolvedValueOnce({
       enabled: true,
+      inboundAvailable: true,
       exposureMode: 'GLOBAL',
       globalEndpointPath: '/api/mcp',
       globalEndpointUrl: 'https://example.com/api/mcp',
@@ -81,6 +83,43 @@ describe('McpServerPage Layout and Sidebar (Vitest)', () => {
 
     // In collapsed mode, subheading "Server" is hidden
     expect(screen.queryByText('Server')).not.toBeInTheDocument();
+  });
+
+  it('shows containment, hides unavailable inbound configuration and preserves outbound settings', async () => {
+    const settings = {
+      enabled: false,
+      configuredEnabled: true,
+      inboundAvailable: false,
+      inboundUnavailableReason: 'MCP inbound server is temporarily unavailable',
+      exposureMode: 'GLOBAL' as const,
+      globalEndpointPath: '/legacy-mcp',
+      globalEndpointUrl: 'https://example.com/legacy-mcp',
+      allowStdioTransport: false,
+      authTokenMasked: 'mcp-***-1234',
+    };
+    vi.mocked(mcpSettingsApi.get).mockResolvedValueOnce(settings);
+    vi.mocked(mcpSettingsApi.update).mockResolvedValueOnce({
+      ...settings, allowStdioTransport: true,
+    });
+
+    render(
+      <MemoryRouter><TooltipProvider><McpServerPage /></TooltipProvider></MemoryRouter>
+    );
+
+    expect(await screen.findByRole('status')).toHaveTextContent(settings.inboundUnavailableReason);
+    const inbound = screen.getByRole('switch', { name: 'Enable MCP server' });
+    expect(inbound).toBeDisabled();
+    expect(inbound).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByText('Client Configuration JSON')).not.toBeInTheDocument();
+    expect(screen.queryByText(settings.globalEndpointUrl)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Regenerate' })).not.toBeInTheDocument();
+
+    const outbound = screen.getByRole('switch', { name: 'Allow STDIO transport' });
+    expect(outbound).toBeEnabled();
+    fireEvent.click(outbound);
+    await waitFor(() => expect(outbound).toHaveAttribute('aria-checked', 'true'));
+    expect(mcpSettingsApi.update).toHaveBeenCalledTimes(1);
+    expect(mcpSettingsApi.update).toHaveBeenCalledWith({ allowStdioTransport: true });
   });
 
   it('[Negative Path] shows friendly error banner and retry option when API fails', async () => {

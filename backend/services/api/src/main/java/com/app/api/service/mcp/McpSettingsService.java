@@ -46,9 +46,8 @@ public class McpSettingsService {
         McpSettings current = loadSettings();
 
         if (request.getEnabled() != null) {
-            if (request.getEnabled() && !hasConfiguredToken(current)) {
-                throw new ValidationException(
-                        "MCP server requires an auth token before it can be enabled. Regenerate a token first.");
+            if (request.getEnabled()) {
+                throw new ValidationException("MCP inbound server is temporarily unavailable");
             }
             current.setEnabled(request.getEnabled());
         }
@@ -167,7 +166,10 @@ public class McpSettingsService {
         String globalPath = normalizePath(settings.getGlobalEndpointPath());
 
         return McpSettingsResponse.builder()
-                .enabled(settings.isEnabled())
+                .enabled(false)
+                .configuredEnabled(settings.isEnabled())
+                .inboundAvailable(false)
+                .inboundUnavailableReason("MCP inbound server is temporarily unavailable")
                 .exposureMode(settings.getExposureMode())
                 .globalEndpointPath(globalPath)
                 .globalEndpointUrl(base + globalPath)
