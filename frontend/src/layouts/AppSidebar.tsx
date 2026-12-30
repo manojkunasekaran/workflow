@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { 
     Home, 
     Settings, 
@@ -57,8 +58,9 @@ const BASE_ITEMS = [
 ];
 
 function SidebarCollapseButton({ className }: { className?: string }) {
-    const { state, toggleSidebar } = useSidebar();
-    const expanded = state === 'expanded';
+    const { state, isMobile, toggleSidebar } = useSidebar();
+    const expanded = isMobile || state === 'expanded';
+    const label = isMobile ? 'Close navigation' : expanded ? 'Collapse sidebar' : 'Expand sidebar';
 
     return (
         <Tooltip>
@@ -71,16 +73,17 @@ function SidebarCollapseButton({ className }: { className?: string }) {
                         expanded
                             ? "shrink-0 ml-auto -mr-1 text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
                             : "absolute inset-0 m-auto z-10 bg-sidebar-accent text-sidebar-accent-foreground shadow-xs opacity-0 hover:opacity-100 group-hover/header:opacity-100 focus:opacity-100 cursor-pointer",
+                        isMobile && "h-11 w-11",
                         className
                     )}
                     onClick={toggleSidebar}
-                    aria-label={expanded ? 'Collapse sidebar' : 'Expand sidebar'}
+                    aria-label={label}
                 >
                     {expanded ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeft className="h-4 w-4" />}
                 </button>
             </TooltipTrigger>
             <TooltipContent side="right" align="center">
-                {expanded ? 'Collapse sidebar' : 'Expand sidebar'}
+                {label}
             </TooltipContent>
         </Tooltip>
     );
@@ -88,6 +91,13 @@ function SidebarCollapseButton({ className }: { className?: string }) {
 
 export function AppSidebar() {
     const location = useLocation();
+    const { setOpenMobile } = useSidebar();
+
+    // A route transition (including back/forward) closes the drawer. Do not
+    // change the independent desktop collapsed/expanded preference.
+    useEffect(() => {
+        setOpenMobile(false);
+    }, [location.key, setOpenMobile]);
     const me = useAuthStore((s) => s.me);
     const logout = useAuthStore((s) => s.logout);
     const signedIn = isSignedIn(me);
@@ -133,30 +143,33 @@ export function AppSidebar() {
             </SidebarHeader>
 
             <SidebarContent>
-                <SidebarGroup>
-                    <SidebarGroupContent>
-                        <SidebarMenu>
-                            {navItems.map((item) => (
-                                <SidebarMenuItem key={item.title}>
-                                    <SidebarMenuButton
-                                        asChild
-                                        isActive={
-                                            item.url === '/'
-                                                ? location.pathname === '/'
-                                                : location.pathname.startsWith(item.url)
-                                        }
-                                        tooltip={item.title}
-                                    >
-                                        <Link data-testid={item.testId ?? `nav-link-${item.title.toLowerCase()}`} to={item.url}>
-                                            <item.icon />
-                                            <span>{item.title}</span>
-                                        </Link>
-                                    </SidebarMenuButton>
-                                </SidebarMenuItem>
-                            ))}
-                        </SidebarMenu>
-                    </SidebarGroupContent>
-                </SidebarGroup>
+                <nav aria-label="Main navigation">
+                    <SidebarGroup>
+                        <SidebarGroupContent>
+                            <SidebarMenu>
+                                {navItems.map((item) => {
+                                    const active = item.url === '/'
+                                        ? location.pathname === '/'
+                                        : location.pathname === item.url || location.pathname.startsWith(item.url + '/');
+                                    return (
+                                        <SidebarMenuItem key={item.title}>
+                                            <SidebarMenuButton asChild isActive={active} tooltip={item.title}>
+                                                <Link
+                                                    data-testid={item.testId ?? `nav-link-${item.title.toLowerCase()}`}
+                                                    to={item.url}
+                                                    aria-current={active ? 'page' : undefined}
+                                                >
+                                                    <item.icon aria-hidden="true" />
+                                                    <span>{item.title}</span>
+                                                </Link>
+                                            </SidebarMenuButton>
+                                        </SidebarMenuItem>
+                                    );
+                                })}
+                            </SidebarMenu>
+                        </SidebarGroupContent>
+                    </SidebarGroup>
+                </nav>
             </SidebarContent>
 
             <SidebarFooter className="border-t border-sidebar-border">
