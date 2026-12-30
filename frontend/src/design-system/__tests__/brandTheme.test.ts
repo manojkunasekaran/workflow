@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { buildBrandTheme, isBaselineAppearance, primaryForegroundForPrimary } from '../brandTheme';
 import { contrastRatio } from '../colorMath';
-import stylesheet from '../../index.css?raw';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { accentPresetList, getAccentPreset } from '../presets';
 import { DEFAULT_APPEARANCE_PREFERENCES } from '../types';
+
+// Read the real shipped CSS; Vitest's CSS handling can stub raw CSS imports.
+const stylesheet = readFileSync(resolve(__dirname, '../../index.css'), 'utf8');
 
 describe('brandTheme', () => {
   it('detects baseline appearance', () => {
@@ -41,7 +45,9 @@ describe('brand preset contrast', () => {
           [theme.sidebarAccent, theme.sidebarAccentForeground],
         ];
         const selector = mode === 'light' ? ':root' : '.dark';
-        const block = stylesheet.slice(stylesheet.indexOf(selector + ' {')).split('}')[0];
+        const start = stylesheet.indexOf(selector + ' {');
+        if (start < 0) throw new Error(`Missing CSS selector ${selector}`);
+        const block = stylesheet.slice(start).split('}')[0];
         for (const surface of ['background', 'card', 'muted']) {
           const value = block.match(new RegExp('--' + surface + ':\\s*([^;]+);'))?.[1];
           if (!value) throw new Error(`Missing ${surface} in ${selector}`);

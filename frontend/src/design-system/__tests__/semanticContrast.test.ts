@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import stylesheet from '../../index.css?raw';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { contrastRatio } from '../colorMath';
+
+// Read the real shipped CSS; Vitest's CSS handling can stub raw CSS imports.
+const stylesheet = readFileSync(resolve(__dirname, '../../index.css'), 'utf8');
 
 describe('shipped semantic token contrast', () => {
   for (const selector of [':root', '.dark']) {
-    const block = stylesheet.slice(stylesheet.indexOf(selector + ' {')).split('}')[0];
+    const start = stylesheet.indexOf(selector + ' {');
+    if (start < 0) throw new Error(`Missing CSS selector ${selector}`);
+    const block = stylesheet.slice(start).split('}')[0];
     const token = (name: string) => {
       const value = block.match(new RegExp('--' + name + ':\\s*([^;]+);'))?.[1];
       if (!value) throw new Error(`Missing ${name} in ${selector}`);
