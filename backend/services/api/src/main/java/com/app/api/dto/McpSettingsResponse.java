@@ -8,6 +8,9 @@ import lombok.Data;
 @Builder
 public class McpSettingsResponse {
     private boolean enabled;
+    private boolean configuredEnabled;
+    private boolean inboundAvailable;
+    private String inboundUnavailableReason;
     private McpExposureMode exposureMode;
     private String globalEndpointPath;
     private String globalEndpointUrl;

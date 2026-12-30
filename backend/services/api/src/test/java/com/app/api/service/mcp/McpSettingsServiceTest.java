@@ -12,7 +12,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -26,7 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -65,25 +64,35 @@ class McpSettingsServiceTest {
     }
 
     @Test
-    void updateSettings_persistsEnabledFlag() {
-        when(organizationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-        when(encryptionService.encrypt(any())).thenReturn("enc_token");
+    void getSettings_reportsContainmentWithoutDiscardingExistingPreference() {
+        org.setSettings(Map.of(McpSettingsService.SETTINGS_KEY,
+                Map.of("enabled", true, "globalEndpointPath", "/legacy-mcp",
+                        "allowStdioTransport", true, "authTokenEncrypted", "enc_token")));
         when(encryptionService.decrypt("enc_token")).thenReturn("mcp_testtoken1234");
 
-        service.regenerateToken();
+        var response = service.getSettings();
 
+        assertFalse(response.isEnabled());
+        assertTrue(response.isConfiguredEnabled());
+        assertFalse(response.isInboundAvailable());
+        assertNotNull(response.getInboundUnavailableReason());
+        assertTrue(response.isAllowStdioTransport());
+        assertEquals("/legacy-mcp", response.getGlobalEndpointPath());
+        assertTrue(service.isStdioTransportAllowed());
+        assertTrue(service.getEffectiveSettings().isEnabled());
+        verify(organizationRepository, never()).save(any());
+    }
+
+    @Test
+    void updateSettings_rejectsEnableEvenWithConfiguredToken() {
+        org.setSettings(Map.of(McpSettingsService.SETTINGS_KEY,
+                Map.of("enabled", false, "authTokenEncrypted", "enc_token")));
         McpSettingsUpdateRequest request = new McpSettingsUpdateRequest();
         request.setEnabled(true);
-        request.setExposureMode(McpExposureMode.GLOBAL);
 
-        var response = service.updateSettings(request);
-
-        assertTrue(response.isEnabled());
-        assertEquals(McpExposureMode.GLOBAL, response.getExposureMode());
-
-        ArgumentCaptor<Organization> captor = ArgumentCaptor.forClass(Organization.class);
-        verify(organizationRepository, atLeastOnce()).save(captor.capture());
-        assertTrue(captor.getValue().getSettings().containsKey(McpSettingsService.SETTINGS_KEY));
+        var failure = assertThrows(ValidationException.class, () -> service.updateSettings(request));
+        assertEquals("MCP inbound server is temporarily unavailable", failure.getMessage());
+        verify(organizationRepository, never()).save(any());
     }
 
     @Test
