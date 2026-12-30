@@ -1,5 +1,9 @@
 package com.app.api.service;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.app.common.connector.ConnectorAuthType;
 import com.app.common.connector.ConnectorManifest;
 import com.app.common.connector.VerifyAction;
 import com.app.common.constant.IntegrationCredentialTypes;
@@ -24,6 +28,15 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.slf4j.LoggerFactory;
+import java.nio.charset.StandardCharsets;
 
 import java.util.HashMap;
 import java.util.List;
@@ -344,6 +357,107 @@ public class IntegrationCredentialServiceTest {
 
         assertEquals(ConnectionStatus.ERROR, result.getConnectionStatus());
         verifyNoInteractions(restTemplate);
+    }
+
+    @Test
+    void verifyConnection_provider4xxKeepsRevokedStatusWithoutLoggingEcho() {
+        assertHttpVerificationFailure(HttpStatus.UNAUTHORIZED, ConnectionStatus.REVOKED,
+                HttpClientErrorException.create(HttpStatus.UNAUTHORIZED, "synthetic confidential status",
+                        new HttpHeaders(), "synthetic confidential body".getBytes(StandardCharsets.UTF_8),
+                        StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void verifyConnection_provider5xxKeepsErrorStatusWithoutLoggingEcho() {
+        assertHttpVerificationFailure(HttpStatus.BAD_GATEWAY, ConnectionStatus.ERROR,
+                HttpServerErrorException.create(HttpStatus.BAD_GATEWAY, "synthetic confidential status",
+                        new HttpHeaders(), "synthetic confidential body".getBytes(StandardCharsets.UTF_8),
+                        StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void verifyConnection_successPreservesMaskedResponse() {
+        prepareVerification();
+        when(restTemplate.exchange(eq("http://127.0.0.1/v1/me"), eq(HttpMethod.GET),
+                any(HttpEntity.class), eq(String.class))).thenReturn(ResponseEntity.ok("synthetic private response"));
+        IntegrationCredential result = service.verifyConnection("cred-123");
+        assertEquals(ConnectionStatus.ACTIVE, result.getConnectionStatus());
+        assertEquals("Verified Account", result.getConnectedAs());
+        assertEquals("********", result.getCredentials().get("password"));
+        assertEquals("secret123", credential.getCredentials().get("password"));
+    }
+
+    @Test
+    void verifyMcpConnection_nestedFailureDoesNotLogRawCauseOrCredentialId() {
+        credential.setType(IntegrationCredentialTypes.MCP_SERVER);
+        when(repository.findById("cred-123")).thenReturn(Optional.of(credential));
+        when(repository.save(any(IntegrationCredential.class))).thenAnswer(inv -> inv.getArgument(0));
+        Map<String, String> decrypted = Map.of("password", "synthetic confidential credential");
+        when(encryptionService.decryptMap(credential.getCredentials())).thenReturn(decrypted);
+        when(mcpToolDiscoveryService.listTools(credential, decrypted)).thenThrow(
+                new RuntimeException("synthetic confidential endpoint",
+                        new IllegalStateException("synthetic confidential credential")));
+
+        Logger logger = (Logger) LoggerFactory.getLogger(IntegrationCredentialService.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            IntegrationCredential result = service.verifyMcpConnection("cred-123");
+            assertEquals(ConnectionStatus.ERROR, result.getConnectionStatus());
+            assertNull(result.getConnectedAs());
+            assertEquals("********", result.getCredentials().get("password"));
+            assertSafeDiagnostic(appender, "MCP credential verification failed: UNAVAILABLE");
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    private void assertHttpVerificationFailure(HttpStatus status, ConnectionStatus expected,
+                                               RuntimeException upstream) {
+        prepareVerification();
+        when(restTemplate.exchange(eq("http://127.0.0.1/v1/me"), eq(HttpMethod.GET),
+                any(HttpEntity.class), eq(String.class))).thenThrow(upstream);
+
+        Logger logger = (Logger) LoggerFactory.getLogger(IntegrationCredentialService.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            IntegrationCredential result = service.verifyConnection("cred-123");
+            assertEquals(expected, result.getConnectionStatus());
+            assertEquals("********", result.getCredentials().get("password"));
+            assertSafeDiagnostic(appender, "Credential verification failed: HTTP " + status.value());
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    private void prepareVerification() {
+        credential.setConnectorId("svc");
+        ConnectorManifest manifest = new ConnectorManifest();
+        manifest.setConnectorId("svc");
+        manifest.setBaseUrl("http://127.0.0.1");
+        manifest.setAuthType(ConnectorAuthType.NONE);
+        VerifyAction action = new VerifyAction();
+        action.setMethod("GET");
+        action.setPath("/v1/me");
+        manifest.setVerifyAction(action);
+        when(securityProperties.isAllowPrivateOutbound()).thenReturn(true);
+        when(repository.findById("cred-123")).thenReturn(Optional.of(credential));
+        when(connectorRegistry.findById("svc")).thenReturn(Optional.of(manifest));
+        when(encryptionService.decryptMap(credential.getCredentials())).thenReturn(
+                Map.of("password", "synthetic confidential credential"));
+        when(repository.save(any(IntegrationCredential.class))).thenAnswer(inv -> inv.getArgument(0));
+    }
+
+    private static void assertSafeDiagnostic(ListAppender<ILoggingEvent> appender, String expected) {
+        assertEquals(1, appender.list.size());
+        ILoggingEvent event = appender.list.get(0);
+        assertEquals(expected, event.getFormattedMessage());
+        assertNull(event.getThrowableProxy());
     }
 
     private static IntegrationCredential personalCredentialOwnedBy(String userId) {
