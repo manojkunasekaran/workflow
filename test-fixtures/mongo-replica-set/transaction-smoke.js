@@ -1,7 +1,19 @@
 // A live server test, not a mock or an application admission correctness test.
+// Use standard JavaScript checks, not helpers from the legacy mongo shell.
+function requireEqual(expected, actual, label) {
+    if (actual !== expected) {
+        throw new Error(label + ": expected " + String(expected) + ", got " + String(actual));
+    }
+}
+function requireCommandWorked(result, label) {
+    requireEqual(1, result && result.ok, label);
+    if (result.writeConcernError || (result.writeErrors && result.writeErrors.length > 0)) {
+        throw new Error(label + ": write concern or write error");
+    }
+}
 const hello = db.hello();
-assert.eq("wap-qa-rs", hello.setName);
-assert.eq(true, hello.isWritablePrimary);
+requireEqual("wap-qa-rs", hello.setName, "replica name");
+requireEqual(true, hello.isWritablePrimary, "writable primary");
 
 const name = "wap_qa_transaction_" + new ObjectId().toHexString();
 const fixtures = db.getSiblingDB(name);
@@ -14,7 +26,7 @@ let transactionActive = false;
 try {
     const collections = ["usage", "executions", "outbox"];
     for (const collection of collections) {
-        assert.commandWorked(fixtures.createCollection(collection));
+        requireCommandWorked(fixtures.createCollection(collection), "create " + collection);
     }
     const transactional = session.getDatabase(name);
     const observed = observer.getDatabase(name);
@@ -30,12 +42,12 @@ try {
     transactional.outbox.insertOne({_id: "accepted", generation: 0});
     // An independent session cannot see any of the three uncommitted writes.
     for (const collection of collections) {
-        assert.eq(0, observed[collection].countDocuments({_id: "accepted"}));
+        requireEqual(0, observed[collection].countDocuments({_id: "accepted"}), collection + " precommit");
     }
     session.commitTransaction();
     transactionActive = false;
     for (const collection of collections) {
-        assert.eq(1, observed[collection].countDocuments({_id: "accepted"}));
+        requireEqual(1, observed[collection].countDocuments({_id: "accepted"}), collection + " postcommit");
     }
 
     session.startTransaction(options);
@@ -43,17 +55,17 @@ try {
     transactional.usage.updateOne({_id: "accepted"}, {$inc: {count: 1}});
     transactional.executions.insertOne({_id: "rejected", status: "QUEUED"});
     transactional.outbox.insertOne({_id: "rejected", generation: 0});
-    assert.eq(1, observed.usage.findOne({_id: "accepted"}).count);
-    assert.eq(0, observed.executions.countDocuments({_id: "rejected"}));
-    assert.eq(0, observed.outbox.countDocuments({_id: "rejected"}));
+    requireEqual(1, observed.usage.findOne({_id: "accepted"}).count, "accepted usage count");
+    requireEqual(0, observed.executions.countDocuments({_id: "rejected"}), "uncommitted rejected execution");
+    requireEqual(0, observed.outbox.countDocuments({_id: "rejected"}), "uncommitted rejected outbox");
     session.abortTransaction();
     transactionActive = false;
-    assert.eq(1, observed.usage.findOne({_id: "accepted"}).count);
-    assert.eq("QUEUED", observed.executions.findOne({_id: "accepted"}).status);
-    assert.eq(0, observed.outbox.findOne({_id: "accepted"}).generation);
+    requireEqual(1, observed.usage.findOne({_id: "accepted"}).count, "accepted usage count");
+    requireEqual("QUEUED", observed.executions.findOne({_id: "accepted"}).status, "accepted execution status");
+    requireEqual(0, observed.outbox.findOne({_id: "accepted"}).generation, "accepted outbox generation");
     for (const collection of collections) {
-        assert.eq(1, observed[collection].countDocuments({}));
-        assert.eq(0, observed[collection].countDocuments({_id: "rejected"}));
+        requireEqual(1, observed[collection].countDocuments({}), collection + " postabort total");
+        requireEqual(0, observed[collection].countDocuments({_id: "rejected"}), collection + " postabort rejected");
     }
     print("PASS: majority transaction commits all three writes; abort rolls back all three");
 } finally {
@@ -69,7 +81,7 @@ try {
             try {
                 observer.endSession();
             } finally {
-                assert.commandWorked(fixtures.dropDatabase());
+                requireCommandWorked(fixtures.dropDatabase(), "drop synthetic database");
             }
         }
     }
