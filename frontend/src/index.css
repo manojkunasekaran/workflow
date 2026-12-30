@@ -173,6 +173,16 @@
     @apply border-border;
   }
 
+  /* Native date/time indicators need the same scheme as their themed inputs.
+     Scope this to native temporal controls, not the entire document. */
+  input:is([type="date"], [type="datetime-local"], [type="time"]) {
+    color-scheme: light;
+  }
+
+  .dark input:is([type="date"], [type="datetime-local"], [type="time"]) {
+    color-scheme: dark;
+  }
+
   a:not([class]) {
     @apply text-primary underline-offset-4 hover:underline;
   }

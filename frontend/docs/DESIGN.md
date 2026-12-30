@@ -37,3 +37,8 @@ use `text-{status}` on neutral or matching muted backgrounds, and
 `text-{status}-foreground` on a solid `bg-{status}` fill. Check rendered
 contrast separately for translucent backgrounds, hover overlays and gradients;
 token tests alone are not a full accessibility or visual sign-off.
+
+Native date, datetime-local and time inputs use the active document theme's
+`color-scheme` for browser-provided picker affordances. This intentionally
+does not change the scheme of other native controls or the document globally.
+The audit browser regression checks both date fields as the system theme changes.
