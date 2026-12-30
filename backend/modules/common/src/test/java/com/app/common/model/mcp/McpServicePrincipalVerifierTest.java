@@ -27,15 +27,15 @@ class McpServicePrincipalVerifierTest {
 
     private static GrantSnapshot grant(String digest, String org, String policyOrg,
             long credentialRevision, long policyRevision, boolean credentialEnabled, boolean revoked,
-            boolean organizationEnabled, boolean inboundEnabled, Instant notBefore, Instant expiresAt,
+            boolean organizationEnabled, boolean subjectEnabled, boolean inboundEnabled, Instant notBefore, Instant expiresAt,
             Set<Scope> scopes) {
         return new GrantSnapshot(digest, "credential-1", "service-1", org, policyOrg,
                 credentialRevision, policyRevision, credentialEnabled, revoked, organizationEnabled,
-                inboundEnabled, notBefore, expiresAt, scopes);
+                subjectEnabled, inboundEnabled, notBefore, expiresAt, scopes);
     }
 
     private static GrantSnapshot active() {
-        return grant(DIGEST, "org-a", "org-a", 2, 3, true, false, true, true,
+        return grant(DIGEST, "org-a", "org-a", 2, 3, true, false, true, true, true,
                 NOW.minusSeconds(1), NOW.plusSeconds(30), Set.of(Scope.DISCOVER));
     }
 
@@ -74,7 +74,7 @@ class McpServicePrincipalVerifierTest {
     @Test void missingAmbiguousMismatchedAndUnavailableStoreFailClosed() {
         for (List<GrantSnapshot> matches : List.of(List.<GrantSnapshot>of(), List.of(active(), active()),
                 List.of(grant(digestForLookup(token((byte) 8)).orElseThrow(), "org-a", "org-a", 1, 1,
-                        true,false,true,true,NOW.minusSeconds(1),NOW.plusSeconds(1),Set.of(Scope.DISCOVER))))) {
+                        true,false,true,true,true,NOW.minusSeconds(1),NOW.plusSeconds(1),Set.of(Scope.DISCOVER))))) {
             assertTrue(new McpServicePrincipalVerifier(d -> matches, CLOCK).verify(TOKEN, Scope.DISCOVER).isEmpty());
         }
         assertTrue(new McpServicePrincipalVerifier(d -> null, CLOCK).verify(TOKEN, Scope.DISCOVER).isEmpty());
@@ -84,23 +84,24 @@ class McpServicePrincipalVerifierTest {
 
     @Test void inconsistentTenantOrPolicyRevisionsDeny() {
         for (GrantSnapshot invalid : List.of(
-            grant(DIGEST,"org-a","org-b",1,1,true,false,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",0,1,true,false,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,0,true,false,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"","",1,1,true,false,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)))) {
+            grant(DIGEST,"org-a","org-b",1,1,true,false,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",0,1,true,false,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,0,true,false,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"","",1,1,true,false,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)))) {
             assertTrue(new McpServicePrincipalVerifier(d -> List.of(invalid), CLOCK).verify(TOKEN, Scope.DISCOVER).isEmpty());
         }
     }
 
     @Test void disabledRevokedExpiredAndNotYetValidDeny() {
         for (GrantSnapshot invalid : List.of(
-            grant(DIGEST,"org-a","org-a",1,1,false,false,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,1,true,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,1,true,false,false,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,1,true,false,true,false,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,NOW.minusSeconds(1),NOW,Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,NOW.plusSeconds(1),NOW.plusSeconds(3),Set.of(Scope.DISCOVER)),
-            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,NOW,null,Set.of(Scope.DISCOVER)))) {
+            grant(DIGEST,"org-a","org-a",1,1,false,false,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,true,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,false,false,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,false,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,false,true,false,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,true,NOW.minusSeconds(1),NOW,Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,true,NOW.plusSeconds(1),NOW.plusSeconds(3),Set.of(Scope.DISCOVER)),
+            grant(DIGEST,"org-a","org-a",1,1,true,false,true,true,true,NOW,null,Set.of(Scope.DISCOVER)))) {
             assertTrue(new McpServicePrincipalVerifier(d -> List.of(invalid), CLOCK).verify(TOKEN, Scope.DISCOVER).isEmpty());
         }
     }
@@ -109,7 +110,7 @@ class McpServicePrincipalVerifierTest {
         var snapshot = new AtomicReference<>(active());
         var verifier = new McpServicePrincipalVerifier(d -> List.of(snapshot.get()), CLOCK);
         assertTrue(verifier.verify(TOKEN, Scope.DISCOVER).isPresent());
-        snapshot.set(grant(DIGEST,"org-a","org-a",3,3,true,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)));
+        snapshot.set(grant(DIGEST,"org-a","org-a",3,3,true,true,true,true,true,NOW,NOW.plusSeconds(1),Set.of(Scope.DISCOVER)));
         assertTrue(verifier.verify(TOKEN, Scope.DISCOVER).isEmpty());
     }
 }
