@@ -34,6 +34,24 @@ jobs:
           docker network create "$QA_NAME"
           docker volume create "$QA_NAME"
           docker pull "$QA_IMAGE"
+          # Only initialize this newly-created synthetic volume, never a host directory.
+          docker run --rm --user 0:0 --network none --entrypoint sh \
+            -v "$QA_NAME:/var/lib/rabbitmq" "$QA_IMAGE" -ec '
+              dir=/var/lib/rabbitmq
+              cookie="$dir/.erlang.cookie"
+              chown rabbitmq:rabbitmq "$dir"
+              chmod 700 "$dir"
+              if [ ! -s "$cookie" ]; then
+                umask 077
+                od -An -N 32 -tx1 /dev/urandom | tr -d " \\n" > "$cookie"
+              fi
+              chown rabbitmq:rabbitmq "$cookie"
+              chmod 400 "$cookie"
+              test "$(stat -c %u:%g "$dir")" = "$(id -u rabbitmq):$(id -g rabbitmq)"
+              test "$(stat -c %u:%g "$cookie")" = "$(id -u rabbitmq):$(id -g rabbitmq)"
+              test "$(stat -c %a "$cookie")" = 400
+              echo "Synthetic volume ownership and restrictive cookie mode verified"
+            '
           start_broker() {
             docker run -d --name "$QA_NAME" --hostname wap-qa-rabbit \
               --network "$QA_NAME" -p 127.0.0.1::5672 \
