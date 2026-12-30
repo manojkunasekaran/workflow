@@ -31,6 +31,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -182,15 +183,28 @@ class IntegrationServiceTest {
     void publishedSystemIntegrationCanBeReadButNotModifiedByOtherOrganization() {
         asOrgRole(OrganizationRole.ORGANIZATION_ADMIN);
         IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
-                .organizationId("org-b").status(IntegrationStatus.PUBLISHED)
+                .organizationId("org-b").ownerId("owner-b").status(IntegrationStatus.PUBLISHED)
+                .name("Public integration").description("Public content").tags(List.of("public"))
+                .systemCatalogApprovedAt(Instant.now()).systemCatalogApprovedBy("platform-admin")
                 .sourceConnectorId("source").destinationConnectorId("destination").build();
+        entity.setCreatedBy("creator-b");
+        entity.setLastModifiedBy("editor-b");
         when(connectorRegistry.findById("source", null)).thenReturn(Optional.of(new ConnectorManifest()));
         when(connectorRegistry.findById("destination", null)).thenReturn(Optional.of(new ConnectorManifest()));
         entity.setId("sys");
         when(integrationRepository.findByIdAndOrganizationId("sys", ORG_ID)).thenReturn(Optional.empty());
         when(integrationRepository.findByIdAndScopeAndStatus("sys", IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
                 .thenReturn(Optional.of(entity));
-        assertThat(service.getIntegration("sys").getId()).isEqualTo("sys");
+        IntegrationResponse publicResponse = service.getIntegration("sys");
+        assertThat(publicResponse.getId()).isEqualTo("sys");
+        assertThat(publicResponse.getName()).isEqualTo("Public integration");
+        assertThat(publicResponse.getTags()).containsExactly("public");
+        assertThat(publicResponse.getOrganizationId()).isNull();
+        assertThat(publicResponse.getOwnerId()).isNull();
+        assertThat(publicResponse.getCreatedBy()).isNull();
+        assertThat(publicResponse.getLastModifiedBy()).isNull();
+        assertThat(publicResponse.getCreatedAt()).isNull();
+        assertThat(publicResponse.getUpdatedAt()).isNull();
         assertThrows(ResourceNotFoundException.class, () -> service.deprecateIntegration("sys"));
         verify(integrationRepository, never()).save(any());
     }
@@ -199,7 +213,8 @@ class IntegrationServiceTest {
     void legacyPublishedSystemIntegrationWithPrivateConnectorIsNotDisclosedToOtherOrg() {
         IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
                 .organizationId("org-b").status(IntegrationStatus.PUBLISHED)
-                .sourceConnectorId("foreign-source").destinationConnectorId("destination").build();
+                .sourceConnectorId("foreign-source").destinationConnectorId("destination")
+                .systemCatalogApprovedAt(Instant.now()).systemCatalogApprovedBy("platform-admin").build();
         entity.setId("legacy");
         when(integrationRepository.findByIdAndOrganizationId("legacy", ORG_ID)).thenReturn(Optional.empty());
         when(integrationRepository.findByIdAndScopeAndStatus("legacy", IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
@@ -209,6 +224,62 @@ class IntegrationServiceTest {
         when(connectorRegistry.findById("foreign-source", null)).thenReturn(Optional.empty());
         assertThrows(ResourceNotFoundException.class, () -> service.getIntegration("legacy"));
         assertThat(service.listIntegrations()).isEmpty();
+    }
+
+    @Test
+    void legacyPublishedSystemWithPublicConnectorsStaysPrivateUntilPlatformApproval() {
+        IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
+                .organizationId("org-b").status(IntegrationStatus.PUBLISHED)
+                .sourceConnectorId("source").destinationConnectorId("destination")
+                .name("Private tenant integration").description("Private metadata").build();
+        entity.setId("legacy");
+        when(integrationRepository.findByIdAndOrganizationId("legacy", ORG_ID)).thenReturn(Optional.empty());
+        when(integrationRepository.findByIdAndScopeAndStatus("legacy", IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
+                .thenReturn(Optional.of(entity));
+        when(integrationRepository.findByScopeAndStatus(IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
+                .thenReturn(List.of(entity));
+        assertThrows(ResourceNotFoundException.class, () -> service.getIntegration("legacy"));
+        assertThat(service.listIntegrations()).isEmpty();
+        // Missing provenance must fail before even looking up potentially valid public connectors.
+        verifyNoInteractions(connectorRegistry);
+    }
+
+    @Test
+    void owningTenantCanReadLegacySystemAndPlatformAdminCanExplicitlyReapproveIt() {
+        IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
+                .organizationId(ORG_ID).ownerId("owner-a").status(IntegrationStatus.PUBLISHED)
+                .sourceConnectorId("source").destinationConnectorId("destination").build();
+        entity.setId("legacy");
+        when(integrationRepository.findByIdAndOrganizationId("legacy", ORG_ID)).thenReturn(Optional.of(entity));
+        when(connectorRegistry.findById("source", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        when(connectorRegistry.findById("destination", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        assertThat(service.getIntegration("legacy").getOrganizationId()).isEqualTo(ORG_ID);
+        assertThat(service.getIntegration("legacy").getOwnerId()).isEqualTo("owner-a");
+        asOrgRole(OrganizationRole.ORGANIZATION_ADMIN);
+        assertThrows(AccessDeniedException.class, () -> service.publishIntegration("legacy"));
+        assertThat(entity.getSystemCatalogApprovedAt()).isNull();
+
+        AuthContext.set(actorId, "session", true);
+        service.publishIntegration("legacy");
+        assertThat(entity.getSystemCatalogApprovedBy()).isEqualTo(actorId.toHexString());
+        assertThat(entity.getSystemCatalogApprovedAt()).isNotNull();
+        verify(integrationRepository).save(entity);
+    }
+
+    @Test
+    void editingApprovedSystemCatalogContentRequiresNewExplicitPublication() {
+        IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
+                .organizationId(ORG_ID).status(IntegrationStatus.PUBLISHED)
+                .sourceConnectorId("source").destinationConnectorId("destination")
+                .systemCatalogApprovedAt(Instant.now()).systemCatalogApprovedBy("admin").build();
+        entity.setId("sys");
+        when(integrationRepository.findByIdAndOrganizationId("sys", ORG_ID)).thenReturn(Optional.of(entity));
+        when(integrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        UpdateIntegrationRequest request = new UpdateIntegrationRequest();
+        request.setName("Updated catalog entry");
+        service.updateIntegration("sys", request);
+        assertThat(entity.getSystemCatalogApprovedAt()).isNull();
+        assertThat(entity.getSystemCatalogApprovedBy()).isNull();
     }
 
     @Test
@@ -252,6 +323,7 @@ class IntegrationServiceTest {
                 .scope(IntegrationScope.SYSTEM)
                 .status(IntegrationStatus.PUBLISHED)
                 .sourceConnectorId("source").destinationConnectorId("destination")
+                .systemCatalogApprovedAt(Instant.now()).systemCatalogApprovedBy("platform-admin")
                 .build();
         when(connectorRegistry.findById("source", null)).thenReturn(Optional.of(new ConnectorManifest()));
         when(connectorRegistry.findById("destination", null)).thenReturn(Optional.of(new ConnectorManifest()));
