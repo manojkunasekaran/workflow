@@ -1,0 +1,75 @@
+name: QA RabbitMQ durable confirms
+on:
+  push:
+    branches: [dot/qa-rabbit-durable-confirm]
+    paths:
+      - '.github/workflows/qa-rabbit-confirm.yml'
+      - 'test-fixtures/rabbit-confirm/**'
+permissions:
+  contents: read
+jobs:
+  broker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      QA_NAME: wap-qa-rabbit-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Resolve exact official broker manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect docker.io/library/rabbitmq:3.13.7-management | awk '/^Digest:/ { print $2; exit }')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "Official 3.13.7-management manifest: $digest"
+          echo "QA_IMAGE=docker.io/library/rabbitmq@$digest" >> "$GITHUB_ENV"
+      - name: Build Java client
+        working-directory: test-fixtures/rabbit-confirm
+        run: mvn -B -ntp package dependency:build-classpath -Dmdep.outputFile=target/cp.txt
+      - name: Run synthetic broker and prove confirms plus durable redelivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$QA_NAME" =~ ^wap-qa-rabbit-[0-9]+-[0-9]+$ ]]
+          docker network create "$QA_NAME"
+          docker volume create "$QA_NAME"
+          docker pull "$QA_IMAGE"
+          start_broker() {
+            docker run -d --name "$QA_NAME" --hostname wap-qa-rabbit \
+              --network "$QA_NAME" -p 127.0.0.1::5672 \
+              -e RABBITMQ_DEFAULT_USER=wap_qa -e RABBITMQ_DEFAULT_PASS=synthetic_fixture_only \
+              -e RABBITMQ_DEFAULT_VHOST=wap_qa -v "$QA_NAME:/var/lib/rabbitmq" "$QA_IMAGE"
+            for _ in $(seq 1 60); do
+              if docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity; then break; fi
+              sleep 2
+            done
+            docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity
+            binding=$(docker port "$QA_NAME" 5672/tcp)
+            [[ "$binding" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]
+            export WAP_QA_RABBIT_PORT="${BASH_REMATCH[1]}"
+            export WAP_QA_RABBIT_REQUIRED=true
+          }
+          phase() {
+            (cd test-fixtures/rabbit-confirm && timeout --kill-after=5s 40s java -cp "target/classes:$(cat target/cp.txt)" com.app.qa.RabbitConfirmSmoke "$1")
+          }
+          start_broker
+          phase publish
+          docker stop -t 30 "$QA_NAME"
+          docker rm "$QA_NAME"
+          start_broker
+          phase recover
+      - name: Remove only this synthetic fixture
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$QA_NAME" =~ ^wap-qa-rabbit-[0-9]+-[0-9]+$ ]]
+          if docker container inspect "$QA_NAME" >/dev/null 2>&1; then docker rm -f "$QA_NAME"; fi
+          if docker volume inspect "$QA_NAME" >/dev/null 2>&1; then docker volume rm "$QA_NAME"; fi
+          if docker network inspect "$QA_NAME" >/dev/null 2>&1; then docker network rm "$QA_NAME"; fi
