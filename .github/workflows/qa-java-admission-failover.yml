@@ -1,0 +1,55 @@
+name: QA real Java admission election
+on:
+  push:
+    branches: [dot/qa-java-admission-failover]
+    paths:
+      - '.github/workflows/qa-java-admission-failover.yml'
+      - 'backend/modules/persistence/src/test/java/com/app/persistence/admission/AdmissionElectionMongoIT.java'
+permissions:
+  contents: read
+jobs:
+  java-election:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: wap-qa-java-election-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Prepare host Maven dependencies and unit tests
+        run: cd backend && timeout --kill-after=10s 240s mvn -B -pl modules/persistence -am test
+      - name: Run verified isolated three-member fixture
+        run: timeout --kill-after=10s 300s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml run --rm qa-failover-test
+      - name: Java admission test on isolated fixture network only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn_home="$(dirname "$(dirname "$(readlink -f "$(command -v mvn)")")")"
+          test -x "$mvn_home/bin/mvn"
+          timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml run --rm --no-deps \
+            --user "$(id -u):$(id -g)" \
+            -v "$JAVA_HOME:/qa-jdk:ro" -v "$mvn_home:/qa-maven:ro" \
+            -v "$GITHUB_WORKSPACE:/workspace" -v "$HOME/.m2/repository:/qa-m2" \
+            -e JAVA_HOME=/qa-jdk -e HOME=/tmp -e MAVEN_OPTS=-Duser.home=/tmp \
+            --entrypoint /qa-maven/bin/mvn qa-failover-test \
+            -o -B -f /workspace/backend/pom.xml -Dmaven.repo.local=/qa-m2 -pl modules/persistence -am \
+            -Dtest=AdmissionElectionMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.failover.required=true test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("backend/modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.AdmissionElectionMongoIT.xml").getroot()
+          assert root.attrib["tests"] == "1"
+          assert all(root.attrib[k] == "0" for k in ("failures", "errors", "skipped"))
+          print("Verified exactly one real Java admission election test passed")
+          PY
+      - name: Bounded isolated synthetic logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml logs --no-color --tail 80
+      - name: Clean only this run's fixture
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-mongo-failover.yml down --volumes --remove-orphans
