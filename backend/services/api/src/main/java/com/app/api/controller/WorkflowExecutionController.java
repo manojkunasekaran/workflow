@@ -6,6 +6,7 @@ import com.app.api.service.WorkflowExecutionService;
 import com.app.common.constant.ExecutionType;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.entity.WorkflowTaskExecution;
+import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.variable.VariableValue;
 import com.app.execution.events.ExecutionEvent;
 
@@ -21,6 +22,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 
@@ -82,22 +84,42 @@ public class WorkflowExecutionController {
      * Stream live execution updates (SSE).
      */
     @GetMapping(value = "/{id}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter stream(@PathVariable String id) {
-        SseEmitter emitter = streamService.subscribe(id);
+    public ResponseEntity<SseEmitter> stream(@PathVariable String id) {
+        // Authorize in the tenant-scoped service before installing any listener.
+        WorkflowExecution execution;
+        try {
+            execution = executionService.getExecutionById(id);
+        } catch (ResourceNotFoundException ex) {
+            // EventSource accepts text/event-stream, not the usual JSON error body.
+            // A missing execution and one in another organization are indistinguishable.
+            return ResponseEntity.notFound().build();
+        }
 
-        WorkflowExecution execution = executionService.getExecutionById(id);
+        SseEmitter emitter = streamService.subscribe(execution.getId());
+        // Take a fresh snapshot after subscribing so a transition between the
+        // authorization lookup and listener registration is not missed.
+        try {
+            execution = executionService.getExecutionById(id);
+        } catch (ResourceNotFoundException ex) {
+            streamService.unsubscribe(emitter);
+            return ResponseEntity.notFound().build();
+        } catch (RuntimeException ex) {
+            streamService.unsubscribe(emitter);
+            throw ex;
+        }
         if (execution.getStatus() != null) {
             try {
                 streamService.sendSnapshot(emitter, ExecutionEvent.of(
                         execution.getId(),
                         execution.getStatus().name(),
                         execution.getCurrentTaskId()));
-            } catch (Exception ignored) {
-                // Client may still receive live events
+            } catch (IOException | RuntimeException ex) {
+                // The stream service removes the failed subscription and completes it.
+                log.debug("Initial execution stream snapshot failed: {}", ex.getClass().getSimpleName());
             }
         }
 
-        return emitter;
+        return ResponseEntity.ok().body(emitter);
     }
 
     /**

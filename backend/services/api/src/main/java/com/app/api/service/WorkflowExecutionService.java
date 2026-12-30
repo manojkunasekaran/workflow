@@ -267,16 +267,12 @@ public class WorkflowExecutionService {
     }
 
     public WorkflowExecution getExecutionById(String id) {
-        WorkflowExecution execution = executionRepository.findById(id)
+        return executionRepository.findByIdAndOrganizationId(id, organizationAccess.requireOrganizationId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", id));
-        organizationAccess.assertSameOrganization(execution.getOrganizationId());
-        return execution;
     }
 
     public List<WorkflowTaskExecution> getTaskExecutions(String id) {
-        WorkflowExecution execution = executionRepository.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", id));
-        organizationAccess.assertSameOrganization(execution.getOrganizationId());
+        getExecutionById(id);
         return taskExecutionRepository.findAllByWorkflowExecutionId(id);
     }
 

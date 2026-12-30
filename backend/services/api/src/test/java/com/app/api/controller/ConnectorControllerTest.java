@@ -4,6 +4,8 @@ import com.app.api.dto.ConnectorTestRequest;
 import com.app.api.dto.ConnectorTestResult;
 import com.app.api.service.ConnectorTestService;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.service.organization.OrganizationAdminAccess;
+import com.app.common.exception.AccessDeniedException;
 import com.app.persistence.repository.OrganizationRepository;
 import com.app.common.connector.ConnectorManifest;
 import com.app.common.connector.ConnectorScope;
@@ -49,6 +51,9 @@ public class ConnectorControllerTest {
     private OrganizationAccess organizationAccess;
 
     @MockBean
+    private OrganizationAdminAccess orgAdminAccess;
+
+    @MockBean
     private OrganizationRepository organizationRepository;
 
     private ConnectorManifest tenantManifest;
@@ -71,6 +76,22 @@ public class ConnectorControllerTest {
         systemManifest.setConnectorId("jira");
         systemManifest.setScope(ConnectorScope.SYSTEM);
         systemManifest.setOrganizationId(null);
+    }
+
+    @Test
+    void memberCannotWriteConnectorsButCanRead() throws Exception {
+        doThrow(new AccessDeniedException("Organization administrator access required."))
+                .when(orgAdminAccess).requireOrgAdmin();
+        mockMvc.perform(post("/connectors").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(put("/connectors/slack").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isForbidden());
+        mockMvc.perform(delete("/connectors/slack")).andExpect(status().isForbidden());
+        verifyNoInteractions(connectorRegistry);
+
+        when(connectorRegistry.listAll(DEFAULT_ORG_ID)).thenReturn(Collections.singletonList(systemManifest));
+        mockMvc.perform(get("/connectors")).andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].connectorId").value("jira"));
     }
 
     @Test
