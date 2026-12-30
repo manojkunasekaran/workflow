@@ -39,7 +39,8 @@ public class WorkflowPersistenceProperties {
     @Data
     public static class Indexes {
         /**
-         * Whether to ensure MongoDB compound and unique indexes on application startup.
+         * Create MongoDB indexes on application startup. When disabled, the required unique
+         * workflow-version index must already exist and is still verified before migration.
          */
         private boolean ensureOnStartup = true;
     }
