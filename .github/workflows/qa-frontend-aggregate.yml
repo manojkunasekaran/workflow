@@ -1,0 +1,40 @@
+name: Aggregate frontend QA (do not merge)
+
+on:
+  push:
+    branches: [dot/qa-p0-frontend-aggregate]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-aggregate-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  aggregate-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      E2E_LIVE_BACKEND: "0"
+      VITE_API_URL: "/rest"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
+      - run: yarn test:unit:run
+      - run: yarn playwright install --with-deps chromium
+      - name: Synthetic shell, theme and audit browser regression
+        run: yarn playwright test --config playwright.smoke.config.ts --reporter=line
+      - name: Synthetic BYOK editor browser regression
+        run: yarn playwright test --config playwright.byok.config.ts --reporter=line
+      - name: Synthetic inspector browser regression
+        run: yarn playwright test --config playwright.inspector.config.ts --reporter=line

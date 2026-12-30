@@ -53,6 +53,8 @@ export interface TaskFieldSchema {
     mono?: boolean;
     min?: number;
     filterTypes?: string[];
+    /** Require tenant-owned provider-specific connections for AI agents. */
+    credentialPolicy?: 'AI_BYOK';
     excludeSelf?: boolean;
     /** Dynamically hide this field based on other parameters */
     hideIf?: (parameters: Record<string, unknown>) => boolean;

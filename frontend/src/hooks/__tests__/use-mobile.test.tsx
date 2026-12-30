@@ -3,69 +3,64 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useIsMobile } from '../use-mobile';
 
+function mockViewport(initialWidth: number) {
+  let width = initialWidth;
+  let onChange: (() => void) | undefined;
+  const removeEventListener = vi.fn();
+  const matchMedia = vi.fn((query: string) => ({
+    get matches() { return width >= 768; },
+    media: query,
+    addEventListener: vi.fn((event: string, callback: () => void) => {
+      if (event === 'change') onChange = callback;
+    }),
+    removeEventListener,
+  }));
+  vi.stubGlobal('matchMedia', matchMedia);
+  return {
+    matchMedia,
+    removeEventListener,
+    resize(nextWidth: number) {
+      width = nextWidth;
+      onChange?.();
+    },
+  };
+}
+
 describe('useIsMobile Hook', () => {
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it('L-007: returns true when window.innerWidth < 768', () => {
-    // Mock window.innerWidth
-    Object.defineProperty(window, 'innerWidth', {
-      writable: true,
-      configurable: true,
-      value: 500,
-    });
-    
-    // Also might use matchMedia. Let's just mock matchMedia as well in case it uses it
-    window.matchMedia = vi.fn().mockImplementation(query => ({
-      matches: query === '(max-width: 768px)' || query === '(max-width: 767px)',
-      media: query,
-      onchange: null,
-      addListener: vi.fn(), // Deprecated
-      removeListener: vi.fn(), // Deprecated
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
-
+  it('[Happy] matches mobile width and uses the same breakpoint as Tailwind md', () => {
+    const viewport = mockViewport(500);
     const { result } = renderHook(() => useIsMobile());
     expect(result.current).toBe(true);
+    expect(viewport.matchMedia).toHaveBeenCalledWith('(min-width: 768px)');
   });
 
-  it('L-008: updates state on window resize event', () => {
-    Object.defineProperty(window, 'innerWidth', {
-      writable: true,
-      configurable: true,
-      value: 1000,
-    });
-
-    let changeCallback: EventListener | null = null;
-    window.matchMedia = vi.fn().mockImplementation(query => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addListener: vi.fn(),
-      removeListener: vi.fn(),
-      addEventListener: vi.fn().mockImplementation((event, cb) => {
-        if (event === 'change') {
-          changeCallback = cb as EventListener;
-        }
-      }),
-      removeEventListener: vi.fn(),
-      dispatchEvent: vi.fn(),
-    }));
-
+  it('[Negative] reports desktop at the exact 768px breakpoint', () => {
+    mockViewport(768);
     const { result } = renderHook(() => useIsMobile());
     expect(result.current).toBe(false);
+  });
 
-    // Change window size and trigger media query change event
-    act(() => {
-      Object.defineProperty(window, 'innerWidth', { value: 500 });
-      if (changeCallback) {
-        changeCallback(new Event('change'));
-      }
-    });
-
+  it('[Edge] fractional width does not strand the mobile trigger and drawer', () => {
+    const viewport = mockViewport(767.5);
+    const closeDrawer = vi.fn();
+    const { result, unmount } = renderHook(() => useIsMobile(closeDrawer));
     expect(result.current).toBe(true);
+    expect(closeDrawer).not.toHaveBeenCalled();
+
+    act(() => viewport.resize(768));
+    expect(result.current).toBe(false);
+    expect(closeDrawer).toHaveBeenCalledOnce();
+
+    act(() => viewport.resize(767.5));
+    expect(result.current).toBe(true);
+    expect(closeDrawer).toHaveBeenCalledOnce();
+
+    unmount();
+    expect(viewport.removeEventListener).toHaveBeenCalledWith('change', expect.any(Function));
   });
 });

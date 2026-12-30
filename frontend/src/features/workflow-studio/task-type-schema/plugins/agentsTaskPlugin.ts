@@ -19,14 +19,16 @@ export const agentsTaskPlugin = defineTaskPlugin({
             key: 'credentialId',
             label: 'Connection',
             type: 'credential',
-            description: 'Select an AI provider connection.',
-            filterTypes: ['CONNECTOR:openai', 'CONNECTOR:anthropic', 'CONNECTOR:gemini', 'CONNECTOR:azure_openai', 'CONNECTOR:groq', 'CONNECTOR:mistral', 'BEARER_TOKEN', 'API_KEY']
+            description: 'Select your own AI provider connection. Scheduled and background runs require an organization-shared connection.',
+            required: true,
+            credentialPolicy: 'AI_BYOK',
+            filterTypes: ['CONNECTOR:openai', 'CONNECTOR:anthropic', 'CONNECTOR:gemini', 'CONNECTOR:azure_openai', 'CONNECTOR:groq', 'CONNECTOR:mistral']
         },
         {
             key: 'providerUrl',
             label: 'Provider URL (Optional)',
             type: 'text',
-            description: 'Overrides the base URL provided in the credential. Leave empty for default.',
+            description: 'Use only HTTPS on the selected provider’s official host (port 443). Leave empty for the default; Azure uses the endpoint saved on its connection. Custom proxies and local endpoints are not supported.',
             placeholder: 'https://api.openai.com/v1/chat/completions',
         },
         {
@@ -109,6 +111,9 @@ export const agentsTaskPlugin = defineTaskPlugin({
         },
     ],
     validate: (parameters, _, errors) => {
+        if (typeof parameters.credentialId !== 'string' || !parameters.credentialId.trim()) {
+            errors.credentialId = 'An AI provider connection is required';
+        }
         if (!parameters.model) {
             errors.model = 'Model is required';
         }

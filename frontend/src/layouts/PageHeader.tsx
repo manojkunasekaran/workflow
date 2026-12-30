@@ -15,17 +15,17 @@ export function PageHeader({ title, actions, hideOrgBreadcrumb = false }: PageHe
     const signedIn = isSignedIn(me);
 
     return (
-        <header className="sticky top-0 z-10 flex h-[var(--density-header-h)] shrink-0 items-center justify-between border-b border-border bg-background/80 px-[var(--density-header-px)] backdrop-blur-md">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        <header className="sticky top-0 z-10 flex min-h-[var(--density-header-h)] shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-2 border-b border-border bg-background/80 px-[var(--density-header-px)] py-2 backdrop-blur-md">
+            <div className="flex min-w-0 flex-[1_1_18rem] flex-wrap items-center gap-1.5">
                 {signedIn && !hideOrgBreadcrumb && (
                     <>
                         <OrganizationBreadcrumbSwitcher />
                         <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" aria-hidden />
                     </>
                 )}
-                <div className="min-w-0 flex-1">{title}</div>
+                <div className="min-w-0 flex-1 break-words">{title}</div>
             </div>
-            {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+            {actions ? <div data-testid="page-header-actions" className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div> : null}
         </header>
     );
 }

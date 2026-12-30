@@ -1,4 +1,4 @@
-import { formatHslComponents, parseHslComponents, type ColorMode } from './colorMath';
+import { formatHslComponents, parseHslComponents, selectReadableForeground, type ColorMode } from './colorMath';
 import type { PrimaryModeTokens } from './presets';
 import type { AppearancePreferences } from './types';
 import { DEFAULT_APPEARANCE_PREFERENCES } from './types';
@@ -35,8 +35,7 @@ function clamp(n: number, min: number, max: number) {
 
 /** Readable text on top of a filled primary control. */
 export function primaryForegroundForPrimary(primary: string): string {
-  const { l } = parseHslComponents(primary);
-  return l >= 52 ? '222 47% 8%' : '210 40% 98%';
+  return selectReadableForeground(primary, ['222 47% 8%', '210 40% 98%']);
 }
 
 type HslComponents = ReturnType<typeof parseHslComponents>;
@@ -118,7 +117,7 @@ export function buildBrandTheme(base: PrimaryModeTokens, mode: ColorMode): Brand
     ring: base.ring,
     sidebarPrimary: base.sidebarPrimary,
     sidebarRing: base.sidebarRing,
-    sidebarPrimaryForeground: primaryForeground,
+    sidebarPrimaryForeground: primaryForegroundForPrimary(base.sidebarPrimary),
     ...surfaces,
   };
 }
