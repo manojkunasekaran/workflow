@@ -21,24 +21,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Resolve exact official broker manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          token=$(curl -fsS --max-time 30 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/rabbitmq:pull' | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
-          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
-          headers=$(mktemp)
-          manifest=$(mktemp)
-          trap 'rm -f "$headers" "$manifest"' EXIT
-          curl -fsS --max-time 30 -D "$headers" -o "$manifest" \
-            -H "Authorization: Bearer $token" -H "Accept: $accept" \
-            'https://registry-1.docker.io/v2/library/rabbitmq/manifests/3.13.7-management'
-          digest=$(awk 'tolower($1)=="docker-content-digest:" {gsub(/\r/,"",$2); print $2}' "$headers")
-          actual="sha256:$(sha256sum "$manifest" | cut -d ' ' -f1)"
-          [[ "$digest" == "$actual" ]]
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "Official 3.13.7-management manifest: $digest"
-          echo "QA_IMAGE=docker.io/library/rabbitmq@$digest" >> "$GITHUB_ENV"
+      - name: Use verified official 3.13.7-management manifest
+        run: echo "QA_IMAGE=docker.io/library/rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69" >> "$GITHUB_ENV"
       - name: Build Java client
         working-directory: test-fixtures/rabbit-confirm
         run: mvn -B -ntp package dependency:build-classpath -Dmdep.outputFile=target/cp.txt
@@ -56,7 +40,13 @@ jobs:
               -e RABBITMQ_DEFAULT_USER=wap_qa -e RABBITMQ_DEFAULT_PASS=synthetic_fixture_only \
               -e RABBITMQ_DEFAULT_VHOST=wap_qa -v "$QA_NAME:/var/lib/rabbitmq" "$QA_IMAGE"
             for _ in $(seq 1 60); do
-              if docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity; then break; fi
+              state=$(docker inspect --format '{{.State.Status}}' "$QA_NAME")
+              if [[ "$state" != running ]]; then
+                docker logs --tail 100 "$QA_NAME" || true
+                docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$QA_NAME"
+                return 1
+              fi
+              if timeout 10s docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity; then break; fi
               sleep 2
             done
             docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity
@@ -74,6 +64,13 @@ jobs:
           docker rm "$QA_NAME"
           start_broker
           phase recover
+      - name: Bounded synthetic broker diagnostics
+        if: failure()
+        run: |
+          if docker container inspect "$QA_NAME" >/dev/null 2>&1; then
+            docker logs --tail 100 "$QA_NAME" || true
+            docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$QA_NAME"
+          fi
       - name: Remove only this synthetic fixture
         if: always()
         shell: bash
