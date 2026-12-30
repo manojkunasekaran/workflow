@@ -1,0 +1,32 @@
+name: QA MCP service principal contract
+
+on:
+  push:
+    branches: [dot/qa-mcp-principal-domain]
+    paths:
+      - '.github/workflows/qa-mcp-principal-domain.yml'
+      - 'backend/modules/common/**'
+permissions:
+  contents: read
+jobs:
+  principal-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Run common units and assert principal suite did not skip
+        working-directory: backend
+        run: |
+          mvn -B -ntp -pl modules/common -am test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('modules/common/target/surefire-reports/TEST-com.app.common.model.mcp.McpServicePrincipalVerifierTest.xml').getroot()
+          assert root.attrib['tests'] == '6'
+          assert all(root.attrib[k] == '0' for k in ('failures','errors','skipped'))
+          print('Verified all six real MCP principal unit tests passed')
+          PY
