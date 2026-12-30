@@ -578,7 +578,9 @@ const SidebarMenuButton = React.forwardRef<
       />
     )
 
-    if (!tooltip) {
+    // A hidden tooltip can still register a dismissible layer and consume Escape.
+    // Mobile and expanded navigation already have visible labels.
+    if (!tooltip || isMobile || state !== "collapsed") {
       return button
     }
 
@@ -594,7 +596,6 @@ const SidebarMenuButton = React.forwardRef<
         <TooltipContent
           side="right"
           align="center"
-          hidden={state !== "collapsed" || isMobile}
           {...tooltip}
         />
       </Tooltip>

@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test';
+import { test, type Page } from '@playwright/test';
 
 /** Default organization fixture for E2E API mocks. */
 export const E2E_DEFAULT_ORGANIZATION = { id: 'org-e2e-1', name: 'E2E Organization' };
@@ -24,7 +24,7 @@ const authenticatedSessionFixture = {
  * Mocks auth session and organization-scoped API routes so Playwright tests run without a real backend login.
  */
 export async function setupAuthenticatedSession(page: Page): Promise<void> {
-  if (process.env.WAP_BROWSER_SMOKE === '1') {
+  if (test.info().config.metadata.wapBrowserSmoke === true) {
     // Playwright evaluates newer routes first, so the mocks installed here
     // and in each spec take precedence over this deny-by-default fallback.
     // Never let a missing test fixture reach a live API or external asset host.

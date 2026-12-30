@@ -4,10 +4,9 @@ import baseConfig from './playwright.config';
 // Selected tests use setupAuthenticatedSession and scenario-specific API mocks.
 // In smoke mode that helper denies requests outside the local Vite server and
 // denies any unmocked REST request, rather than reaching a live backend.
-process.env.WAP_BROWSER_SMOKE = '1';
-
 export default defineConfig({
     ...baseConfig,
+    metadata: { ...baseConfig.metadata, wapBrowserSmoke: true },
     testMatch: [
         '**/src/layouts/__tests__/responsive-shell.spec.ts',
         '**/src/features/workflows/__tests__/workflow-list-badges.spec.ts',
@@ -22,7 +21,8 @@ export default defineConfig({
         serviceWorkers: 'block',
     },
     webServer: {
-        command: 'yarn dev',
+        // Bind test-only server to loopback, never expose synthetic fixtures on LAN.
+        command: 'yarn dev --host localhost',
         url: 'http://localhost:5173',
         // Always own the test server; do not reuse an unknown local server.
         reuseExistingServer: false,

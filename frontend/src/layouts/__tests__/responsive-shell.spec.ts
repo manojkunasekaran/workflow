@@ -37,10 +37,20 @@ test.describe('Responsive app shell', () => {
         const trigger = page.getByTestId('mobile-navigation-trigger');
         await trigger.focus();
         await trigger.press('Enter');
-        await expect(page.getByTestId('mobile-navigation-panel')).toBeVisible();
+        const panel = page.getByTestId('mobile-navigation-panel');
+        await expect(panel).toBeVisible();
+        // A modal is ready for keyboard interaction once Radix moves focus into it.
+        await expect.poll(() => panel.evaluate(element => element.contains(document.activeElement))).toBe(true);
         await page.keyboard.press('Escape');
         await expect(page.getByTestId('mobile-navigation-panel')).not.toBeVisible();
         await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+        await expect(trigger).toBeFocused();
+
+        // Fast keyboard interaction must also dismiss without waiting for focus.
+        await trigger.press('Enter');
+        await expect(panel).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(panel).not.toBeVisible();
         await expect(trigger).toBeFocused();
     });
 

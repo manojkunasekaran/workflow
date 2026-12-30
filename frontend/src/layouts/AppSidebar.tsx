@@ -62,26 +62,32 @@ function SidebarCollapseButton({ className }: { className?: string }) {
     const expanded = isMobile || state === 'expanded';
     const label = isMobile ? 'Close navigation' : expanded ? 'Collapse sidebar' : 'Expand sidebar';
 
+    const button = (
+        <button
+            data-testid="sidebar-collapse-btn"
+            type="button"
+            className={cn(
+                "flex h-8 w-8 items-center justify-center rounded-md outline-none ring-sidebar-ring transition-all focus-visible:ring-2",
+                expanded
+                    ? "shrink-0 ml-auto -mr-1 text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                    : "absolute inset-0 m-auto z-10 bg-sidebar-accent text-sidebar-accent-foreground shadow-xs opacity-0 hover:opacity-100 group-hover/header:opacity-100 focus:opacity-100 cursor-pointer",
+                isMobile && "h-11 w-11",
+                className
+            )}
+            onClick={toggleSidebar}
+            aria-label={label}
+        >
+            {expanded ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeft className="h-4 w-4" />}
+        </button>
+    );
+
+    // The mobile drawer has its own dismissible layer and an accessible button
+    // label. A tooltip must not intercept its Escape-to-close interaction.
+    if (isMobile) return button;
+
     return (
         <Tooltip>
-            <TooltipTrigger asChild>
-                <button
-                    data-testid="sidebar-collapse-btn"
-                    type="button"
-                    className={cn(
-                        "flex h-8 w-8 items-center justify-center rounded-md outline-none ring-sidebar-ring transition-all focus-visible:ring-2",
-                        expanded
-                            ? "shrink-0 ml-auto -mr-1 text-muted-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-                            : "absolute inset-0 m-auto z-10 bg-sidebar-accent text-sidebar-accent-foreground shadow-xs opacity-0 hover:opacity-100 group-hover/header:opacity-100 focus:opacity-100 cursor-pointer",
-                        isMobile && "h-11 w-11",
-                        className
-                    )}
-                    onClick={toggleSidebar}
-                    aria-label={label}
-                >
-                    {expanded ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeft className="h-4 w-4" />}
-                </button>
-            </TooltipTrigger>
+            <TooltipTrigger asChild>{button}</TooltipTrigger>
             <TooltipContent side="right" align="center">
                 {label}
             </TooltipContent>
