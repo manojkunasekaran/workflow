@@ -20,7 +20,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -35,6 +34,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import com.app.core.executors.llm.LlmProviderAdapter;
+import com.app.core.executors.llm.LlmCredentialBinding;
 import com.app.core.model.llm.LlmRequestContext;
 import com.app.core.model.llm.LlmResponse;
 import com.app.core.model.llm.LlmStreamChunk;
@@ -45,7 +45,6 @@ import org.springframework.context.annotation.Lazy;
 
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class AgentsTaskExecutor implements TaskExecutor {
 
     private final CredentialProvider credentialProvider;
@@ -60,9 +59,34 @@ public class AgentsTaskExecutor implements TaskExecutor {
     @Lazy
     private com.app.core.service.WorkflowEngine workflowEngine;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
+    private final HttpClient httpClient;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
+                              ObjectMapper objectMapper, ExecutionEventPublisher eventPublisher,
+                              List<LlmProviderAdapter> adapters, McpToolDiscoveryService mcpToolDiscoveryService,
+                              McpToolInvoker mcpToolInvoker) {
+        this(credentialProvider, variableResolver, objectMapper, eventPublisher, adapters,
+                mcpToolDiscoveryService, mcpToolInvoker, HttpClient.newBuilder()
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .build());
+    }
+
+    // Explicit transport seam for synthetic request/response tests; production constructs its own client.
+    AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
+                       ObjectMapper objectMapper, ExecutionEventPublisher eventPublisher,
+                       List<LlmProviderAdapter> adapters, McpToolDiscoveryService mcpToolDiscoveryService,
+                       McpToolInvoker mcpToolInvoker, HttpClient httpClient) {
+        this.credentialProvider = credentialProvider;
+        this.variableResolver = variableResolver;
+        this.objectMapper = objectMapper;
+        this.eventPublisher = eventPublisher;
+        this.adapters = adapters;
+        this.mcpToolDiscoveryService = mcpToolDiscoveryService;
+        this.mcpToolInvoker = mcpToolInvoker;
+        this.httpClient = httpClient;
+    }
 
     @Override
     public boolean canExecute(TaskType taskType) {
@@ -77,61 +101,35 @@ public class AgentsTaskExecutor implements TaskExecutor {
             throw new IllegalArgumentException("Invalid parameters for AGENTS task");
         }
 
+        if (context == null || context.getOrganizationId() == null || context.getOrganizationId().isBlank()) {
+            return deniedCredential();
+        }
         String providerUrl = resolveString(params.getProviderUrl(), null, context);
         String model = resolveString(params.getModel(), "gpt-3.5-turbo", context);
         String systemPrompt = resolveString(params.getSystemPrompt(), "", context);
         String userPrompt = resolveString(params.getUserPrompt(), "", context);
 
-        IntegrationCredential credential = resolveLlmCredential(params.getCredentialId(), context);
-        
-        LlmProviderType providerType = LlmProviderType.OPENAI;
-        String baseUrl = providerUrl;
-        Map<String, String> extraHeaders = null;
-        String apiKey = null;
-        
-        if (credential != null) {
-            Map<String, String> creds = credential.getCredentials();
-            if (creds != null) {
-                apiKey = creds.containsKey("token") ? creds.get("token") : creds.get("apiKey");
-                // Check multiple possible key names
-                if (apiKey == null && creds.containsKey("api_key")) apiKey = creds.get("api_key");
-            }
-            
-            String cId = credential.getConnectorId();
-            if (cId != null) {
-                switch(cId) {
-                    case "anthropic":
-                        providerType = LlmProviderType.ANTHROPIC;
-                        if (baseUrl == null || baseUrl.isEmpty()) baseUrl = "https://api.anthropic.com/v1";
-                        break;
-                    case "gemini":
-                        providerType = LlmProviderType.GEMINI;
-                        if (baseUrl == null || baseUrl.isEmpty()) baseUrl = "https://generativelanguage.googleapis.com/v1beta";
-                        break;
-                    case "openai":
-                    case "groq":
-                    case "mistral":
-                        providerType = LlmProviderType.OPENAI;
-                        if (baseUrl == null || baseUrl.isEmpty()) {
-                            if (cId.equals("groq")) baseUrl = "https://api.groq.com/openai/v1";
-                            else if (cId.equals("mistral")) baseUrl = "https://api.mistral.ai/v1";
-                            else baseUrl = "https://api.openai.com/v1";
-                        }
-                        break;
-                    case "azure_openai":
-                        providerType = LlmProviderType.OPENAI; // Uses same payload shape
-                        String azureBaseUrl = creds != null ? creds.get("baseUrl") : null;
-                        if (azureBaseUrl != null && !azureBaseUrl.isEmpty() && (baseUrl == null || baseUrl.isEmpty())) baseUrl = azureBaseUrl;
-                        if (extraHeaders == null) extraHeaders = new HashMap<>();
-                        if (apiKey != null) extraHeaders.put("api-key", apiKey);
-                        break;
-                }
-            }
+        IntegrationCredential credential;
+        try {
+            credential = resolveLlmCredential(params.getCredentialId(), context);
+        } catch (RuntimeException ex) {
+            // Repository/decryption failures at the credential boundary must not propagate raw causes.
+            log.warn("AI provider credential resolution failed");
+            return deniedCredential();
         }
 
-        if (baseUrl == null || baseUrl.isEmpty()) {
-            baseUrl = "https://api.openai.com/v1";
+        LlmCredentialBinding binding;
+        try {
+            binding = LlmCredentialBinding.resolve(credential, context.getOrganizationId(),
+                    context.getUserId(), providerUrl, model, Boolean.TRUE.equals(params.getStream()));
+        } catch (IllegalArgumentException ex) {
+            return deniedCredential();
         }
+
+        LlmProviderType providerType = binding.providerType();
+        String baseUrl = binding.endpoint().toString();
+        String apiKey = binding.apiKey();
+        Map<String, String> extraHeaders = binding.extraHeaders();
 
         final LlmProviderType finalProviderType = providerType;
         LlmProviderAdapter adapter = adapters.stream().filter(a -> a.supports(finalProviderType)).findFirst()
@@ -251,9 +249,14 @@ public class AgentsTaskExecutor implements TaskExecutor {
 
             try {
                 HttpRequest request = adapter.buildRequest(ctx);
+                binding.requireMatchingOrigin(request.uri());
 
                 if (isStream) {
                     HttpResponse<java.util.stream.Stream<String>> response = httpClient.send(request, HttpResponse.BodyHandlers.ofLines());
+                    if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                        response.body().close();
+                        throw new IllegalStateException("Provider returned an unsuccessful status");
+                    }
                     
                     StringBuilder accumulatedText = new StringBuilder();
                     List<ObjectNode> toolCalls = new ArrayList<>();
@@ -297,7 +300,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                                 }
                             }
                         } catch (Exception e) {
-                            log.warn("Error parsing SSE chunk: {}", e.getMessage());
+                            log.warn("Error parsing provider SSE chunk");
                         }
                     });
                     
@@ -323,6 +326,9 @@ public class AgentsTaskExecutor implements TaskExecutor {
                     }
                 } else {
                     HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                    if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                        throw new IllegalStateException("Provider returned an unsuccessful status");
+                    }
                     LlmResponse llmResponse = adapter.parseResponse(response.body());
                     lastResponseBody = llmResponse.getRawResponseBody();
                     
@@ -357,10 +363,10 @@ public class AgentsTaskExecutor implements TaskExecutor {
                     }
                 }
             } catch (Exception e) {
-                log.error("AGENTS request failed: {}", e.getMessage(), e);
+                log.warn("AGENTS request failed");
                 return TaskExecutionResult.builder()
                         .status(TaskExecutionResult.Status.FAILED)
-                        .errorMessage("AGENTS request failed: " + e.getMessage())
+                        .errorMessage("AGENTS request failed")
                         .build();
             }
         }
@@ -505,6 +511,12 @@ public class AgentsTaskExecutor implements TaskExecutor {
     private String resolveString(String value, String defaultVal, ExecutionContext context) {
         if (value == null || value.isEmpty()) return defaultVal;
         return variableResolver.resolveString(value, context);
+    }
+
+    private static TaskExecutionResult deniedCredential() {
+        return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
+                .errorMessage("An authorized AI provider connection and matching HTTPS endpoint are required")
+                .build();
     }
 
     private IntegrationCredential resolveLlmCredential(String credentialId, ExecutionContext context) {
