@@ -18,6 +18,7 @@ interface ConnectorConnectionPanelProps {
     onSave: (cred: IntegrationCredential) => Promise<void>;
     onOAuthSuccess?: (result: { credentialId?: string }) => void | Promise<void>;
     preselectedConnectorId?: string;
+    allowedConnectorIds?: readonly string[];
 }
 
 const CUSTOM_AUTH_OPTIONS = [
@@ -30,7 +31,7 @@ const CUSTOM_AUTH_OPTIONS = [
 type GenericAuthType = 'SMTP' | 'BEARER_TOKEN' | 'BASIC_AUTH' | 'MCP_SERVER';
 type McpAuthType = 'NONE' | 'BEARER' | 'BASIC' | 'CUSTOM_HEADER';
 
-export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSave, onOAuthSuccess, preselectedConnectorId }: ConnectorConnectionPanelProps) {
+export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSave, onOAuthSuccess, preselectedConnectorId, allowedConnectorIds }: ConnectorConnectionPanelProps) {
     const [connectors, setConnectors] = useState<ConnectorManifest[]>([]);
     
     // Auth selection state
@@ -153,7 +154,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
     
     const isSelectorMode = !selectedConnectorId && !selectedGenericAuth && !credential && !preselectedConnectorId;
 
-    const filteredConnectors = connectors.filter(c => c.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
+    const filteredConnectors = connectors.filter(c => (!allowedConnectorIds || allowedConnectorIds.includes(c.connectorId)) && c.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
     const filteredCustom = CUSTOM_AUTH_OPTIONS.filter(c => c.name.toLowerCase().includes(searchQuery.toLowerCase()));
 
     const buildMcpCredentials = (): Record<string, string> => {
@@ -323,12 +324,12 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                 >
                                     Apps
                                 </button>
-                                <button 
+                                {!allowedConnectorIds && <button
                                     className={`pb-3 border-b-2 transition-colors font-medium ${activeTab === 'custom' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
                                     onClick={() => setActiveTab('custom')}
                                 >
                                     Custom Auth
-                                </button>
+                                </button>}
                             </div>
                         </div>
                         

@@ -27,9 +27,11 @@ Existing custom proxy, local/anonymous and platform-funded AI calls are intentio
 blocked until a tenant-authorized destination policy and separate non-secret local
 model mode exist. Existing standard provider overrides on the matching HTTPS origin
 remain usable; Azure requires its full stored deployment endpoint, with API version.
-Standard defaults use their actual API endpoints. The task editor must expose all supported provider connections instead of forwarding
-only its first type filter, omit generic and platform-funded choices, require a
-connection, and explain safe endpoint overrides. No client-side check is security authority.
+Standard defaults use their actual API endpoints. The task editor exposes all six supported provider connections using the API
+connector ID, omits generic and platform-funded choices, requires a connection,
+flags saved incompatible or unavailable IDs without changing them, and explains
+safe endpoint overrides. The creation panel only offers supported provider
+connectors and selects a new ID only after the credential list confirms eligibility. No client-side check is security authority.
 Scheduled/background executions do not have a verified human actor in the current
 execution context and therefore require ORG_SHARED connections; do not silently infer
 the workflow owner as that actor.
