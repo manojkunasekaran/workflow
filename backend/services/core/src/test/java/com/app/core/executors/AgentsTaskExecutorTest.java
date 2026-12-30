@@ -100,6 +100,50 @@ class AgentsTaskExecutorTest {
     }
 
     @Test
+    void providerHttpClientNeverFollowsRedirects() throws Exception {
+        var field = AgentsTaskExecutor.class.getDeclaredField("httpClient");
+        field.setAccessible(true);
+        var client = (java.net.http.HttpClient) field.get(executor);
+        assertThat(client.followRedirects()).isEqualTo(java.net.http.HttpClient.Redirect.NEVER);
+    }
+
+    @Test
+    void execute_missingCredentialFailsBeforeAdapterOrTools() {
+        WorkflowTask task = new WorkflowTask();
+        task.setTaskId("agent-1");
+        task.setType(TaskType.AGENTS_TASK);
+        task.setParameters(new AgentsTaskParameters());
+        assertThat(executor.execute(task, new WorkflowExecution(), context()).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verify(adapters, never()).stream();
+        verify(mcpToolDiscoveryService, never()).listTools(any(), anyMap());
+    }
+
+    @Test
+    void execute_rejectsUntrustedProviderOverrideBeforeAdapterOrTools() {
+        ExecutionContext ctx = ExecutionContext.builder().organizationId("org").userId("actor").build();
+        IntegrationCredential credential = new IntegrationCredential();
+        credential.setOrganizationId("org");
+        credential.setUserId("actor");
+        credential.setConnectorId("openai");
+        credential.setCredentials(Map.of("apiKey", "synthetic-token"));
+        AgentsTaskParameters params = new AgentsTaskParameters();
+        params.setCredentialId("cred");
+        params.setProviderUrl("https://evil.example");
+        when(variableResolver.resolveString("cred", ctx)).thenReturn("cred");
+        when(variableResolver.resolveString("https://evil.example", ctx)).thenReturn("https://evil.example");
+        when(credentialProvider.resolveCredential("cred", null, ctx)).thenReturn(Optional.of(credential));
+        WorkflowTask task = new WorkflowTask();
+        task.setTaskId("agent-1");
+        task.setType(TaskType.AGENTS_TASK);
+        task.setParameters(params);
+        assertThat(executor.execute(task, new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verify(adapters, never()).stream();
+        verify(mcpToolDiscoveryService, never()).listTools(any(), anyMap());
+    }
+
+    @Test
     void resolveLlmToolName_usesCredentialSlugForMcpTools() {
         AgentsTaskParameters.AgentTool tool = new AgentsTaskParameters.AgentTool();
         tool.setSourceType(AgentsTaskParameters.AgentToolSource.MCP);
