@@ -15,6 +15,7 @@ public interface IntegrationRepository extends MongoRepository<IntegrationEntity
     List<IntegrationEntity> findByOrganizationId(String organizationId);
     List<IntegrationEntity> findByScope(IntegrationScope scope);
     List<IntegrationEntity> findByScopeAndStatus(IntegrationScope scope, IntegrationStatus status);
+    Optional<IntegrationEntity> findByIdAndScopeAndStatus(String id, IntegrationScope scope, IntegrationStatus status);
     Optional<IntegrationEntity> findByIdAndOrganizationId(String id, String organizationId);
     List<IntegrationEntity> findBySourceConnectorIdAndDestinationConnectorId(String sourceConnectorId, String destinationConnectorId);
 }

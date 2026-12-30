@@ -11,6 +11,7 @@ import org.springframework.data.mongodb.core.index.CompoundIndexes;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.util.List;
+import java.time.Instant;
 
 @Data
 @EqualsAndHashCode(callSuper = true)
@@ -32,4 +33,8 @@ public class IntegrationEntity extends BaseModel {
     private String organizationId;
     private String ownerId;
     private List<String> tags;
+
+    /** Server-authored evidence of explicit platform administrator catalog publication. */
+    private Instant systemCatalogApprovedAt;
+    private String systemCatalogApprovedBy;
 }
