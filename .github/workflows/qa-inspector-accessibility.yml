@@ -1,0 +1,43 @@
+name: Inspector accessibility QA
+
+on:
+  push:
+    branches: [dot/p0-studio-accessibility]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inspector-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inspector-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
+      - run: yarn test:unit:run
+      - run: yarn playwright install --with-deps chromium
+      - name: Synthetic inspector browser regression
+        env:
+          E2E_LIVE_BACKEND: "0"
+        run: yarn playwright test --config playwright.inspector.config.ts --reporter=line
+      - name: Failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: inspector-browser-failure
+          path: frontend/test-results/
+          if-no-files-found: warn
+          retention-days: 7
