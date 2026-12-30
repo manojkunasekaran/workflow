@@ -38,6 +38,7 @@ class McpServerContainmentTest {
         var registration = new McpServerAuthConfig().mcpServerAuthFilter();
         var server = factory.getWebServer(context -> {
             registration.onStartup(context);
+            new McpStreamableHttpConfig().mcpMaintenanceServlet().onStartup(context);
             context.addServlet("ordinaryProbe", new HttpServlet() {
                 @Override
                 protected void doGet(HttpServletRequest request, HttpServletResponse response)

@@ -7,7 +7,10 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import com.app.api.config.McpStreamableHttpConfig;
 import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
 
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class McpStreamableServerServiceTest {
 
@@ -20,7 +23,10 @@ class McpStreamableServerServiceTest {
             service.refreshTools();
             service.shutdown();
 
-            assertTrue(context.getBeansOfType(ServletRegistrationBean.class).isEmpty());
+            assertEquals(Set.of("mcpMaintenanceServlet"),
+                    context.getBeansOfType(ServletRegistrationBean.class).keySet());
+            var maintenance = context.getBean("mcpMaintenanceServlet", ServletRegistrationBean.class);
+            assertEquals(Set.of("/mcp", "/mcp/*"), Set.copyOf(maintenance.getUrlMappings()));
             assertTrue(context.getBeansOfType(HttpServletStreamableServerTransportProvider.class).isEmpty());
         }
     }

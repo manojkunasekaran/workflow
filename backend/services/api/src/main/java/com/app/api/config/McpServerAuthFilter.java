@@ -22,6 +22,10 @@ public class McpServerAuthFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
                                     FilterChain filterChain) throws IOException {
+        writeUnavailable(response);
+    }
+
+    static void writeUnavailable(HttpServletResponse response) throws IOException {
         // Do not parse bearer tokens, cookies, request bodies or caller-supplied tenant IDs.
         // The fixed response cannot disclose whether a token, organization or tool exists.
         response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
