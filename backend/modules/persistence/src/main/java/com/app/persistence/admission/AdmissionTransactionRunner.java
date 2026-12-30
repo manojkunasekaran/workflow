@@ -71,6 +71,11 @@ public final class AdmissionTransactionRunner {
             try {
                 session = client.startSession();
                 session.startTransaction(options());
+                stop = stopReason(started);
+                if (stop != null) {
+                    abort(session);
+                    return new Failed<>(stop);
+                }
                 Instant evaluatedAt = clock.instant();
                 T value = work.execute(session, evaluatedAt);
                 boolean uncertain = false;

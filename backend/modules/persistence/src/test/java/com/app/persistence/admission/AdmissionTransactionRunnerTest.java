@@ -118,6 +118,30 @@ class AdmissionTransactionRunnerTest {
     }
 
     @Test
+    void unknownWinsWhenBothLabelsArePresent() {
+        var runner = runner(3, 2);
+        var error = labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
+        error.addLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL);
+        doThrow(error).doNothing().when(first).commitTransaction();
+        assertEquals(new AdmissionTransactionRunner.Committed<>("root", initial), runner.run((session, instant) -> "root"));
+        verify(first, times(2)).commitTransaction();
+        verify(first, never()).abortTransaction();
+        verifyNoInteractions(second);
+    }
+
+    @Test
+    void budgetWhileOpeningTransactionPreventsCallback() {
+        var runner = runner(2, 2);
+        when(first.hasActiveTransaction()).thenReturn(true);
+        doAnswer(invocation -> { nanos.set(Duration.ofSeconds(1).toNanos()); return null; }).when(first).startTransaction(any(TransactionOptions.class));
+        var result = runner.run((session, instant) -> { fail("callback must not run after deadline"); return "root"; });
+        assertEquals(new AdmissionTransactionRunner.Failed<>(AdmissionTransactionRunner.Failure.BUDGET_EXHAUSTED), result);
+        verify(first).abortTransaction();
+        verify(first, never()).commitTransaction();
+        verifyNoInteractions(second);
+    }
+
+    @Test
     void laterTransientLabelCannotUndoUncertainty() {
         var runner = runner(3, 3);
         doThrow(labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL))
@@ -182,6 +206,24 @@ class AdmissionTransactionRunnerTest {
             verify(first, never()).commitTransaction();
         } finally {
             Thread.interrupted(); // avoid leaking interruption to JUnit
+        }
+    }
+
+    @Test
+    void interruptionAfterUnknownRemainsUncertain() {
+        var runner = runner(2, 2);
+        doAnswer(invocation -> {
+            Thread.currentThread().interrupt();
+            throw labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
+        }).when(first).commitTransaction();
+        try {
+            assertInstanceOf(AdmissionTransactionRunner.Uncertain.class, runner.run((session, instant) -> "root"));
+            assertTrue(Thread.currentThread().isInterrupted());
+            verify(first, times(1)).commitTransaction();
+            verify(first, never()).abortTransaction();
+            verifyNoInteractions(second);
+        } finally {
+            Thread.interrupted();
         }
     }
 
