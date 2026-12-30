@@ -1,0 +1,40 @@
+name: QA Mongo replica-set transaction fixture
+
+# Dedicated synthetic QA branch only. Never a production image/deploy gate.
+on:
+  push:
+    branches:
+      - dot/qa-mongo-replica-set
+    paths:
+      - '.github/workflows/qa-mongo-fixture.yml'
+      - 'docker-compose-qa-replica-set.yml'
+      - 'test-fixtures/mongo-replica-set/**'
+
+permissions:
+  contents: read
+
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: wap-qa-rs-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout fixture
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate Compose
+        run: docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml config --quiet
+      - name: Commit and abort through real replica set
+        run: timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml run --rm qa-mongo-transaction-smoke
+      - name: Restart while retaining synthetic fixture volume
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml down
+      - name: Verify existing configuration and repeat transactions
+        run: timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml run --rm qa-mongo-transaction-smoke
+      - name: Bounded synthetic fixture logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml logs --no-color --tail 100
+      - name: Clean only this workflow run's project and volume
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml down --volumes --remove-orphans

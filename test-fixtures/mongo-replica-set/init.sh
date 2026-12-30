@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-uri='mongodb://qa-mongo-rs:27017/admin?directConnection=true&serverSelectionTimeoutMS=1000&connectTimeoutMS=1000'
+uri='mongodb://qa-mongo-rs:27017/admin?directConnection=true&serverSelectionTimeoutMS=1000&connectTimeoutMS=1000&socketTimeoutMS=5000'
 attempt=0
 until mongosh --quiet "$uri" --eval 'quit(db.adminCommand({ping: 1}).ok === 1 ? 0 : 1)' >/dev/null 2>&1; do
     attempt=$((attempt + 1))
