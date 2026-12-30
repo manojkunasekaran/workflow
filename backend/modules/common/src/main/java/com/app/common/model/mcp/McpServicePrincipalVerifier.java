@@ -29,8 +29,8 @@ public final class McpServicePrincipalVerifier {
 
     /**
      * Adapter contract: exact globally unique digest key; at most two matches, including revoked
-     * records. Load credential, owning org and authoritative policy from one consistent current
-     * snapshot; never cache authorization or filter out duplicates. Throw on outage or uncertainty.
+     * records. Load credential, owning org, active delegated service subject and authoritative policy from one consistent current
+     * snapshot, intersect credential, subject and organization-policy scopes; never cache authorization or filter out duplicates. Throw on outage or uncertainty.
      * No lookup by user-supplied organization, token prefix or target workflow.
      */
     @FunctionalInterface
@@ -41,9 +41,9 @@ public final class McpServicePrincipalVerifier {
     public record GrantSnapshot(String digest, String credentialId, String subjectId,
             String credentialOrganizationId, String policyOrganizationId, long credentialRevision,
             long policyRevision, boolean credentialEnabled, boolean revoked, boolean organizationEnabled,
-            boolean inboundEnabled, Instant notBefore, Instant expiresAt, Set<Scope> scopes) {
+            boolean subjectEnabled, boolean inboundEnabled, Instant notBefore, Instant expiresAt, Set<Scope> effectiveScopes) {
         public GrantSnapshot {
-            scopes = scopes == null ? Set.of() : Set.copyOf(scopes);
+            effectiveScopes = effectiveScopes == null ? Set.of() : Set.copyOf(effectiveScopes);
         }
         @Override public String toString() { return "McpGrantSnapshot[redacted]"; }
     }
@@ -69,7 +69,7 @@ public final class McpServicePrincipalVerifier {
             credentialRevision = grant.credentialRevision();
             policyRevision = grant.policyRevision();
             expiresAt = grant.expiresAt();
-            scopes = grant.scopes();
+            scopes = grant.effectiveScopes();
         }
         public String organizationId() { return organizationId; }
         public String credentialId() { return credentialId; }
@@ -107,9 +107,9 @@ public final class McpServicePrincipalVerifier {
                     || !grant.credentialOrganizationId().equals(grant.policyOrganizationId())
                     || grant.credentialRevision() < 1 || grant.policyRevision() < 1
                     || !grant.credentialEnabled() || grant.revoked() || !grant.organizationEnabled()
-                    || !grant.inboundEnabled() || grant.notBefore() == null || grant.expiresAt() == null
+                    || !grant.subjectEnabled() || !grant.inboundEnabled() || grant.notBefore() == null || grant.expiresAt() == null
                     || !grant.notBefore().isBefore(grant.expiresAt()) || now.isBefore(grant.notBefore())
-                    || !now.isBefore(grant.expiresAt()) || !grant.scopes().contains(requiredScope)) {
+                    || !now.isBefore(grant.expiresAt()) || !grant.effectiveScopes().contains(requiredScope)) {
                 return Optional.empty();
             }
             return Optional.of(new Principal(grant));
