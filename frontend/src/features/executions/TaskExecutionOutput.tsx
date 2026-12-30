@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 export function TaskExecutionOutput({ executionData }: { executionData: unknown }) {
     const panelId = useId();
     const [open, setOpen] = useState(true);
-    const [copyState, setCopyState] = useState<'idle' | 'pending' | 'copied' | 'failed'>('idle');
+    const [copyResult, setCopyResult] = useState<{ text: string; status: 'pending' | 'copied' | 'failed' } | null>(null);
 
     if (executionData == null) return null;
 
@@ -16,15 +16,18 @@ export function TaskExecutionOutput({ executionData }: { executionData: unknown 
         text = String(executionData);
     }
 
+    const copyState = copyResult?.text === text ? copyResult.status : 'idle';
+    const copyPending = copyResult?.status === 'pending';
+
     async function copyOutput() {
-        if (copyState === 'pending') return;
-        setCopyState('pending');
+        if (copyPending) return;
+        setCopyResult({ text, status: 'pending' });
         try {
             await navigator.clipboard.writeText(text);
-            setCopyState('copied');
+            setCopyResult({ text, status: 'copied' });
         } catch {
             // Clipboard permissions or availability may vary. Never log output data.
-            setCopyState('failed');
+            setCopyResult({ text, status: 'failed' });
         }
     }
 
@@ -45,7 +48,7 @@ export function TaskExecutionOutput({ executionData }: { executionData: unknown 
             </Button>
             <div id={panelId} hidden={!open} className="space-y-2">
                 <div className="flex flex-wrap items-center justify-end gap-2">
-                    <span role="status" className="text-xs text-foreground">
+                    <span role="status" data-testid="execution-output-status" className="min-w-0 break-words text-xs text-foreground">
                         {copyState === 'copied' ? 'Output copied.' : copyState === 'failed'
                             ? 'Could not copy. Select and copy the output manually.'
                             : copyState === 'pending' ? 'Copying output…' : ''}
@@ -55,7 +58,7 @@ export function TaskExecutionOutput({ executionData }: { executionData: unknown 
                         variant="outline"
                         size="sm"
                         data-testid="execution-output-copy"
-                        aria-disabled={copyState === 'pending'}
+                        aria-disabled={copyPending}
                         onClick={() => void copyOutput()}
                     >
                         <Copy aria-hidden />

@@ -60,6 +60,24 @@ describe('TaskExecutionOutput', () => {
         await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Could not copy.'));
     });
 
+    it('[Edge] a pending request cannot be repeated and a refreshed value does not show stale success', async () => {
+        const user = userEvent.setup();
+        let complete!: () => void;
+        const writeText = vi.fn().mockReturnValue(new Promise<void>((resolve) => { complete = resolve; }));
+        replaceClipboard({ writeText });
+        const { rerender } = render(<TaskExecutionOutput executionData="first" />);
+        const copy = screen.getByRole('button', { name: 'Copy output' });
+        await user.click(copy);
+        expect(copy).toHaveAttribute('aria-disabled', 'true');
+        await user.click(copy);
+        expect(writeText).toHaveBeenCalledTimes(1);
+        rerender(<TaskExecutionOutput executionData="updated" />);
+        complete();
+        await waitFor(() => expect(copy).toHaveAttribute('aria-disabled', 'false'));
+        expect(screen.getByRole('status')).not.toHaveTextContent('Output copied.');
+        expect(screen.getByRole('region')).toHaveTextContent('updated');
+    });
+
     it('[Edge] absent execution output does not render an empty disclosure', () => {
         render(<TaskExecutionOutput executionData={null} />);
         expect(screen.queryByRole('button')).not.toBeInTheDocument();
