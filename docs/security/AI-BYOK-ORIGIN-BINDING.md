@@ -27,8 +27,12 @@ Existing custom proxy, local/anonymous and platform-funded AI calls are intentio
 blocked until a tenant-authorized destination policy and separate non-secret local
 model mode exist. Existing standard provider overrides on the matching HTTPS origin
 remain usable; Azure requires its full stored deployment endpoint, with API version.
-Standard defaults use their actual API endpoints. The UI should explain these
-constraints when the branch is integrated; no client-side check is security authority.
+Standard defaults use their actual API endpoints. The task editor must expose all supported provider connections instead of forwarding
+only its first type filter, omit generic and platform-funded choices, require a
+connection, and explain safe endpoint overrides. No client-side check is security authority.
+Scheduled/background executions do not have a verified human actor in the current
+execution context and therefore require ORG_SHARED connections; do not silently infer
+the workflow owner as that actor.
 Audit existing definitions and migrate connections before enabling in production.
 
 ## Acceptance / residual risk
@@ -36,7 +40,12 @@ Audit existing definitions and migrate connections before enabling in production
 Focused unit tests build real provider HttpRequests with synthetic credentials,
 test URL confusion, HTTPS/port restriction, Azure resource matching, Gemini header,
 and ownership/platform/missing cases. Executor tests reject before adapter/tool
-prefetch. No actual provider calls or real credentials are used. Non-success HTTP status is rejected before response parsing. Separate work
+prefetch. Mocked HTTP transport tests exercise the actual executor, including a
+valid adapter request, altered adapter URI rejection before send, and non-success
+status rejection before parsing (stream body closed on redirect). No actual
+provider calls or real credentials are used. Credential-resolution failures return
+a generic failure before provider work; the existing shared EncryptionService
+exception logging remains separate hardening scope. Non-success HTTP status is rejected before response parsing. Separate work
 remains for generic HTTP/MCP DNS/pinning and
 network egress policy, key rotation, safe provider response storage, token quotas,
 API credential validation/verification endpoints, and live failover/load testing.

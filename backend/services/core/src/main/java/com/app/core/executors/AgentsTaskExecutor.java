@@ -20,7 +20,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -46,7 +45,6 @@ import org.springframework.context.annotation.Lazy;
 
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class AgentsTaskExecutor implements TaskExecutor {
 
     private final CredentialProvider credentialProvider;
@@ -61,10 +59,34 @@ public class AgentsTaskExecutor implements TaskExecutor {
     @Lazy
     private com.app.core.service.WorkflowEngine workflowEngine;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
+    private final HttpClient httpClient;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
+                              ObjectMapper objectMapper, ExecutionEventPublisher eventPublisher,
+                              List<LlmProviderAdapter> adapters, McpToolDiscoveryService mcpToolDiscoveryService,
+                              McpToolInvoker mcpToolInvoker) {
+        this(credentialProvider, variableResolver, objectMapper, eventPublisher, adapters,
+                mcpToolDiscoveryService, mcpToolInvoker, HttpClient.newBuilder()
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .build());
+    }
+
+    // Explicit transport seam for synthetic request/response tests; production constructs its own client.
+    AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
+                       ObjectMapper objectMapper, ExecutionEventPublisher eventPublisher,
+                       List<LlmProviderAdapter> adapters, McpToolDiscoveryService mcpToolDiscoveryService,
+                       McpToolInvoker mcpToolInvoker, HttpClient httpClient) {
+        this.credentialProvider = credentialProvider;
+        this.variableResolver = variableResolver;
+        this.objectMapper = objectMapper;
+        this.eventPublisher = eventPublisher;
+        this.adapters = adapters;
+        this.mcpToolDiscoveryService = mcpToolDiscoveryService;
+        this.mcpToolInvoker = mcpToolInvoker;
+        this.httpClient = httpClient;
+    }
 
     @Override
     public boolean canExecute(TaskType taskType) {
@@ -79,20 +101,29 @@ public class AgentsTaskExecutor implements TaskExecutor {
             throw new IllegalArgumentException("Invalid parameters for AGENTS task");
         }
 
+        if (context == null || context.getOrganizationId() == null || context.getOrganizationId().isBlank()) {
+            return deniedCredential();
+        }
         String providerUrl = resolveString(params.getProviderUrl(), null, context);
         String model = resolveString(params.getModel(), "gpt-3.5-turbo", context);
         String systemPrompt = resolveString(params.getSystemPrompt(), "", context);
         String userPrompt = resolveString(params.getUserPrompt(), "", context);
 
+        IntegrationCredential credential;
+        try {
+            credential = resolveLlmCredential(params.getCredentialId(), context);
+        } catch (RuntimeException ex) {
+            // Repository/decryption failures at the credential boundary must not propagate raw causes.
+            log.warn("AI provider credential resolution failed");
+            return deniedCredential();
+        }
+
         LlmCredentialBinding binding;
         try {
-            IntegrationCredential credential = resolveLlmCredential(params.getCredentialId(), context);
             binding = LlmCredentialBinding.resolve(credential, context.getOrganizationId(),
                     context.getUserId(), providerUrl, model, Boolean.TRUE.equals(params.getStream()));
         } catch (IllegalArgumentException ex) {
-            return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
-                    .errorMessage("An authorized AI provider connection and matching HTTPS endpoint are required")
-                    .build();
+            return deniedCredential();
         }
 
         LlmProviderType providerType = binding.providerType();
@@ -480,6 +511,12 @@ public class AgentsTaskExecutor implements TaskExecutor {
     private String resolveString(String value, String defaultVal, ExecutionContext context) {
         if (value == null || value.isEmpty()) return defaultVal;
         return variableResolver.resolveString(value, context);
+    }
+
+    private static TaskExecutionResult deniedCredential() {
+        return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
+                .errorMessage("An authorized AI provider connection and matching HTTPS endpoint are required")
+                .build();
     }
 
     private IntegrationCredential resolveLlmCredential(String credentialId, ExecutionContext context) {
