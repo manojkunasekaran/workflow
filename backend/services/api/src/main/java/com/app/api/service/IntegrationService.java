@@ -2,16 +2,18 @@ package com.app.api.service;
 
 import com.app.api.dto.AssignUseCaseRequest;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.service.organization.OrganizationAdminAccess;
+import com.app.api.service.auth.PlatformAdminAccess;
+import com.app.common.connector.ConnectorManifest;
+import com.app.persistence.connector.ConnectorRegistry;
 import com.app.api.dto.CreateIntegrationRequest;
 import com.app.api.dto.IntegrationResponse;
 import com.app.api.dto.UpdateIntegrationRequest;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.enums.WorkflowStatus;
-import com.app.persistence.entity.ConnectorManifestEntity;
 import com.app.persistence.entity.IntegrationEntity;
 import com.app.persistence.entity.IntegrationScope;
 import com.app.persistence.entity.IntegrationStatus;
-import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import lombok.RequiredArgsConstructor;
@@ -32,26 +34,31 @@ public class IntegrationService {
 
     private final IntegrationRepository integrationRepository;
     private final OrganizationAccess organizationAccess;
-    private final ConnectorManifestRepository connectorManifestRepository;
+    private final ConnectorRegistry connectorRegistry;
+    private final OrganizationAdminAccess orgAdminAccess;
+    private final PlatformAdminAccess platformAdminAccess;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
     private final WorkflowAuditService workflowAuditService;
 
     @Transactional
     public IntegrationResponse createIntegration(CreateIntegrationRequest request) {
-        // Validate connectors
-        ConnectorManifestEntity source = connectorManifestRepository.findFirstByConnectorId(request.getSourceConnectorId())
-                .orElseThrow(() -> new IllegalArgumentException("Invalid source connector ID"));
-        ConnectorManifestEntity destination = connectorManifestRepository.findFirstByConnectorId(request.getDestinationConnectorId())
-                .orElseThrow(() -> new IllegalArgumentException("Invalid destination connector ID"));
+        orgAdminAccess.requireOrgAdmin();
+        IntegrationScope scope = request.getScope() != null ? request.getScope() : IntegrationScope.USER;
+        if (scope == IntegrationScope.SYSTEM) {
+            platformAdminAccess.requirePlatformAdmin();
+        }
+        String organizationId = organizationAccess.requireOrganizationId();
+        validateConnectors(request.getSourceConnectorId(), request.getDestinationConnectorId(),
+                scope, organizationId);
 
         IntegrationEntity entity = IntegrationEntity.builder()
                 .name(request.getName())
                 .description(request.getDescription())
                 .sourceConnectorId(request.getSourceConnectorId())
                 .destinationConnectorId(request.getDestinationConnectorId())
-                .scope(request.getScope() != null ? request.getScope() : IntegrationScope.USER)
+                .scope(scope)
                 .status(IntegrationStatus.DRAFT)
-                .organizationId(organizationAccess.requireOrganizationId())
+                .organizationId(organizationId)
                 .tags(request.getTags())
                 .build();
 
@@ -60,7 +67,11 @@ public class IntegrationService {
     }
 
     public IntegrationResponse getIntegration(String id) {
-        IntegrationEntity entity = requireIntegrationInOrganization(id);
+        String organizationId = organizationAccess.requireOrganizationId();
+        IntegrationEntity entity = integrationRepository.findByIdAndOrganizationId(id, organizationId)
+                .or(() -> integrationRepository.findByIdAndScopeAndStatus(id, IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED)
+                        .filter(this::hasPublicConnectors))
+                .orElseThrow(() -> new ResourceNotFoundException("Integration", id));
         return toResponse(entity);
     }
 
@@ -74,7 +85,7 @@ public class IntegrationService {
         List<IntegrationEntity> combined = new ArrayList<>();
 
         for (IntegrationEntity entity : systemPublished) {
-            if (seen.add(entity.getId())) {
+            if (hasPublicConnectors(entity) && seen.add(entity.getId())) {
                 combined.add(entity);
             }
         }
@@ -89,7 +100,7 @@ public class IntegrationService {
 
     @Transactional
     public IntegrationResponse updateIntegration(String id, UpdateIntegrationRequest request) {
-        IntegrationEntity entity = requireIntegrationInOrganization(id);
+        IntegrationEntity entity = requireWritableIntegration(id);
 
         if (request.getName() != null) {
             entity.setName(request.getName());
@@ -107,24 +118,26 @@ public class IntegrationService {
 
     @Transactional
     public void publishIntegration(String id) {
-        IntegrationEntity entity = requireIntegrationInOrganization(id);
+        IntegrationEntity entity = requireWritableIntegration(id);
         if (entity.getStatus() != IntegrationStatus.DRAFT) {
             throw new IllegalArgumentException("Only DRAFT integrations can be published");
         }
+        validateConnectors(entity.getSourceConnectorId(), entity.getDestinationConnectorId(),
+                entity.getScope(), organizationAccess.requireOrganizationId());
         entity.setStatus(IntegrationStatus.PUBLISHED);
         integrationRepository.save(entity);
     }
 
     @Transactional
     public void deprecateIntegration(String id) {
-        IntegrationEntity entity = requireIntegrationInOrganization(id);
+        IntegrationEntity entity = requireWritableIntegration(id);
         entity.setStatus(IntegrationStatus.DEPRECATED);
         integrationRepository.save(entity);
     }
 
     @Transactional
     public void deleteIntegration(String id) {
-        IntegrationEntity entity = requireIntegrationInOrganization(id);
+        IntegrationEntity entity = requireWritableIntegration(id);
         if (entity.getStatus() == IntegrationStatus.PUBLISHED || entity.getStatus() == IntegrationStatus.DEPRECATED) {
             throw new IllegalArgumentException("Only DRAFT integrations can be deleted");
         }
@@ -147,7 +160,7 @@ public class IntegrationService {
 
     @Transactional
     public IntegrationResponse assignUseCase(String integrationId, AssignUseCaseRequest request) {
-        IntegrationEntity integration = requireIntegrationInOrganization(integrationId);
+        IntegrationEntity integration = requireWritableIntegration(integrationId);
 
         WorkflowDefinition workflow = workflowDefinitionRepository.findByIdAndOrganizationId(
                         request.getWorkflowId(), organizationAccess.requireOrganizationId())
@@ -176,7 +189,7 @@ public class IntegrationService {
 
     @Transactional
     public void removeUseCase(String integrationId, String workflowId) {
-        requireIntegrationInOrganization(integrationId);
+        requireWritableIntegration(integrationId);
 
         WorkflowDefinition workflow = workflowDefinitionRepository.findByIdAndOrganizationId(
                         workflowId, organizationAccess.requireOrganizationId())
@@ -224,14 +237,40 @@ public class IntegrationService {
         return copy;
     }
 
-    private IntegrationEntity requireIntegrationInOrganization(String id) {
-        return integrationRepository.findByIdAndOrganizationId(id, organizationAccess.requireOrganizationId())
+    private IntegrationEntity requireWritableIntegration(String id) {
+        orgAdminAccess.requireOrgAdmin();
+        IntegrationEntity entity = integrationRepository.findByIdAndOrganizationId(id, organizationAccess.requireOrganizationId())
                 .orElseThrow(() -> new ResourceNotFoundException("Integration", id));
+        if (entity.getScope() == IntegrationScope.SYSTEM) {
+            platformAdminAccess.requirePlatformAdmin();
+        }
+        return entity;
+    }
+
+    private boolean hasPublicConnectors(IntegrationEntity entity) {
+        // Historical SYSTEM rows could be created with tenant-private connector IDs. Do not
+        // disclose those records globally until an administrator has repaired their references.
+        return entity.getSourceConnectorId() != null && entity.getDestinationConnectorId() != null
+                && connectorRegistry.findById(entity.getSourceConnectorId(), null).isPresent()
+                && connectorRegistry.findById(entity.getDestinationConnectorId(), null).isPresent();
+    }
+
+    private void validateConnectors(String sourceId, String destinationId, IntegrationScope scope, String organizationId) {
+        // Global integrations must not depend on tenant-private (or shadowing) connectors.
+        String connectorOrgId = scope == IntegrationScope.SYSTEM ? null : organizationId;
+        connectorRegistry.findById(sourceId, connectorOrgId)
+                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", sourceId));
+        connectorRegistry.findById(destinationId, connectorOrgId)
+                .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", destinationId));
     }
 
     private IntegrationResponse toResponse(IntegrationEntity entity) {
-        ConnectorManifestEntity source = connectorManifestRepository.findFirstByConnectorId(entity.getSourceConnectorId()).orElse(null);
-        ConnectorManifestEntity destination = connectorManifestRepository.findFirstByConnectorId(entity.getDestinationConnectorId()).orElse(null);
+        String organizationId = organizationAccess.requireOrganizationId();
+        String connectorOrgId = entity.getScope() == IntegrationScope.SYSTEM ? null : organizationId;
+        ConnectorManifest source = entity.getSourceConnectorId() == null ? null :
+                connectorRegistry.findById(entity.getSourceConnectorId(), connectorOrgId).orElse(null);
+        ConnectorManifest destination = entity.getDestinationConnectorId() == null ? null :
+                connectorRegistry.findById(entity.getDestinationConnectorId(), connectorOrgId).orElse(null);
 
         List<WorkflowDefinition> workflows = workflowDefinitionRepository.findByIntegrationIdAndOrganizationId(
                 entity.getId(), organizationAccess.requireOrganizationId());

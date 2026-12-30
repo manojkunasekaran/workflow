@@ -1,6 +1,20 @@
 package com.app.api.service;
 
 import com.app.api.dto.AssignUseCaseRequest;
+import com.app.api.dto.CreateIntegrationRequest;
+import com.app.api.dto.UpdateIntegrationRequest;
+import com.app.api.context.AuthContext;
+import com.app.api.context.OrganizationContext;
+import com.app.api.service.auth.PlatformAdminAccess;
+import com.app.api.service.organization.OrganizationAdminAccess;
+import com.app.common.auth.OrganizationRole;
+import com.app.common.entity.OrganizationMembership;
+import com.app.common.connector.ConnectorManifest;
+import com.app.common.exception.AccessDeniedException;
+import com.app.persistence.connector.ConnectorRegistry;
+import com.app.persistence.repository.OrganizationMembershipRepository;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
 import com.app.api.dto.IntegrationResponse;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.entity.WorkflowDefinition;
@@ -9,7 +23,6 @@ import com.app.common.exception.ResourceNotFoundException;
 import com.app.persistence.entity.IntegrationEntity;
 import com.app.persistence.entity.IntegrationScope;
 import com.app.persistence.entity.IntegrationStatus;
-import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,23 +54,161 @@ class IntegrationServiceTest {
     @Mock
     private OrganizationAccess organizationAccess;
     @Mock
-    private ConnectorManifestRepository connectorManifestRepository;
+    private ConnectorRegistry connectorRegistry;
+    @Mock
+    private OrganizationMembershipRepository membershipRepository;
     @Mock
     private WorkflowDefinitionRepository workflowDefinitionRepository;
     @Mock
     private WorkflowAuditService workflowAuditService;
 
     private IntegrationService service;
+    private final ObjectId actorId = new ObjectId();
 
     @BeforeEach
     void setUp() {
         lenient().when(organizationAccess.requireOrganizationId()).thenReturn(ORG_ID);
+        AuthContext.set(actorId, "session", true);
+        OrganizationContext.setOrganizationId(ORG_ID);
         service = new IntegrationService(
                 integrationRepository,
                 organizationAccess,
-                connectorManifestRepository,
+                connectorRegistry,
+                new OrganizationAdminAccess(membershipRepository),
+                new PlatformAdminAccess(),
                 workflowDefinitionRepository,
                 workflowAuditService);
+    }
+
+    @AfterEach
+    void clearContext() {
+        AuthContext.clear();
+        OrganizationContext.clear();
+    }
+
+    private void asOrgRole(OrganizationRole role) {
+        AuthContext.set(actorId, "session", false);
+        OrganizationMembership membership = new OrganizationMembership();
+        membership.setRole(role);
+        when(membershipRepository.findByUserIdAndOrganizationId(actorId, ORG_ID))
+                .thenReturn(Optional.of(membership));
+    }
+
+    private CreateIntegrationRequest createRequest(IntegrationScope scope) {
+        return CreateIntegrationRequest.builder().name("Sync").sourceConnectorId("source")
+                .destinationConnectorId("destination").scope(scope).build();
+    }
+
+    @Test
+    void memberCannotMutateAnyIntegration() {
+        asOrgRole(OrganizationRole.MEMBER);
+        assertThrows(AccessDeniedException.class, () -> service.createIntegration(createRequest(IntegrationScope.USER)));
+        assertThrows(AccessDeniedException.class, () -> service.updateIntegration("id", new UpdateIntegrationRequest()));
+        assertThrows(AccessDeniedException.class, () -> service.publishIntegration("id"));
+        assertThrows(AccessDeniedException.class, () -> service.deprecateIntegration("id"));
+        assertThrows(AccessDeniedException.class, () -> service.deleteIntegration("id"));
+        assertThrows(AccessDeniedException.class, () -> service.assignUseCase("id", new AssignUseCaseRequest()));
+        assertThrows(AccessDeniedException.class, () -> service.removeUseCase("id", "wf"));
+        verifyNoInteractions(integrationRepository, connectorRegistry, workflowDefinitionRepository, workflowAuditService);
+    }
+
+    @Test
+    void orgAdminCanCreateUserIntegrationUsingScopedConnectorLookup() {
+        asOrgRole(OrganizationRole.ORGANIZATION_ADMIN);
+        ConnectorManifest source = new ConnectorManifest();
+        source.setDisplayName("Tenant source");
+        when(connectorRegistry.findById("source", ORG_ID)).thenReturn(Optional.of(source));
+        when(connectorRegistry.findById("destination", ORG_ID)).thenReturn(Optional.of(new ConnectorManifest()));
+        when(integrationRepository.save(any())).thenAnswer(inv -> {
+            IntegrationEntity saved = inv.getArgument(0);
+            saved.setId("int");
+            return saved;
+        });
+
+        IntegrationResponse result = service.createIntegration(createRequest(IntegrationScope.USER));
+
+        assertThat(result.getOrganizationId()).isEqualTo(ORG_ID);
+        assertThat(result.getSourceConnectorName()).isEqualTo("Tenant source");
+        assertThat(result.getScope()).isEqualTo(IntegrationScope.USER);
+    }
+
+    @Test
+    void orgAdminCannotCreateSystemOrMutateLegacySystemIntegration() {
+        asOrgRole(OrganizationRole.ORGANIZATION_ADMIN);
+        assertThrows(AccessDeniedException.class, () -> service.createIntegration(createRequest(IntegrationScope.SYSTEM)));
+        IntegrationEntity legacy = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
+                .organizationId(ORG_ID).status(IntegrationStatus.DRAFT).build();
+        when(integrationRepository.findByIdAndOrganizationId("system", ORG_ID)).thenReturn(Optional.of(legacy));
+        assertThrows(AccessDeniedException.class, () -> service.updateIntegration("system", new UpdateIntegrationRequest()));
+        assertThrows(AccessDeniedException.class, () -> service.publishIntegration("system"));
+        assertThrows(AccessDeniedException.class, () -> service.deprecateIntegration("system"));
+        assertThrows(AccessDeniedException.class, () -> service.deleteIntegration("system"));
+        assertThrows(AccessDeniedException.class, () -> service.assignUseCase("system", new AssignUseCaseRequest()));
+        assertThrows(AccessDeniedException.class, () -> service.removeUseCase("system", "wf"));
+        verify(integrationRepository, never()).save(any());
+        verifyNoInteractions(connectorRegistry, workflowDefinitionRepository, workflowAuditService);
+    }
+
+    @Test
+    void rejectsForeignConnectorBeforeWritingIntegration() {
+        asOrgRole(OrganizationRole.ORGANIZATION_ADMIN);
+        when(connectorRegistry.findById("source", ORG_ID)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> service.createIntegration(createRequest(IntegrationScope.USER)));
+        verifyNoInteractions(integrationRepository, workflowAuditService);
+    }
+
+    @Test
+    void platformAdminCanCreateSystemIntegrationWithSystemConnectorsOnly() {
+        when(connectorRegistry.findById("source", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        when(connectorRegistry.findById("destination", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        when(integrationRepository.save(any())).thenAnswer(inv -> {
+            IntegrationEntity saved = inv.getArgument(0);
+            saved.setId("int");
+            return saved;
+        });
+        assertThat(service.createIntegration(createRequest(IntegrationScope.SYSTEM)).getScope())
+                .isEqualTo(IntegrationScope.SYSTEM);
+        verify(connectorRegistry, never()).findById("source", ORG_ID);
+    }
+
+    @Test
+    void platformAdminCannotCreateSystemIntegrationUsingTenantOnlyConnector() {
+        when(connectorRegistry.findById("source", null)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> service.createIntegration(createRequest(IntegrationScope.SYSTEM)));
+        verifyNoInteractions(integrationRepository);
+    }
+
+    @Test
+    void publishedSystemIntegrationCanBeReadButNotModifiedByOtherOrganization() {
+        asOrgRole(OrganizationRole.ORGANIZATION_ADMIN);
+        IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
+                .organizationId("org-b").status(IntegrationStatus.PUBLISHED)
+                .sourceConnectorId("source").destinationConnectorId("destination").build();
+        when(connectorRegistry.findById("source", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        when(connectorRegistry.findById("destination", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        entity.setId("sys");
+        when(integrationRepository.findByIdAndOrganizationId("sys", ORG_ID)).thenReturn(Optional.empty());
+        when(integrationRepository.findByIdAndScopeAndStatus("sys", IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
+                .thenReturn(Optional.of(entity));
+        assertThat(service.getIntegration("sys").getId()).isEqualTo("sys");
+        assertThrows(ResourceNotFoundException.class, () -> service.deprecateIntegration("sys"));
+        verify(integrationRepository, never()).save(any());
+    }
+
+    @Test
+    void legacyPublishedSystemIntegrationWithPrivateConnectorIsNotDisclosedToOtherOrg() {
+        IntegrationEntity entity = IntegrationEntity.builder().scope(IntegrationScope.SYSTEM)
+                .organizationId("org-b").status(IntegrationStatus.PUBLISHED)
+                .sourceConnectorId("foreign-source").destinationConnectorId("destination").build();
+        entity.setId("legacy");
+        when(integrationRepository.findByIdAndOrganizationId("legacy", ORG_ID)).thenReturn(Optional.empty());
+        when(integrationRepository.findByIdAndScopeAndStatus("legacy", IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
+                .thenReturn(Optional.of(entity));
+        when(integrationRepository.findByScopeAndStatus(IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
+                .thenReturn(List.of(entity));
+        when(connectorRegistry.findById("foreign-source", null)).thenReturn(Optional.empty());
+        assertThrows(ResourceNotFoundException.class, () -> service.getIntegration("legacy"));
+        assertThat(service.listIntegrations()).isEmpty();
     }
 
     @Test
@@ -100,7 +251,10 @@ class IntegrationServiceTest {
                 .organizationId(null)
                 .scope(IntegrationScope.SYSTEM)
                 .status(IntegrationStatus.PUBLISHED)
+                .sourceConnectorId("source").destinationConnectorId("destination")
                 .build();
+        when(connectorRegistry.findById("source", null)).thenReturn(Optional.of(new ConnectorManifest()));
+        when(connectorRegistry.findById("destination", null)).thenReturn(Optional.of(new ConnectorManifest()));
         sysEntity.setId("sys-int");
         when(integrationRepository.findByScopeAndStatus(IntegrationScope.SYSTEM, IntegrationStatus.PUBLISHED))
                 .thenReturn(List.of(sysEntity));
