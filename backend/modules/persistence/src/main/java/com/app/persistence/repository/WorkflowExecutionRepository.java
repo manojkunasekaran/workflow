@@ -15,6 +15,8 @@ import java.util.Optional;
 @Repository
 public interface WorkflowExecutionRepository extends MongoRepository<WorkflowExecution, String> {
 
+    Optional<WorkflowExecution> findByIdAndOrganizationId(String id, String organizationId);
+
     long countByWorkflowDefinitionIdInAndTargetTaskIdIsNull(Collection<String> workflowDefinitionIds);
 
     long countByWorkflowDefinitionIdInAndTargetTaskIdIsNullAndStatus(

@@ -136,6 +136,34 @@ class WorkflowSecurityIsolationE2E extends E2eTestBase {
     }
 
     @Test
+    @DisplayName("Execution detail, task reads and SSE reject foreign and anonymous sessions")
+    void executionReadAndStreamEnforceTenantBoundary() {
+        signInAsOrgAdmin(client);
+        String wfId = createWorkflow(client, manualWorkflowPayload(
+                "WF-ExecutionAccess", List.of(dataTransformTask("t1", "value"))));
+        E2eResponse run = client.post("/rest/executions/" + wfId + "?executionType=SYNC", Map.of());
+        assertEquals(200, run.status());
+        String path = "/rest/executions/" + run.str("id");
+
+        assertEquals(200, client.get(path).status());
+        assertEquals(200, client.get(path + "/tasks").status());
+
+        E2eApiClient orgB = client.newSession();
+        signInAsPlatformAdmin(orgB);
+        createIsolatedOrgAndSwitch(orgB, "Org B Execution Isolation");
+        assertEquals(404, orgB.get(path).status());
+        assertEquals(404, orgB.get(path + "/tasks").status());
+        assertEquals(404, orgB.raw("GET", path + "/stream", null,
+                Map.of("Accept", "text/event-stream"), Map.of(), true).status());
+        assertEquals(404, orgB.raw("GET", "/rest/executions/nonexistent/stream", null,
+                Map.of("Accept", "text/event-stream"), Map.of(), true).status());
+
+        E2eApiClient anonymous = client.newSession();
+        assertEquals(401, anonymous.raw("GET", path + "/stream", null,
+                Map.of("Accept", "text/event-stream"), Map.of(), false).status());
+    }
+
+    @Test
     @DisplayName("F9 Tier2: Unauthenticated requests to all workflow, versioning, and audit endpoints return 401")
     void f9_tier2_unauthenticatedRequestsToAllEndpointsReturn401() {
         E2eApiClient anon = client.newSession();
