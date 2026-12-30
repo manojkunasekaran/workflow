@@ -22,6 +22,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -33,6 +34,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -268,4 +270,100 @@ class ConnectorTaskExecutorTest {
 
         verify(scriptEvaluationService, times(1)).executeScript(eq("return { mapped: inputs.channel };"), anyMap());
     }
+
+    @Test
+    void execute_customApiKeyHeaderAndKnownEchoAreExcludedFromPersistedData() throws Exception {
+        manifest.setAuthType(ConnectorAuthType.API_KEY);
+        manifest.setAuthHeaderName("X-Vendor-Access");
+        credential.setCredentials(Map.of("apiKey", "synthetic-vendor-key"));
+        manifest.setBaseUrl("https://example.com/private-path?query-secret=");
+        when(connectorRegistry.findById("slack")).thenReturn(Optional.of(manifest));
+        when(credentialProvider.resolveCredential(eq("cred-1"), eq("slack"), any())).thenReturn(Optional.of(credential));
+        when(variableResolver.resolveValue(any(), any(ExecutionContext.class))).thenAnswer(inv -> inv.getArgument(0));
+        HttpHeaders responseHeaders = new HttpHeaders();
+        responseHeaders.add("X-VENDOR-ACCESS", "synthetic-vendor-key");
+        responseHeaders.add("Content-Type", "application/json");
+        responseHeaders.add("Set-Cookie", "session=response-session; Secure");
+        responseHeaders.add("Link", "page=2");
+        when(restTemplate.exchange(anyString(), eq(HttpMethod.POST), any(HttpEntity.class), eq(String.class)))
+                .thenReturn(new ResponseEntity<>("{\"echo\":true}", responseHeaders, HttpStatus.OK));
+        when(objectMapper.readValue(eq("{\"echo\":true}"), any(TypeReference.class)))
+                .thenReturn(Map.of("ok", true, "nested", List.of(Map.of("echo", "synthetic-vendor-key", "other", "response-session"))));
+
+        TaskExecutionResult result = executor.execute(task, execution, context);
+        ArgumentCaptor<HttpEntity> request = ArgumentCaptor.forClass(HttpEntity.class);
+        verify(restTemplate).exchange(eq("https://example.com/private-path?query-secret=/chat.postMessage"),
+                eq(HttpMethod.POST), request.capture(), eq(String.class));
+        assertThat(request.getValue().getHeaders().getFirst("X-Vendor-Access")).isEqualTo("synthetic-vendor-key");
+        assertThat(request.getValue().getBody()).isEqualTo(Map.of("channel", "C123", "text", "Hello"));
+        ConnectorTaskExecutionData data = (ConnectorTaskExecutionData) result.getExecutionData();
+        assertThat(data.getRequest().getUrl()).isEqualTo("https://example.com");
+        assertThat(data.getRequest().getBody()).isNull();
+        assertThat(data.getRequest().getHeaders()).isEmpty();
+        assertThat(data.getResponse().getHeaders()).containsExactlyEntriesOf(Map.of("Content-Type", "application/json"));
+        assertThat(data.getResponse().getBody()).isEqualTo(Map.of("ok", true,
+                "nested", List.of(Map.of("echo", "[REDACTED]", "other", "[REDACTED]"))));
+        assertThat(result.getOutput().toString()).doesNotContain("synthetic-vendor-key", "response-session", "X-VENDOR-ACCESS", "Set-Cookie");
+        @SuppressWarnings("unchecked") Map<String, String> headers = (Map<String, String>) result.getOutput().get("headers");
+        assertThat(headers).containsEntry("Link", "page=2");
+    }
+
+    @Test
+    void execute_transportFailureDoesNotExposeRawRequestUrl() {
+        when(connectorRegistry.findById("slack")).thenReturn(Optional.of(manifest));
+        when(credentialProvider.resolveCredential(eq("cred-1"), eq("slack"), any())).thenReturn(Optional.of(credential));
+        when(variableResolver.resolveValue(any(), any(ExecutionContext.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(restTemplate.exchange(anyString(), eq(HttpMethod.POST), any(HttpEntity.class), eq(String.class)))
+                .thenThrow(new ResourceAccessException("https://example.com?secret=xoxb-123"));
+
+        TaskExecutionResult result = executor.execute(task, execution, context);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).isEqualTo("Connector request failed: transport error");
+    }
+
+
+    @Test
+    void execute_credentialInJsonFieldFailsWithoutPartialWorkflowResult() throws Exception {
+        manifest.setAuthType(ConnectorAuthType.API_KEY);
+        manifest.setAuthHeaderName("X-Vendor-Access");
+        credential.setCredentials(Map.of("apiKey", "synthetic-vendor-key"));
+        when(connectorRegistry.findById("slack")).thenReturn(Optional.of(manifest));
+        when(credentialProvider.resolveCredential(eq("cred-1"), eq("slack"), any())).thenReturn(Optional.of(credential));
+        when(variableResolver.resolveValue(any(), any(ExecutionContext.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(restTemplate.exchange(anyString(), eq(HttpMethod.POST), any(HttpEntity.class), eq(String.class)))
+                .thenReturn(ResponseEntity.ok("{\"field\":true}"));
+        when(objectMapper.readValue(eq("{\"field\":true}"), any(TypeReference.class)))
+                .thenReturn(Map.of("synthetic-vendor-key", "first", "ordinary", "second"));
+
+        TaskExecutionResult result = executor.execute(task, execution, context);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).isEqualTo("Response withheld to protect credential material");
+        assertThat(((ConnectorTaskExecutionData) result.getExecutionData()).getResponse().getBody()).isNull();
+        assertThat(result.getOutput()).isEmpty();
+    }
+
+
+    @Test
+    void execute_oauthPublicClientIdRemainsUsableWhileActualSecretsAreMasked() throws Exception {
+        manifest.setAuthType(ConnectorAuthType.OAUTH2);
+        credential.setCredentials(Map.of("access_token", "synthetic-access-token", "refresh_token", "synthetic-refresh-token",
+                "client_secret", "synthetic-client-secret", "client_id", "public-client-id"));
+        when(connectorRegistry.findById("slack")).thenReturn(Optional.of(manifest));
+        when(credentialProvider.resolveCredential(eq("cred-1"), eq("slack"), any())).thenReturn(Optional.of(credential));
+        when(variableResolver.resolveValue(any(), any(ExecutionContext.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(restTemplate.exchange(anyString(), eq(HttpMethod.POST), any(HttpEntity.class), eq(String.class)))
+                .thenReturn(ResponseEntity.ok("{\"echo\":true}"));
+        when(objectMapper.readValue(eq("{\"echo\":true}"), any(TypeReference.class)))
+                .thenReturn(Map.of("clientId", "public-client-id", "echo", List.of(
+                        "synthetic-access-token", "synthetic-refresh-token", "synthetic-client-secret")));
+
+        TaskExecutionResult result = executor.execute(task, execution, context);
+        ArgumentCaptor<HttpEntity> request = ArgumentCaptor.forClass(HttpEntity.class);
+        verify(restTemplate).exchange(anyString(), eq(HttpMethod.POST), request.capture(), eq(String.class));
+        assertThat(request.getValue().getHeaders().getFirst("Authorization")).isEqualTo("Bearer synthetic-access-token");
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.COMPLETED);
+        assertThat(result.getOutput().get("body")).isEqualTo(Map.of("clientId", "public-client-id", "echo",
+                List.of("[REDACTED]", "[REDACTED]", "[REDACTED]")));
+    }
+
 }
