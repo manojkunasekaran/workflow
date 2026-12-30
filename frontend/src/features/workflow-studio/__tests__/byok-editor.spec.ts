@@ -16,7 +16,7 @@ async function openEditor(page: Page, credentialId?: string) {
   // Register the deny fallback first. Later explicit fixtures take precedence.
   await page.route('**/*', route => {
     const url = new URL(route.request().url());
-    if (url.origin !== 'http://localhost:5187' || url.pathname.startsWith('/rest/')) {
+    if (url.origin !== 'http://localhost:5187' || url.pathname === '/rest' || url.pathname.startsWith('/rest/')) {
       return route.abort('blockedbyclient');
     }
     return route.continue();
@@ -47,7 +47,11 @@ test('lists only eligible providers and supports keyboard selection', async ({ p
   for (const provider of providers) {
     await expect(page.getByRole('option', { name: provider + ' (Personal)', exact: true })).toBeVisible();
   }
+  // Radix positions the portal and transfers focus asynchronously; wait for
+  // observable keyboard focus, not a timer or merely the options being visible.
+  await expect(page.getByRole('option', { name: 'openai (Personal)', exact: true })).toBeFocused();
   await page.keyboard.press('End');
+  await expect(page.getByRole('option', { name: 'mistral (Personal)', exact: true })).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(select).toHaveText(/^mistral\s*\(Personal\)$/);
   await expect(select).toBeFocused();
