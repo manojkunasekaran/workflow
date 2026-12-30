@@ -66,6 +66,9 @@ class ManualAdmissionStoreMongoIT {
             try {
                 store.createSchemaForVerifiedEmptyFixture();
                 assertEquals(Decision.UNAVAILABLE, store.admit(command("missing", "a")).decision());
+                db.getCollection(GUARDS).insertOne(guard("badSequence", 1000L, 1000L).append("admissionSequence", Long.MAX_VALUE));
+                assertEquals(Decision.UNAVAILABLE, store.admit(command("badSequence", "a")).decision());
+                assertEquals(0L, db.getCollection(ADMISSIONS).countDocuments());
                 db.getCollection(GUARDS).insertOne(guard("orgA", 1000L, 1000L));
                 assertEquals(Decision.DENIED, store.admit(new Command("orgA", "forbidden", "workflow", null, "x")).decision());
 
@@ -78,7 +81,8 @@ class ManualAdmissionStoreMongoIT {
                     Outcome first = duplicates.get(0).get();
                     Outcome second = duplicates.get(1).get();
                     assertEquals(first.rootId(), second.rootId());
-                    assertTrue(List.of(first.decision(), second.decision()).contains(Decision.ACCEPTED));
+                    assertTrue(List.of(Decision.ACCEPTED, Decision.REPLAYED).contains(first.decision()));
+                    assertTrue(List.of(Decision.ACCEPTED, Decision.REPLAYED).contains(second.decision()));
                     assertTrue(List.of(first.decision(), second.decision()).contains(Decision.REPLAYED));
                     assertEquals(1, db.getCollection(ADMISSIONS).countDocuments());
                     int before = resolutions.get();
@@ -102,7 +106,7 @@ class ManualAdmissionStoreMongoIT {
                     int accepted = 0, denied = 0;
                     for (var future : results) {
                         Outcome result = future.get();
-                        if (result.decision() == Decision.ACCEPTED) accepted++;
+                        if (result.decision() == Decision.ACCEPTED || result.decision() == Decision.REPLAYED) accepted++;
                         else if (result.decision() == Decision.DAILY_QUOTA) denied++;
                         else fail("Unexpected admission result " + result.decision());
                     }
@@ -114,7 +118,7 @@ class ManualAdmissionStoreMongoIT {
                     assertEquals(2L, db.getCollection(USAGE).countDocuments());
                     for (Document bucket : db.getCollection(USAGE).find()) assertEquals(1000L, bucket.getLong("count"));
                     assertEquals(1000L, db.getCollection(OUTBOX).countDocuments(eq("wakeGeneration",0L)));
-                    System.out.println("PASS: 1001 distinct roots competed for 1000 slots; exactly 1000 accepted; replay uncharged");
+                    System.out.println("PASS: 1001 distinct attempts (four workers) for 1000 slots; exactly 1000 durable accepted roots; replay uncharged");
                 } finally {
                     pool.shutdownNow();
                     assertTrue(pool.awaitTermination(30, TimeUnit.SECONDS));

@@ -134,6 +134,9 @@ public final class ManualAdmissionStore {
         if (guard.containsKey("stagedTransition") || guard.containsKey("pendingEntitlement"))
             return outcome(Decision.UNAVAILABLE);
         long revision = guard.getLong("revision");
+        Long sequence = guard.getLong("admissionSequence");
+        if (sequence == null || sequence < 0 || sequence == Long.MAX_VALUE)
+            return outcome(Decision.UNAVAILABLE);
         var policy = new ExecutionQuotaPolicy(revision, ZoneId.of(guard.getString("zone")),
                 new ExecutionQuotaPolicy.Limits(guard.getLong("daily"), guard.getLong("monthly")),
                 new ExecutionQuotaPolicy.Limits(guard.getLong("testDaily"), guard.getLong("testMonthly")));
@@ -148,7 +151,7 @@ public final class ManualAdmissionStore {
 
         // Every authorized policy writer MUST update this same guard under CAS; no mixed writer enablement.
         if (collection(GUARDS).updateOne(session, and(eq("_id", org), eq("revision", revision),
-                eq("state", "ACTIVE")), inc("admissionSequence", 1L)).getModifiedCount() != 1)
+                eq("state", "ACTIVE"), eq("admissionSequence", sequence)), inc("admissionSequence", 1L)).getModifiedCount() != 1)
             throw new IllegalStateException("Guard changed");
         increment(session, daily, dailyCount);
         increment(session, monthly, monthlyCount);
@@ -185,12 +188,12 @@ public final class ManualAdmissionStore {
                 .append("workflowId", command.workflowId()).append("workflowVersion", pin.version())
                 .append("rootRunId", root).append("wakeGeneration", 0L).append("outcome", "ACCEPTED")
                 .append("policyVersion", revision).append("occurredAt", time).append("recordedAt", time));
-        collection(DELIVERY).insertOne(session, new Document("_id", event)
+        collection(DELIVERY).insertOne(session, new Document("_id", event).append("schemaVersion", 1)
                 .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
                 .append("eventId", event).append("sinkId", "CANONICAL_PROJECTION")
                 .append("status", "PENDING").append("dueAt", time).append("attempts", 0L)
                 .append("publisherFence", 0L));
-        collection(OUTBOX).insertOne(session, new Document("_id", root + ":0")
+        collection(OUTBOX).insertOne(session, new Document("_id", root + ":0").append("schemaVersion", 1)
                 .append("executionId", root).append("organizationId", org).append("wakeGeneration", 0L)
                 .append("status", "PENDING").append("dueAt", time).append("attempts", 0L)
                 .append("publisherFence", 0L));
