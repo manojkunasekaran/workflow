@@ -54,3 +54,12 @@ API credential validation/verification endpoints, and live failover/load testing
 TLS server verification and strict origin are necessary but not a complete SSRF or
 data-leakage solution. This candidate does not enable new deployment configuration,
 modify public API schemas or change credentials for any other connector.
+
+The provider directory is keyboard-operable. A stale saved selection must be
+replaced before running the task, but the draft value is not removed automatically.
+Run the standalone synthetic UI gate with
+`yarn playwright test --config playwright.byok.config.ts` (install the pinned
+Chromium browser first). It runs a separate loopback-only Vite server, denies
+unmatched REST and external browser requests, and checks provider options,
+keyboard selection and directory navigation, and required/migration feedback.
+It does not contact the backend or any provider.

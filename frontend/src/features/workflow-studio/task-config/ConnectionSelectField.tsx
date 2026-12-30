@@ -112,6 +112,7 @@ export function ConnectionSelectField({
     };
 
     const handleSave = async (cred: IntegrationCredential) => {
+        if (activeLoader.current !== reloadCredentials) return;
         if (aiByok && (!matchesTypes(cred) ||
             (cred.credentialScope !== 'PERSONAL' && cred.credentialScope !== 'ORG_SHARED'))) {
             setSelectionError(true);
@@ -183,7 +184,7 @@ export function ConnectionSelectField({
                 </Select>
                 <div id={id ? `${id}-connection-message` : undefined} aria-live="polite">
                 {loadError && <div className="flex items-center gap-2"><p className="text-xs text-destructive">Unable to load connections.</p><Button type="button" variant="ghost" size="sm" onClick={() => void reloadCredentials()}>Retry</Button></div>}
-                {unavailable && <p className="text-xs text-destructive">Saved connection is unavailable or incompatible. Select an eligible AI provider connection to migrate it; the saved value has not been removed.</p>}
+                {unavailable && <p className="text-xs text-destructive">Saved connection is unavailable or incompatible. Replace it with an eligible AI provider connection before running this task; the saved draft value has not been removed.</p>}
                 {selectionError && <p className="text-xs text-destructive">The new connection is not eligible for this field. Select an available connection instead.</p>}
                 {hasError && (
                     <p className="text-xs text-destructive flex items-center">
