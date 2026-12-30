@@ -18,6 +18,7 @@ interface ConnectorConnectionPanelProps {
     onSave: (cred: IntegrationCredential) => Promise<void>;
     onOAuthSuccess?: (result: { credentialId?: string }) => void | Promise<void>;
     preselectedConnectorId?: string;
+    allowedConnectorIds?: readonly string[];
 }
 
 const CUSTOM_AUTH_OPTIONS = [
@@ -30,7 +31,7 @@ const CUSTOM_AUTH_OPTIONS = [
 type GenericAuthType = 'SMTP' | 'BEARER_TOKEN' | 'BASIC_AUTH' | 'MCP_SERVER';
 type McpAuthType = 'NONE' | 'BEARER' | 'BASIC' | 'CUSTOM_HEADER';
 
-export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSave, onOAuthSuccess, preselectedConnectorId }: ConnectorConnectionPanelProps) {
+export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSave, onOAuthSuccess, preselectedConnectorId, allowedConnectorIds }: ConnectorConnectionPanelProps) {
     const [connectors, setConnectors] = useState<ConnectorManifest[]>([]);
     
     // Auth selection state
@@ -133,7 +134,8 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
         }
     };
 
-    const selectedConnector = selectedConnectorId ? connectors.find(c => c.connectorId === selectedConnectorId) : null;
+    const selectedConnector = selectedConnectorId && (!allowedConnectorIds || allowedConnectorIds.includes(selectedConnectorId))
+        ? connectors.find(c => c.connectorId === selectedConnectorId) : null;
     
     useEffect(() => {
         if (selectedConnector?.authType === 'OAUTH2') {
@@ -151,9 +153,10 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
 
     const genericAuthOption = CUSTOM_AUTH_OPTIONS.find(o => o.id === selectedGenericAuth);
     
-    const isSelectorMode = !selectedConnectorId && !selectedGenericAuth && !credential && !preselectedConnectorId;
+    const allowedSelection = selectedConnectorId && (!allowedConnectorIds || allowedConnectorIds.includes(selectedConnectorId));
+    const isSelectorMode = !allowedSelection && (!selectedGenericAuth || !!allowedConnectorIds) && !credential && !preselectedConnectorId;
 
-    const filteredConnectors = connectors.filter(c => c.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
+    const filteredConnectors = connectors.filter(c => (!allowedConnectorIds || allowedConnectorIds.includes(c.connectorId)) && c.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
     const filteredCustom = CUSTOM_AUTH_OPTIONS.filter(c => c.name.toLowerCase().includes(searchQuery.toLowerCase()));
 
     const buildMcpCredentials = (): Record<string, string> => {
@@ -177,6 +180,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
     };
 
     const handleSave = async () => {
+        if (allowedConnectorIds && !selectedConnector) return;
         setIsSaving(true);
         try {
             if (selectedConnector) {
@@ -323,18 +327,18 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                 >
                                     Apps
                                 </button>
-                                <button 
+                                {!allowedConnectorIds && <button
                                     className={`pb-3 border-b-2 transition-colors font-medium ${activeTab === 'custom' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
                                     onClick={() => setActiveTab('custom')}
                                 >
                                     Custom Auth
-                                </button>
+                                </button>}
                             </div>
                         </div>
                         
                         {/* Directory Grid */}
                         <div className="flex-1 overflow-y-auto p-6 bg-muted/10">
-                            {activeTab === 'integrations' ? (
+                            {(allowedConnectorIds || activeTab === 'integrations') ? (
                                 filteredConnectors.length === 0 ? (
                                     <div className="text-center py-16 flex flex-col items-center">
                                         <Blocks className="h-10 w-10 text-muted-foreground/30 mb-3" />
@@ -343,19 +347,19 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                 ) : (
                                     <div className="grid grid-cols-3 gap-4">
                                         {filteredConnectors.map(c => (
-                                            <div 
+                                            <button type="button"
                                                 key={c.connectorId}
-                                                className="flex flex-col items-center gap-3 p-5 border rounded-xl bg-card hover:border-primary/50 hover:shadow-md cursor-pointer transition-all group"
+                                                className="flex flex-col items-center gap-3 p-5 border rounded-xl bg-card hover:border-primary/50 hover:shadow-md cursor-pointer transition-all group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                                                 onClick={() => setSelectedConnectorId(c.connectorId)}
                                             >
-                                                <div className="flex h-12 w-12 items-center justify-center rounded-xl border bg-background group-hover:scale-110 transition-transform overflow-hidden shadow-sm p-1">
+                                                <span className="flex h-12 w-12 items-center justify-center rounded-xl border bg-background group-hover:scale-110 transition-transform overflow-hidden shadow-sm p-1">
                                                     <img src={c.icon} className="h-7 w-7 object-contain" alt="" />
-                                                </div>
-                                                <div className="text-center w-full">
-                                                    <div className="text-sm font-medium truncate w-full" title={c.displayName}>{c.displayName}</div>
-                                                    <div className="text-[10px] text-muted-foreground mt-1 truncate">{c.category || 'App'}</div>
-                                                </div>
-                                            </div>
+                                                </span>
+                                                <span className="block text-center w-full">
+                                                    <span className="block text-sm font-medium truncate w-full" title={c.displayName}>{c.displayName}</span>
+                                                    <span className="block text-[10px] text-muted-foreground mt-1 truncate">{c.category || 'App'}</span>
+                                                </span>
+                                            </button>
                                         ))}
                                     </div>
                                 )

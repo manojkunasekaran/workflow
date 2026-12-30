@@ -168,13 +168,14 @@ export function TaskFieldRenderer({
         return (
             <ConnectionSelectField
                 id={field.key}
-                label={label}
+                label={field.label}
                 value={value as string | undefined}
                 onChange={(val) => update(val)}
                 error={error}
                 description={field.description}
-                // If filterTypes exists, pass the first one, e.g. "SMTP"
-                filterType={field.filterTypes?.[0]}
+                filterTypes={field.filterTypes}
+                credentialPolicy={field.credentialPolicy}
+                required={field.required}
             />
         );
     }
