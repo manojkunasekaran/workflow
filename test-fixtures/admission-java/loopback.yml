@@ -1,0 +1,5 @@
+# QA branch only: host test runner reaches the verified isolated fixture through ephemeral loopback.
+services:
+  qa-mongo-rs:
+    ports:
+      - "127.0.0.1::27017"
