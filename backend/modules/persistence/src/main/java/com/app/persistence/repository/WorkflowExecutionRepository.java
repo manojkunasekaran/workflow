@@ -3,6 +3,8 @@ package com.app.persistence.repository;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.repository.MongoRepository;
+import org.springframework.data.mongodb.repository.Query;
+import org.springframework.data.mongodb.repository.Update;
 import org.springframework.stereotype.Repository;
 
 import com.app.common.constant.WorkflowExecutionStatus;
@@ -14,6 +16,15 @@ import java.util.Optional;
 
 @Repository
 public interface WorkflowExecutionRepository extends MongoRepository<WorkflowExecution, String> {
+
+    /**
+     * Claim a single observed execution state without replacing the document.
+     * The caller supplies only an eligible pre-running state; MongoDB checks the
+     * predicate and updates the document in one operation.
+     */
+    @Query("{ '_id': ?0, 'status': { '$eq': ?1, '$in': ['PENDING', 'QUEUED', 'PAUSED'] } }")
+    @Update("{ '$set': { 'status': 'RUNNING', 'endTime': null }, '$currentDate': { 'updatedAt': true } }")
+    long claimRunning(String executionId, WorkflowExecutionStatus expectedStatus);
 
     long countByWorkflowDefinitionIdInAndTargetTaskIdIsNull(Collection<String> workflowDefinitionIds);
 
