@@ -30,22 +30,22 @@
     --accent: 220 14% 96%;
     --accent-foreground: 220 13% 18%;
 
-    --destructive: 0 84% 60%;
+    --destructive: 0 75% 41%;
     --destructive-foreground: 0 0% 100%;
 
-    --success: 142 71% 45%;
+    --success: 142 71% 28%;
     --success-foreground: 0 0% 100%;
     --success-muted: 142 76% 94%;
 
-    --warning: 38 92% 50%;
-    --warning-foreground: 26 83% 14%;
+    --warning: 38 92% 28%;
+    --warning-foreground: 0 0% 100%;
     --warning-muted: 48 96% 89%;
 
-    --info: 199 89% 48%;
+    --info: 199 89% 32%;
     --info-foreground: 0 0% 100%;
     --info-muted: 204 94% 94%;
 
-    --danger: 0 84% 60%;
+    --danger: 0 75% 41%;
     --danger-foreground: 0 0% 100%;
     --danger-muted: 0 86% 97%;
 
@@ -118,8 +118,8 @@
     --accent: 217 33% 17%;
     --accent-foreground: 210 40% 98%;
 
-    --destructive: 0 63% 31%;
-    --destructive-foreground: 210 40% 98%;
+    --destructive: 0 84% 72%;
+    --destructive-foreground: 0 40% 12%;
 
     --success: 142 69% 58%;
     --success-foreground: 144 61% 10%;
@@ -133,8 +133,8 @@
     --info-foreground: 204 80% 10%;
     --info-muted: 199 50% 18%;
 
-    --danger: 0 72% 51%;
-    --danger-foreground: 0 0% 100%;
+    --danger: 0 84% 72%;
+    --danger-foreground: 0 40% 12%;
     --danger-muted: 0 40% 18%;
 
     --border: 217 33% 17%;
