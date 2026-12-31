@@ -11,6 +11,15 @@ import java.time.Duration;
 @ConfigurationProperties(prefix = "workflow.api")
 public class WorkflowApiProperties {
 
+    /** Independent source-writer cutover interlock; no value enables guarded writes. */
+    public enum SourceWriterMode { LEGACY, DURABLE_REQUIRED }
+
+    private SourceWriterMode sourceWriterMode = SourceWriterMode.LEGACY;
+
+    public boolean legacySourceWritesAvailable() {
+        return sourceWriterMode == SourceWriterMode.LEGACY;
+    }
+
     /**
      * Configuration for the distributed cron scheduler.
      */

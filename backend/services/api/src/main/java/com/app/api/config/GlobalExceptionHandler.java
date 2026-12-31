@@ -3,6 +3,7 @@ package com.app.api.config;
 import com.app.api.dto.ApiErrorResponse;
 import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.exception.RootAdmissionUnavailableException;
+import com.app.api.exception.SourceWriterUnavailableException;
 import com.app.api.exception.McpInboundException;
 import com.app.api.exception.WebhookInboundException;
 import com.app.common.constant.ResponseStatus;
@@ -57,6 +58,20 @@ public class GlobalExceptionHandler {
         return name != null && PARAMETER_NAME.matcher(name).matches() ? name : null;
     }
 
+
+    @ExceptionHandler(SourceWriterUnavailableException.class)
+    public ResponseEntity<ApiErrorResponse> handleSourceWriterUnavailable(SourceWriterUnavailableException ex) {
+        ApiErrorResponse response = ApiErrorResponse.builder()
+                .status(ResponseStatus.FAILURE)
+                .errorCode("SOURCE_WRITER_UNAVAILABLE")
+                .error("Service Unavailable")
+                .message("Organization member changes are unavailable.")
+                .build();
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(response);
+    }
 
     @ExceptionHandler(RootAdmissionUnavailableException.class)
     public ResponseEntity<ApiErrorResponse> handleRootAdmissionUnavailable(RootAdmissionUnavailableException ex) {
