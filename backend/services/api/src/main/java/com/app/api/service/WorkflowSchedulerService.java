@@ -177,17 +177,15 @@ public class WorkflowSchedulerService {
                     () -> triggerWorkflow(workflowId));
 
             activeSchedules.put(workflowId, future);
-            log.info("Registered schedule for workflow {}: cron='{}', tz='{}'",
-                    workflowId, config.getCronExpression(), timezone);
+            log.info("Registered workflow schedule");
         } catch (IllegalArgumentException e) {
-            log.error("Invalid cron expression for workflow {}: '{}'",
-                    workflowId, config.getCronExpression(), e);
+            log.error("Workflow schedule registration rejected: invalid schedule configuration");
         }
     }
 
     public void cancelSchedule(String workflowId) {
         if (scheduleRegistrar.cancel(activeSchedules, workflowId)) {
-            log.info("Cancelled schedule for workflow {}", workflowId);
+            log.info("Cancelled workflow schedule");
         }
     }
 
@@ -196,16 +194,16 @@ public class WorkflowSchedulerService {
         try {
             WorkflowDefinition raw = definitionRepository.findById(workflowId).orElse(null);
             if (raw == null) {
-                log.warn("Cannot trigger scheduled workflow {}: definition not found", workflowId);
+                log.warn("Scheduled execution skipped: definition not found");
                 return;
             }
             WorkflowDefinition definition = resolvePublishedOrLegacyDefinition(raw);
             if (definition == null) {
-                log.info("Skipping scheduled workflow {}: workflow is not published", workflowId);
+                log.info("Scheduled execution skipped: no published definition");
                 return;
             }
             if (definition.getOrganizationId() == null || definition.getOrganizationId().isBlank()) {
-                log.warn("Cannot trigger scheduled workflow {}: definition has no organizationId", workflowId);
+                log.warn("Scheduled execution skipped: organization missing");
                 return;
             }
 
@@ -226,11 +224,10 @@ public class WorkflowSchedulerService {
                         ExecutionType.ASYNC,
                         TriggerType.SCHEDULE,
                         pinnedVersion);
-                log.info("Schedule-triggered workflow execution: workflowId={}, orgId={}, version={}",
-                        workflowId, definition.getOrganizationId(), pinnedVersion);
+                log.info("Scheduled execution dispatched");
             }, lockConfig);
         } catch (Exception e) {
-            log.error("Failed to schedule-trigger workflow {}: {}", workflowId, e.getMessage(), e);
+            log.error("Scheduled execution dispatch failed");
         }
     }
 
@@ -294,19 +291,17 @@ public class WorkflowSchedulerService {
             if (spec instanceof TriggerScheduleSpec.CronScheduleSpec cronSpec) {
                 future = scheduleRegistrar.registerCron(
                         taskScheduler, cronSpec.cronExpression(), cronSpec.timezone(), tick);
-                log.info("Registered poll trigger (cron) for workflow {}: cron='{}', tz='{}'",
-                        workflowDefinitionId, cronSpec.cronExpression(), cronSpec.timezone());
+                log.info("Registered poll trigger (cron)");
             } else if (spec instanceof TriggerScheduleSpec.FixedRateScheduleSpec fixedSpec) {
                 future = scheduleRegistrar.registerFixedRate(taskScheduler, fixedSpec.interval(), tick);
-                log.info("Registered poll trigger (fixed-rate) for workflow {}: interval={}",
-                        workflowDefinitionId, fixedSpec.interval());
+                log.info("Registered poll trigger (fixed-rate)");
             } else {
                 throw new IllegalStateException("Unknown schedule spec type: " + spec.getClass());
             }
 
             activePollSchedules.put(workflowDefinitionId, future);
         } catch (IllegalArgumentException e) {
-            log.error("Invalid poll schedule for workflow {}: {}", workflowDefinitionId, e.getMessage(), e);
+            log.error("Poll trigger registration rejected: invalid schedule configuration");
         }
     }
 
@@ -324,13 +319,13 @@ public class WorkflowSchedulerService {
                     (Runnable) () -> pollExecutionService.executePoll(workflowDefinitionId),
                     lockConfig);
         } catch (Exception e) {
-            log.error("Failed poll tick for workflow {}: {}", workflowDefinitionId, e.getMessage(), e);
+            log.error("Poll trigger tick failed");
         }
     }
 
     public void cancelPollTrigger(String workflowDefinitionId) {
         if (scheduleRegistrar.cancel(activePollSchedules, workflowDefinitionId)) {
-            log.info("Cancelled poll trigger for workflow {}", workflowDefinitionId);
+            log.info("Cancelled poll trigger");
         }
     }
 

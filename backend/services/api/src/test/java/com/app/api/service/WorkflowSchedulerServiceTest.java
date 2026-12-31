@@ -1,5 +1,9 @@
 package com.app.api.service;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.schedule.PollScheduleNormalizer;
 import com.app.api.schedule.TriggerScheduleRegistrar;
@@ -26,14 +30,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -262,5 +269,85 @@ class WorkflowSchedulerServiceTest {
                 schedulerService, "triggerWorkflow", "wf-draft");
 
         verify(executionService, never()).triggerExecutionForOrganization(any(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void scheduleAndPollLogsDoNotExposeSourceMetadataOrErrors() {
+        Logger schedulerLogger = (Logger) LoggerFactory.getLogger(WorkflowSchedulerService.class);
+        Logger registrarLogger = (Logger) LoggerFactory.getLogger(TriggerScheduleRegistrar.class);
+        Level schedulerLevel = schedulerLogger.getLevel();
+        Level registrarLevel = registrarLogger.getLevel();
+        ListAppender<ILoggingEvent> events = new ListAppender<>();
+        events.start();
+        schedulerLogger.setLevel(Level.DEBUG);
+        registrarLogger.setLevel(Level.DEBUG);
+        schedulerLogger.addAppender(events);
+        registrarLogger.addAppender(events);
+        String privateMarker = "PRIVATE-SCHEDULE-METADATA";
+        String workflowId = privateMarker + "-workflow";
+        try {
+            WorkflowDefinition wf = new WorkflowDefinition();
+            wf.setId(workflowId);
+            wf.setOrganizationId(privateMarker + "-org");
+            wf.setName(privateMarker + "-name");
+            wf.setTrigger(TriggerConfig.builder()
+                    .type(TriggerType.SCHEDULE)
+                    .schedule(ScheduleConfig.builder().active(true)
+                            .cronExpression("0 0 0 1 1 *").timezone(privateMarker + "-timezone").build())
+                    .build());
+
+            schedulerService.syncSchedule(wf);
+            assertTrue(schedulerService.hasActiveSchedule(workflowId));
+            schedulerService.cancelSchedule(workflowId);
+            assertFalse(schedulerService.hasActiveSchedule(workflowId));
+            wf.getTrigger().getSchedule().setCronExpression(privateMarker + "-invalid-cron");
+            schedulerService.syncSchedule(wf);
+            assertFalse(schedulerService.hasActiveSchedule(workflowId));
+
+            WorkflowDefinition poll = buildPollWorkflow(workflowId, 300L);
+            schedulerService.syncPollTrigger(poll);
+            assertTrue(schedulerService.hasActivePollTrigger(workflowId));
+            schedulerService.cancelPollTrigger(workflowId);
+            assertFalse(schedulerService.hasActivePollTrigger(workflowId));
+            poll.getTrigger().getPoll().getSchedule().setMode(PollScheduleMode.CRON);
+            poll.getTrigger().getPoll().getSchedule().setCronExpression(privateMarker + "-invalid-poll");
+            schedulerService.syncPollTrigger(poll);
+            assertFalse(schedulerService.hasActivePollTrigger(workflowId));
+
+            when(definitionRepository.findById(workflowId))
+                    .thenThrow(new IllegalStateException(privateMarker + "-repository-error"));
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    schedulerService, "triggerWorkflow", workflowId);
+            doThrow(new IllegalStateException(privateMarker + "-lock-error"))
+                    .when(lockingTaskExecutor).executeWithLock(any(Runnable.class), any());
+            org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                    schedulerService, "executePollTick", workflowId);
+
+            List<String> messages = events.list.stream().map(ILoggingEvent::getFormattedMessage).toList();
+            for (String expected : List.of(
+                    "Registered workflow schedule",
+                    "Cancelled workflow schedule",
+                    "Cancelled scheduled task",
+                    "Workflow schedule registration rejected: invalid schedule configuration",
+                    "Registered poll trigger (cron)",
+                    "Cancelled poll trigger",
+                    "Poll trigger registration rejected: invalid schedule configuration",
+                    "Scheduled execution dispatch failed",
+                    "Poll trigger tick failed")) {
+                assertTrue(messages.contains(expected), "Missing fixed event: " + expected);
+            }
+            assertTrue(messages.stream().noneMatch(message -> message.contains(privateMarker)));
+            assertTrue(messages.stream().noneMatch(message -> message.contains("0 0 0 1 1 *")));
+            for (ILoggingEvent event : events.list) {
+                assertNull(event.getThrowableProxy(), "No exception details may enter scheduler operational logs");
+            }
+        } finally {
+            schedulerService.shutdown();
+            schedulerLogger.detachAppender(events);
+            registrarLogger.detachAppender(events);
+            schedulerLogger.setLevel(schedulerLevel);
+            registrarLogger.setLevel(registrarLevel);
+            events.stop();
+        }
     }
 }
