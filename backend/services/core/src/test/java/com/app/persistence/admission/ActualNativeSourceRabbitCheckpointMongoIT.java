@@ -263,7 +263,7 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
 
     /** Resolve the exact pin from the current held root INSIDE the primary snapshot callback. */
     private static Optional<WorkflowVersion> readSnapshot(AdmissionTransactionRunner runner, MongoDurableGraphResolver graph,
-                                                           MongoDatabase db, Lease lease) {
+                                                           MongoDatabase db, WorkerLeaseStore.Lease lease) {
         var result = runner.run((session, now) -> {
             Document root = db.getCollection(ROOTS).find(session, and(active(lease, Date.from(now)),
                     scalar("concurrencySlotHeld", BsonType.BOOLEAN), eq("concurrencySlotHeld", true),
@@ -287,7 +287,7 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
         return ((AdmissionTransactionRunner.Committed<Optional<WorkflowVersion>>) result).value();
     }
 
-    private static Identity identityFrom(WorkflowVersion source, Lease lease) {
+    private static Identity identityFrom(WorkflowVersion source, WorkerLeaseStore.Lease lease) {
         var pin = new DurableLinearGraphValidator.Pin(lease.intent().organizationId(),
                 source.getWorkflowDefinitionId(), source.getVersion());
         var checked = DurableLinearGraphValidator.validate(pin, source).orElseThrow();
