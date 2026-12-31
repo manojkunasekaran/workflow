@@ -26,6 +26,7 @@ test.beforeEach(async ({ page }) => {
     blockedRequests.set(page, blocked);
     pageErrors.set(page, errors);
     page.on('pageerror', error => errors.push(error.message));
+    page.on('websocket', () => blocked.push('Unexpected browser WebSocket'));
     // Serve static application code only; block all externally dispatched
     // requests. The existing app stylesheet imports Google fonts, so abort that
     // expected CSS/font request too and rely on the existing local system fallback.

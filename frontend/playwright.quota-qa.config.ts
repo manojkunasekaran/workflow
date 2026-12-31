@@ -15,7 +15,8 @@ export default defineConfig({
         trace: 'retain-on-failure',
     },
     webServer: {
-        command: 'yarn dev --host 127.0.0.1 --port 4179 --strictPort',
+        command: 'yarn vite build --config vite.quota-qa.config.ts && yarn vite preview --config vite.quota-qa.config.ts',
+        timeout: 60_000,
         url: 'http://127.0.0.1:4179/qa/quota-usage.html',
         reuseExistingServer: false,
     },
