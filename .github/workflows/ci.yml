@@ -52,10 +52,10 @@ jobs:
           fi
           export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
           cd backend
-          timeout --kill-after=10s 600s mvn -B -ntp -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT,ScopedSourceWriteFenceMongoIT,SourceAuthorityPreparationMongoIT,AcceptedRootQuotaAccountingMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          timeout --kill-after=10s 600s mvn -B -ntp -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT,ScopedSourceWriteFenceMongoIT,SourceAuthorityPreparationMongoIT,AcceptedRootQuotaAccountingMongoIT,AcceptedRootPublicationMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          for name, expected in (('AdmissionTransactionRunnerMongoIT', 1), ('ScopedSourceWriteFenceMongoIT', 1), ('SourceAuthorityPreparationMongoIT', 1), ('AcceptedRootQuotaAccountingMongoIT', 2)):
+          for name, expected in (('AdmissionTransactionRunnerMongoIT', 1), ('ScopedSourceWriteFenceMongoIT', 1), ('SourceAuthorityPreparationMongoIT', 1), ('AcceptedRootQuotaAccountingMongoIT', 2), ('AcceptedRootPublicationMongoIT', 1)):
               root = ET.parse(f'modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.{name}.xml').getroot()
               assert int(root.attrib['tests']) == expected
               assert all(root.attrib[k] == '0' for k in ('failures','errors','skipped'))
@@ -71,6 +71,9 @@ jobs:
         env:
           COMPOSE_PROJECT_NAME: wap-admission-${{ github.run_id }}-${{ github.run_attempt }}
         run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml down --volumes --remove-orphans
+
+      - name: Synthetic gateway metadata-only access log integration
+        run: timeout --kill-after=10s 180s bash test-fixtures/nginx/access-log-smoke.sh
 
   frontend:
     name: Frontend (lint, type-check, unit tests, browser smoke)
@@ -111,6 +114,9 @@ jobs:
 
       - name: Strict lint (AI proposal review)
         run: yarn eslint src/features/workflow/components/ai-proposal --max-warnings 0
+
+      - name: Strict lint (use case insights scope)
+        run: yarn eslint src/features/integrations/components/UseCaseInsightsSheet.tsx src/features/integrations/components/__tests__/UseCaseInsightsSheet.test.tsx --max-warnings 0
 
       - name: Type-check and build
         run: yarn build
