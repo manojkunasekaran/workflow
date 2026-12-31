@@ -1,0 +1,419 @@
+package com.app.persistence.admission;
+
+import com.app.common.auth.OrganizationRole;
+import com.app.common.auth.SignInMethod;
+import com.app.common.constant.CollectionNames;
+import com.app.common.entity.Organization;
+import com.app.common.entity.OrganizationMembership;
+import com.app.common.entity.UserAccount;
+import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowVersion;
+import com.app.core.admission.NativeCoreQaBridge;
+import com.app.crypto.payload.ClassifiedPayloadProtection;
+import com.app.crypto.payload.ClassifiedPayloadProtection.*;
+import com.app.crypto.payload.NativeHashResult;
+import com.app.crypto.payload.NativeHashResult.Identity;
+import org.bson.BsonType;
+import org.bson.types.Binary;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.Date;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import com.mongodb.ConnectionString;
+import com.rabbitmq.client.ConnectionFactory;
+import com.rabbitmq.client.GetResponse;
+import com.app.messaging.dispatch.RabbitDispatchPublishPort;
+import com.app.common.model.dispatch.DispatchPublishPort;
+import com.app.common.graph.DurableLinearGraphValidator;
+import com.app.common.model.task.TaskType;
+import com.app.common.model.task.WorkflowTask;
+import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.model.task.parameters.TransformOperation;
+import com.app.common.model.trigger.TriggerConfig;
+import com.app.common.model.trigger.TriggerType;
+import java.util.Map;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.IndexOptions;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.MongoTemplate;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static com.app.persistence.admission.DispatchOutboxStore.*;
+import static com.app.persistence.admission.ManualAdmissionStore.*;
+import static com.app.persistence.admission.WorkerLeaseStore.*;
+import static com.app.persistence.admission.TaskOccurrenceStore.OCCURRENCES;
+import static com.app.persistence.admission.MongoManualAdmissionAuthorization.*;
+import static com.mongodb.client.model.Filters.*;
+import static org.junit.jupiter.api.Assertions.*;
+
+/** QA ONLY: actual mapped source, genuine Rabbit delivery, core native operation and encrypted atomic checkpoint. */
+class ActualNativeSourceRabbitCheckpointMongoIT {
+    private static final Clock CLOCK = Clock.fixed(Instant.parse("2026-12-30T12:00:00Z"), ZoneOffset.UTC);
+    private static final AdmissionTransactionRunner.Limits LIMITS =
+            new AdmissionTransactionRunner.Limits(30, 3, Duration.ofSeconds(30));
+    private static final String KNOWN = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    @Test void actualNativeCoreResultFromImmutableMongoGraphThroughRabbitToCiphertextCheckpoint() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port);
+        assertTrue(port.matches("[0-9]{1,5}"));
+        int number = Integer.parseInt(port);
+        assertTrue(number > 0 && number <= 65535);
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + number
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
+                + "&connectTimeoutMS=5000&socketTimeoutMS=10000");
+        try (var clientA = MongoClients.create(uri); var clientB = MongoClients.create(uri)) {
+            Document hello = clientA.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"), hello.getList("hosts", String.class));
+            String name = "wap_qa_native_source_" + UUID.randomUUID().toString().replace("-", "");
+            var db = clientA.getDatabase(name);
+            var template = new MongoTemplate(clientA, name);
+            String orgA = new ObjectId().toHexString(), orgB = "qa-other-org";
+            String workflowA = UUID.randomUUID().toString(), workflowB = UUID.randomUUID().toString();
+            var actor = new UserAccount();
+            actor.setId(new ObjectId());
+            actor.setSignInMethod(SignInMethod.OAUTH);
+            actor.setProviderUserId("synthetic-source-native");
+            actor.setPlatformAdmin(false);
+            byte[] key = new byte[32];
+            Arrays.fill(key, (byte) 67);
+            try {
+                template.insert(actor);
+                seedSource(template, actor, orgA, workflowA);
+                seedSource(template, actor, orgB, workflowB);
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS)
+                        .createIndex(memberKeys(), new IndexOptions().name(MEMBER_INDEX).unique(true));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS)
+                        .createIndex(versionKeys(), new IndexOptions().name(VERSION_INDEX).unique(true));
+                var admissionsA = admissions(clientA, db, actor, orgA, key);
+                var admissionsB = admissions(clientA, db, actor, orgB, key);
+                admissionsA.createSchemaForVerifiedEmptyFixture();
+                db.createCollection(CONCURRENCY_SLOTS);
+                db.getCollection(GUARDS).insertMany(List.of(guard(orgA, 3), guard(orgB, 2)));
+                var occurrences = new TaskOccurrenceStore(clientA, name, CLOCK, LIMITS, 16);
+                occurrences.createSchemaForVerifiedEmptyFixture();
+                var graph = MongoDurableGraphResolver.openVerified(clientA, name, template.getConverter(), Duration.ofSeconds(5)).orElseThrow();
+                var runner = new AdmissionTransactionRunner(clientA, CLOCK, LIMITS);
+                var firstCommand = command(actor, orgA, workflowA, "first");
+                var first = admissionsA.admit(firstCommand);
+                var second = admissionsB.admit(command(actor, orgB, workflowB, "second"));
+                assertEquals(Decision.ACCEPTED, first.decision());
+                assertEquals(Decision.ACCEPTED, second.decision());
+                assertEquals(Decision.DENIED, admissionsA.admit(command(actor, orgA, workflowB, "foreign")).decision());
+                assertEquals(Integer.valueOf(130), first.version());
+                var quota = rows(db, USAGE);
+                var firstIntent = new Intent(orgA, first.rootId(), 0);
+                var secondIntent = new Intent(orgB, second.rootId(), 0);
+
+                // Actual draft mutation after admission: different task and literal.
+                var draft = template.findById(workflowA, WorkflowDefinition.class);
+                assertNotNull(draft);
+                var changed = task("changed", null);
+                ((DataTransformTaskParameters) changed.getParameters()).setInputData("draft-not-original");
+                draft.setTasks(List.of(changed));
+                template.save(draft);
+
+                int rp = Integer.parseInt(System.getenv("WAP_QA_RABBIT_PORT"));
+                assertTrue(rp > 0 && rp <= 65535);
+                ConnectionFactory factory = new ConnectionFactory();
+                factory.setHost("127.0.0.1"); factory.setPort(rp);
+                factory.setUsername("wap_qa"); factory.setPassword("synthetic_fixture_only");
+                factory.setVirtualHost("wap_qa"); factory.setAutomaticRecoveryEnabled(false);
+                factory.setTopologyRecoveryEnabled(false); factory.setConnectionTimeout(5000);
+                factory.setHandshakeTimeout(5000); factory.setChannelRpcTimeout(5000);
+                try (var connection = factory.newConnection("wap-qa-native-chain"); var channel = connection.createChannel()) {
+                    channel.exchangeDeclare("qa.native.chain", "direct", true);
+                    channel.queueDeclare("qa.native.chain.queue", true, false, false, null);
+                    channel.queueBind("qa.native.chain.queue", "qa.native.chain", "routed");
+                    var dispatch = new DispatchOutboxStore(db, CLOCK,
+                            new DispatchOutboxStore.Limits(3, Duration.ofSeconds(30), Duration.ofSeconds(1), Duration.ofSeconds(4)));
+                    dispatch.createClaimIndexesForFixture();
+                    var portAdapter = new RabbitDispatchPublishPort(connection, "qa.native.chain", "routed");
+                    var publisher = new DispatchLeasePublisher(dispatch, portAdapter, CLOCK);
+                    var workersA = new WorkerLeaseStore(clientA, name, CLOCK, LIMITS, Duration.ofSeconds(30));
+                    var workersB = new WorkerLeaseStore(clientB, name, CLOCK, LIMITS, Duration.ofSeconds(30));
+                    var checkpointA = new NativeClassifiedResultStore(clientA, name, CLOCK, LIMITS, Duration.ofHours(1));
+                    var checkpointB = new NativeClassifiedResultStore(clientB, name, CLOCK, LIMITS, Duration.ofHours(1));
+                    var terminal = new FixtureTerminalStore(clientA, name, CLOCK, LIMITS);
+                    var keys = new FixtureKeys();
+                    var protection = new ClassifiedPayloadProtection(keys, (action, ctx) -> true, 128);
+                    Instant expiry = CLOCK.instant().plusSeconds(600);
+
+                    assertEquals(DispatchLeasePublisher.Outcome.SENT,
+                            publisher.publish(dispatch.claim(firstIntent, "publisher").orElseThrow(), Duration.ofSeconds(10)));
+                    assertEquals(firstIntent, resolveDeliveredIntent(db, channel.basicGet("qa.native.chain.queue", true)));
+                    var lease = workersA.claimWithTenantConcurrencySlot(firstIntent, "worker-a").orElseThrow();
+                    var source = readSnapshot(runner, graph, db, lease).orElseThrow();
+                    Identity identity = identityFrom(source, lease);
+                    assertEquals("alpha", identity.taskRef());
+                    assertEquals(130, identity.version());
+                    assertTrue(checkpointA.prepare(lease, identity));
+                    assertFalse(checkpointB.prepare(lease, identity));
+                    // Actual immutable mapper output, not arbitrary passed-in result bytes.
+                    NativeHashResult result = NativeCoreQaBridge.sealActualMappedTask(protection, identity, source);
+                    assertEquals(identity, result.identity());
+                    int beforeKeyCalls = keys.calls;
+                    assertTrue(checkpointA.stage(lease, identity, result, expiry));
+                    assertEquals(beforeKeyCalls, keys.calls);
+                    assertFalse(checkpointB.stage(lease, identity, result, expiry));
+                    assertFalse(terminal.complete(lease));
+                    assertFalse(occurrences.commitResult(lease, new TaskOccurrenceStore.Occurrence(0, "alpha")));
+                    assertEquals(1L, root(db, firstIntent).getLong("taskOccurrenceCursor"));
+                    assertEquals("RUNNING", root(db, firstIntent).getString("status"));
+                    assertEquals(1L, guard(db, orgA).getLong("concurrencyInUse"));
+                    assertEquals("HELD", db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", firstIntent.executionId())).first().getString("status"));
+
+                    String firstOccurrence = firstIntent.executionId() + ":0";
+                    Document staged = db.getCollection(OCCURRENCES).find(eq("_id", firstOccurrence)).first();
+                    assertEquals(NativeClassifiedResultStore.STAGED, staged.getString("state"));
+                    assertEquals(identity.snapshotId(), staged.getString("snapshotId"));
+                    assertEquals(Date.from(expiry), staged.getDate("nativeCiphertextExpiresAt"));
+                    Document encrypted = staged.get("nativeCiphertext", Document.class);
+                    assertEquals("CLASSIFIED_WORKFLOW_DATA", encrypted.getString("classification"));
+                    assertEquals(80, encrypted.get("ciphertext", Binary.class).getData().length);
+                    Envelope stored = new Envelope(encrypted.getInteger("formatVersion"), encrypted.getString("keyVersion"),
+                            encrypted.get("wrappedDataKey", Binary.class).getData(), encrypted.get("nonce", Binary.class).getData(),
+                            encrypted.get("ciphertext", Binary.class).getData());
+                    // Fixture-only recovery check; expected context independently reconstructed from held root/snapshot.
+                    Identity reconstructed = identityFrom(readSnapshot(runner, graph, db, lease).orElseThrow(), lease);
+                    assertEquals(identity, reconstructed);
+                    byte[] plaintext = protection.open(reconstructed.context(), stored);
+                    try { assertEquals(KNOWN, new String(plaintext, StandardCharsets.US_ASCII)); }
+                    finally { Arrays.fill(plaintext, (byte) 0); }
+
+                    var duplicate = new DispatchPublishPort.Envelope(1, firstIntent.executionId(), 0, firstIntent.executionId() + ":0");
+                    assertEquals(DispatchPublishPort.Result.ROUTED, portAdapter.publish(duplicate, Duration.ofSeconds(10)));
+                    assertEquals(firstIntent, resolveDeliveredIntent(db, channel.basicGet("qa.native.chain.queue", true)));
+                    assertTrue(workersB.claimWithTenantConcurrencySlot(firstIntent, "duplicate-worker").isEmpty());
+                    var forged = new WorkerLeaseStore.Lease(new Intent(orgB, firstIntent.executionId(), 0),
+                            lease.owner(), lease.fence(), lease.expiresAt());
+                    assertTrue(readSnapshot(runner, graph, db, forged).isEmpty());
+                    assertFalse(checkpointB.stage(forged, identity, result, expiry));
+
+                    // Genuine routed LEASED delivery before durable publisher confirmation.
+                    var early = dispatch.claim(secondIntent, "publisher").orElseThrow();
+                    var secondEnvelope = new DispatchPublishPort.Envelope(1, secondIntent.executionId(), 0, secondIntent.executionId() + ":0");
+                    assertEquals(DispatchPublishPort.Result.ROUTED, portAdapter.publish(secondEnvelope, Duration.ofSeconds(10)));
+                    assertEquals(secondIntent, resolveDeliveredIntent(db, channel.basicGet("qa.native.chain.queue", true)));
+                    var unknownLease = workersB.claimWithTenantConcurrencySlot(secondIntent, "worker-b").orElseThrow();
+                    assertTrue(dispatch.markSent(early, ConfirmEvidence.POSITIVE_ROUTED));
+                    // Use clientA's resolver and callback session only for actual source reading after the durable claim.
+                    WorkflowVersion secondSource = readSnapshot(runner, graph, db, unknownLease).orElseThrow();
+                    Identity secondIdentity = identityFrom(secondSource, unknownLease);
+                    assertTrue(checkpointA.prepare(unknownLease, secondIdentity));
+                    assertFalse(checkpointB.stage(unknownLease, secondIdentity, result, expiry)); // cross-root/tenant candidate
+                    assertThrows(ProtectionException.class, () -> protection.open(secondIdentity.context(), stored));
+                    var secondResult = NativeCoreQaBridge.sealActualMappedTask(protection, secondIdentity, secondSource);
+                    assertTrue(checkpointB.markUnknown(unknownLease, secondIdentity));
+                    assertFalse(checkpointA.stage(unknownLease, secondIdentity, secondResult, expiry));
+                    assertFalse(checkpointB.prepare(unknownLease, secondIdentity));
+                    assertFalse(terminal.complete(unknownLease));
+                    assertEquals(Boolean.TRUE, root(db, secondIntent).getBoolean("taskOccurrenceBlocked"));
+                    assertEquals(0L, root(db, secondIntent).getLong("taskOccurrenceCursor"));
+                    Document unknown = db.getCollection(OCCURRENCES).find(eq("_id", secondIntent.executionId() + ":0")).first();
+                    assertEquals("OUTCOME_UNKNOWN", unknown.getString("state"));
+                    assertFalse(unknown.containsKey("nativeCiphertext"));
+                    assertEquals(1L, guard(db, orgB).getLong("concurrencyInUse"));
+                    assertEquals(1L, db.getCollection(JOURNAL).countDocuments(eq("action", "NATIVE_PROOF_CIPHERTEXT_STAGED")));
+                    assertEquals(1L, db.getCollection(JOURNAL).countDocuments(eq("action", "NATIVE_PROOF_OUTCOME_UNKNOWN")));
+                    assertEquals(0L, db.getCollection(JOURNAL).countDocuments(eq("action", "FIXTURE_TERMINAL_RELEASE")));
+                    assertEquals(db.getCollection(JOURNAL).countDocuments(), db.getCollection(DELIVERY).countDocuments());
+                    for (String coll : List.of(ROOTS, OCCURRENCES, JOURNAL, DELIVERY, OUTBOX)) {
+                        for (Document row : db.getCollection(coll).find()) {
+                            assertFalse(row.toJson().contains(KNOWN));
+                            assertFalse(row.toJson().contains("draft-not-original"));
+                            if (!OCCURRENCES.equals(coll)) assertFalse(row.toJson().contains("nativeCiphertext"));
+                        }
+                    }
+                    assertEquals(Decision.REPLAYED, admissionsA.admit(firstCommand).decision());
+                    assertEquals(quota, rows(db, USAGE));
+                    assertNull(channel.basicGet("qa.native.chain.queue", true));
+                    System.out.println("PASS: actual scoped source admission, held root immutable mapped snapshot, genuine Rabbit SENT and LEASED delivery, actual core native hash, JCA encrypted Mongo checkpoint, duplicate/foreign/unknown denied, both slots held; no business terminal or KMS");
+                }
+            } finally { db.drop(); }
+        }
+    }
+
+    /** Resolve the exact pin from the current held root INSIDE the primary snapshot callback. */
+    private static Optional<WorkflowVersion> readSnapshot(AdmissionTransactionRunner runner, MongoDurableGraphResolver graph,
+                                                           MongoDatabase db, Lease lease) {
+        var result = runner.run((session, now) -> {
+            Document root = db.getCollection(ROOTS).find(session, and(active(lease, Date.from(now)),
+                    scalar("concurrencySlotHeld", BsonType.BOOLEAN), eq("concurrencySlotHeld", true),
+                    scalar("concurrencySlotEpoch", BsonType.INT64), gt("concurrencySlotEpoch", 0L),
+                    scalar("workflowDefinitionId", BsonType.STRING), scalar("workflowVersion", BsonType.INT32),
+                    gt("workflowVersion", 0), scalar("admissionId", BsonType.STRING))).first();
+            if (root == null) return Optional.<WorkflowVersion>empty();
+            String org = lease.intent().organizationId(), run = lease.intent().executionId();
+            if (db.getCollection(CONCURRENCY_SLOTS).find(session, and(eq("_id", run),
+                    scalar("organizationId", BsonType.STRING), eq("organizationId", org),
+                    scalar("rootExecutionId", BsonType.STRING), eq("rootExecutionId", run),
+                    scalar("status", BsonType.STRING), eq("status", "HELD"),
+                    scalar("inventoryEpoch", BsonType.INT64), eq("inventoryEpoch", root.getLong("concurrencySlotEpoch")),
+                    scalar("wakeGeneration", BsonType.INT64), eq("wakeGeneration", lease.intent().wakeGeneration()),
+                    scalar("workerFence", BsonType.INT64), eq("workerFence", lease.fence()))).first() == null)
+                return Optional.<WorkflowVersion>empty();
+            var pin = new DurableLinearGraphValidator.Pin(org, root.getString("workflowDefinitionId"), root.getInteger("workflowVersion"));
+            return graph.resolveSnapshotForNativeProof(session, pin);
+        });
+        assertTrue(result instanceof AdmissionTransactionRunner.Committed<Optional<WorkflowVersion>>);
+        return ((AdmissionTransactionRunner.Committed<Optional<WorkflowVersion>>) result).value();
+    }
+
+    private static Identity identityFrom(WorkflowVersion source, Lease lease) {
+        var pin = new DurableLinearGraphValidator.Pin(lease.intent().organizationId(),
+                source.getWorkflowDefinitionId(), source.getVersion());
+        var checked = DurableLinearGraphValidator.validate(pin, source).orElseThrow();
+        assertEquals(1, checked.orderedTaskIds().size()); // single-occurrence staged store
+        return new Identity(pin.organizationId(), pin.definitionId(), pin.version(), source.getId(),
+                lease.intent().executionId(), checked.orderedTaskIds().getFirst(), 0L,
+                lease.intent().wakeGeneration(), lease.fence());
+    }
+
+    /** Isolated fixture JCA wrapping key only. No real provider or live access grants. */
+    private static final class FixtureKeys implements ManagedKeyProvider {
+        private final SecretKey key;
+        private final SecureRandom random = new SecureRandom();
+        private int calls;
+        FixtureKeys() throws GeneralSecurityException {
+            KeyGenerator generator = KeyGenerator.getInstance("AES");
+            generator.init(256);
+            key = generator.generateKey();
+        }
+        public String currentKeyVersion(Context ctx) { calls++; return "fixture-key-v1"; }
+        public byte[] wrapDataKey(Context ctx, String version, byte[] dek, byte[] aad) throws GeneralSecurityException {
+            calls++;
+            if (!"fixture-key-v1".equals(version)) throw new GeneralSecurityException();
+            byte[] nonce = new byte[12]; random.nextBytes(nonce);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(128, nonce));
+            cipher.updateAAD(aad);
+            byte[] wrapped = cipher.doFinal(dek);
+            byte[] out = Arrays.copyOf(nonce, nonce.length + wrapped.length);
+            System.arraycopy(wrapped, 0, out, nonce.length, wrapped.length);
+            return out;
+        }
+        public byte[] unwrapDataKey(Context ctx, String version, byte[] wrapped, byte[] aad) throws GeneralSecurityException {
+            calls++;
+            if (!"fixture-key-v1".equals(version)) throw new GeneralSecurityException();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, wrapped, 0, 12));
+            cipher.updateAAD(aad);
+            return cipher.doFinal(wrapped, 12, wrapped.length - 12);
+        }
+    }
+
+    private static void seedSource(MongoTemplate template,UserAccount actor,String orgId,String workflow) {
+        var org = new Organization();
+        org.setId(orgId);
+        org.setName("Synthetic QA tenant");
+        template.insert(org);
+        var member = new OrganizationMembership();
+        member.setId(new ObjectId());
+        member.setUserId(actor.getId());
+        member.setOrganizationId(orgId);
+        member.setRole(OrganizationRole.MEMBER);
+        template.insert(member);
+        var definition = new WorkflowDefinition();
+        definition.setId(workflow);
+        definition.setOrganizationId(orgId);
+        definition.setName("Synthetic QA workflow");
+        definition.setTasks(List.of(task("alpha",null)));
+        definition.setTrigger(TriggerConfig.builder().type(TriggerType.MANUAL).build());
+        definition.setInputs(List.of()); definition.setVariables(Map.of());
+        definition.setStatus(WorkflowStatus.PUBLISHED);
+        definition.setPublishedVersion(130);
+        template.insert(definition);
+        var snapshot = new WorkflowVersionSnapshotMapper().toSnapshot(definition,130,
+                WorkflowVersionSnapshotType.PUBLISHED,actor.getId().toHexString(),null,null,null);
+        snapshot.setId(UUID.randomUUID().toString());
+        template.insert(snapshot);
+    }
+
+    private static ManualAdmissionStore admissions(MongoClient client,MongoDatabase db,UserAccount actor,String org,byte[] key) {
+        var authorization = openVerified(client,db.getName(),new VerifiedActor(actor.getId(),org),Duration.ofSeconds(5))
+                .orElseThrow();
+        return new ManualAdmissionStore(client,db.getName(),CLOCK,LIMITS,key,authorization);
+    }
+    private static Command command(UserAccount actor,String org,String workflow,String key) {
+        return new Command(org,actor.getId().toHexString(),workflow,null,key);
+    }
+    private static Document guard(String org,long quotaCap) {
+        return new Document("_id",org).append("state","ACTIVE").append("revision",1L).append("zone","UTC")
+                .append("daily",quotaCap).append("monthly",quotaCap).append("testDaily",0L).append("testMonthly",0L)
+                .append("admissionSequence",0L).append("concurrencyState","READY").append("concurrencyEpoch",1L)
+                .append("concurrencyCap",1L).append("concurrencyInUse",0L);
+    }
+    private static Document guard(MongoDatabase db,String org) {
+        return db.getCollection(GUARDS).find(eq("_id",org)).first();
+    }
+    private static Document root(MongoDatabase db,Intent intent) {
+        return db.getCollection(ROOTS).find(eq("_id",intent.executionId())).first();
+    }
+    private static List<Document> rows(MongoDatabase db,String collection) {
+        return db.getCollection(collection).find().sort(new Document("_id",1)).into(new ArrayList<>());
+    }
+    private static WorkflowTask task(String id,String next) {
+        var task = new WorkflowTask();
+        task.setTaskId(id); task.setType(TaskType.DATA_TRANSFORM); task.setNextTaskId(next);
+        var params = new DataTransformTaskParameters();
+        params.setOperation(TransformOperation.CALCULATE_HASH); params.setExpression("SHA-256"); params.setInputData("abc");
+        task.setParameters(params);
+        return task;
+    }
+    private static Intent resolveDeliveredIntent(com.mongodb.client.MongoDatabase db, com.rabbitmq.client.GetResponse message) throws Exception {
+        assertNotNull(message);
+        var body=new com.fasterxml.jackson.databind.ObjectMapper().readTree(message.getBody());
+        assertTrue(body.isObject());
+        assertEquals(4,body.size());
+        assertTrue(body.path("schemaVersion").isIntegralNumber());
+        assertEquals(1,body.path("schemaVersion").intValue());
+        assertTrue(body.path("executionId").isTextual());
+        String executionId=body.path("executionId").textValue();
+        assertTrue(executionId.matches("[A-Za-z0-9_-]{1,128}"));
+        assertTrue(body.path("wakeGeneration").isIntegralNumber() && body.path("wakeGeneration").canConvertToLong());
+        long generation=body.path("wakeGeneration").longValue();
+        assertEquals(0L,generation); // this dormant vertical only handles initial generation
+        String intentId=executionId+":"+generation;
+        assertTrue(body.path("intentId").isTextual());
+        assertEquals(intentId,body.path("intentId").textValue());
+        assertEquals(intentId,message.getProps().getMessageId());
+        assertEquals(2,message.getProps().getDeliveryMode());
+        var durable=db.withReadPreference(com.mongodb.ReadPreference.primary())
+                .withReadConcern(com.mongodb.ReadConcern.MAJORITY).getCollection(OUTBOX)
+                .find(eq("_id",intentId)).first();
+        assertNotNull(durable);
+        assertEquals(1,durable.getInteger("schemaVersion"));
+        assertEquals(executionId,durable.getString("executionId"));
+        assertEquals(generation,durable.getLong("wakeGeneration"));
+        assertTrue(List.of("LEASED","SENT").contains(durable.getString("status")));
+        return new Intent(durable.getString("organizationId"),executionId,generation);
+    }
+}

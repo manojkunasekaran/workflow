@@ -76,6 +76,24 @@ final class MongoDurableGraphResolver {
      * propagate to the existing AdmissionTransactionRunner (sanitized by it).
      */
     Optional<CompatiblePlan> resolve(ClientSession session, Pin pin) {
+        return resolveValidated(session, pin).map(ResolvedSnapshot::plan);
+    }
+
+    /**
+     * QA-only native composition seam: return the newly mapped, exclusively
+     * owned exact published snapshot after identical strict raw/typed validation.
+     * No entity from a request or current draft. Not an authorization permit.
+     * Caller must bind the snapshot to the authoritative held root and prepare.
+     */
+    Optional<WorkflowVersion> resolveSnapshotForNativeProof(ClientSession session, Pin pin) {
+        return resolveValidated(session, pin).map(ResolvedSnapshot::snapshot);
+    }
+
+    private record ResolvedSnapshot(WorkflowVersion snapshot, CompatiblePlan plan) {
+        @Override public String toString() { return "ResolvedNativeSnapshot[redacted]"; }
+    }
+
+    private Optional<ResolvedSnapshot> resolveValidated(ClientSession session, Pin pin) {
         if (session == null || !session.hasActiveTransaction() || pin == null
                 || !canonical(pin.organizationId()) || !canonical(pin.definitionId())) return Optional.empty();
         // Equality may also match array elements and alternate BSON numeric types.
@@ -94,7 +112,8 @@ final class MongoDurableGraphResolver {
             // Actual Spring mapping, but only after strict raw checks of the projected structures,
             // type discriminators and scalars. No arbitrary polymorphic type or coercion accepted.
             WorkflowVersion snapshot = converter.read(WorkflowVersion.class,row);
-            return DurableLinearGraphValidator.validate(pin,snapshot);
+            return DurableLinearGraphValidator.validate(pin,snapshot)
+                    .map(plan -> new ResolvedSnapshot(snapshot, plan));
         } catch (RuntimeException malformed) {
             return Optional.empty(); // no raw payload, discriminator, driver detail or stack trace
         }
