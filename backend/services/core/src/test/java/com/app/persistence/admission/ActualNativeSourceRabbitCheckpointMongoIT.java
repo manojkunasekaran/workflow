@@ -275,11 +275,78 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     assertFalse(checkpointA.stage(unknownLease, secondIdentity, secondResult, expiry));
                     assertFalse(checkpointB.prepare(unknownLease, secondIdentity));
                     assertFalse(terminal.complete(unknownLease));
+                    assertFalse(checkpointA.complete(unknownLease, secondIdentity, secondResult, expiry, graph));
                     assertEquals(Boolean.TRUE, root(db, secondIntent).getBoolean("taskOccurrenceBlocked"));
                     assertEquals(0L, root(db, secondIntent).getLong("taskOccurrenceCursor"));
                     Document unknown = db.getCollection(OCCURRENCES).find(eq("_id", secondIntent.executionId() + ":0")).first();
                     assertEquals("OUTCOME_UNKNOWN", unknown.getString("state"));
                     assertFalse(unknown.containsKey("nativeCiphertext"));
+                    assertEquals(1L, guard(db, orgB).getLong("concurrencyInUse"));
+                    // Exact candidate and immutable plan are required; a different seal for the same identity is not proof.
+                    var differentSeal = NativeCoreQaBridge.sealActualMappedTask(protection, identity, source);
+                    assertFalse(checkpointA.complete(lease, identity, differentSeal, expiry, graph));
+                    assertFalse(checkpointA.complete(forged, identity, result, expiry, graph));
+                    var stale = new WorkerLeaseStore.Lease(lease.intent(), lease.owner(), lease.fence() + 1, lease.expiresAt());
+                    assertFalse(checkpointA.complete(stale, identity, result, expiry, graph));
+                    var occurrence = db.getCollection(OCCURRENCES);
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("fixtureBooleanResult", true));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.unset("fixtureBooleanResult"));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertextExpiresAt", Date.from(CLOCK.instant())));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertextExpiresAt", Date.from(expiry.plusSeconds(1))));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertextExpiresAt", Date.from(expiry)));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertext.ciphertext", new Binary(new byte[80])));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertext", encrypted));
+                    Document exactRow = occurrence.find(eq("_id", firstOccurrence)).first();
+                    assertEquals(1, occurrence.deleteOne(eq("_id", firstOccurrence)).getDeletedCount());
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.insertOne(exactRow);
+                    var roots = db.getCollection(ROOTS);
+                    Document exactPlan = root(db, firstIntent).get(NativeClassifiedResultStore.PLAN, Document.class);
+                    roots.updateOne(eq("_id", firstIntent.executionId()),
+                            com.mongodb.client.model.Updates.set(NativeClassifiedResultStore.PLAN + ".taskRef", "foreign-step"));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    roots.updateOne(eq("_id", firstIntent.executionId()),
+                            com.mongodb.client.model.Updates.set(NativeClassifiedResultStore.PLAN, exactPlan));
+                    // Real validator failures roll back occurrence/root, slot, guard and audit in full.
+                    Document beforeRoot = root(db, firstIntent), beforeGuard = guard(db, orgA);
+                    Document beforeOccurrence = occurrence.find(eq("_id", firstOccurrence)).first();
+                    Document beforeSlot = db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", firstIntent.executionId())).first();
+                    long beforeJournal = db.getCollection(JOURNAL).countDocuments(), beforeDelivery = db.getCollection(DELIVERY).countDocuments();
+                    for (String collection : List.of(JOURNAL, DELIVERY)) {
+                        db.runCommand(new Document("collMod", collection).append("validator",
+                                collection.equals(JOURNAL) ? new Document("action", new Document("$ne", "NATIVE_PROOF_TERMINAL_RELEASE"))
+                                        : new Document("status", new Document("$ne", "PENDING"))));
+                        try {
+                            assertThrows(NativeClassifiedResultStore.StoreUnavailable.class,
+                                    () -> checkpointA.complete(lease, identity, result, expiry, graph));
+                            assertEquals(beforeRoot, root(db, firstIntent));
+                            assertEquals(beforeGuard, guard(db, orgA));
+                            assertEquals(beforeOccurrence, occurrence.find(eq("_id", firstOccurrence)).first());
+                            assertEquals(beforeSlot, db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", firstIntent.executionId())).first());
+                            assertEquals(beforeJournal, db.getCollection(JOURNAL).countDocuments());
+                            assertEquals(beforeDelivery, db.getCollection(DELIVERY).countDocuments());
+                        } finally { db.runCommand(new Document("collMod", collection).append("validator", new Document())); }
+                    }
+                    var graphB = MongoDurableGraphResolver.openVerified(clientB, name,
+                            new MongoTemplate(clientB, name).getConverter(), Duration.ofSeconds(5)).orElseThrow();
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graphB)); // wrong client resolver
+                    var executor = Executors.newFixedThreadPool(2);
+                    try {
+                        var barrier = new CountDownLatch(2);
+                        var one = executor.submit(() -> { barrier.countDown(); assertTrue(barrier.await(5, TimeUnit.SECONDS)); return checkpointA.complete(lease, identity, result, expiry, graph); });
+                        var two = executor.submit(() -> { barrier.countDown(); assertTrue(barrier.await(5, TimeUnit.SECONDS)); return checkpointB.complete(lease, identity, result, expiry, graphB); });
+                        assertNotEquals(one.get(30, TimeUnit.SECONDS), two.get(30, TimeUnit.SECONDS));
+                    } finally { executor.shutdownNow(); }
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    assertEquals(NativeClassifiedResultStore.TERMINAL, root(db, firstIntent).getString("status"));
+                    assertEquals(0L, guard(db, orgA).getLong("concurrencyInUse"));
+                    assertEquals("RELEASED", db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", firstIntent.executionId())).first().getString("status"));
+                    assertNotNull(occurrence.find(eq("_id", firstOccurrence)).first().getDate("nativeTerminalAt"));
+                    assertEquals(1L, db.getCollection(JOURNAL).countDocuments(eq("action", "NATIVE_PROOF_TERMINAL_RELEASE")));
                     assertEquals(1L, guard(db, orgB).getLong("concurrencyInUse"));
                     assertEquals(1L, db.getCollection(JOURNAL).countDocuments(eq("action", "NATIVE_PROOF_CIPHERTEXT_STAGED")));
                     assertEquals(1L, db.getCollection(JOURNAL).countDocuments(eq("action", "NATIVE_PROOF_OUTCOME_UNKNOWN")));
@@ -314,7 +381,7 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     assertEquals(3L, sourceGuards.find(eq("_id", actorScope.guardId())).first().getLong("serialization"));
                     assertEquals(2L, sourceGuards.find(eq("_id", orgBScope.guardId())).first().getLong("serialization"));
                     assertNull(channel.basicGet("qa.native.chain.queue", true));
-                    System.out.println("PASS: actual source-fenced admission, missing guard denied, coordinated republish and revoke, held root immutable mapped snapshot, genuine Rabbit SENT and LEASED delivery, actual core native hash, JCA encrypted Mongo checkpoint, duplicate/foreign/unknown denied, both slots held; no business terminal or KMS");
+                    System.out.println("PASS: actual source-fenced admission, missing guard denied, coordinated republish and revoke, held root immutable mapped snapshot, genuine Rabbit SENT and LEASED delivery, actual core native hash, JCA encrypted Mongo checkpoint, duplicate/foreign/unknown denied, exact native QA terminal releases one slot; unknown retains slot; no business terminal or KMS");
                 }
             } finally { db.drop(); }
         }

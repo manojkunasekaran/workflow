@@ -1,8 +1,8 @@
-name: QA ONLY source guarded native Rabbit ciphertext checkpoint
+name: QA ONLY source guarded native Rabbit encrypted terminal proof
 
 on:
   push:
-    branches: [dot/qa-source-guarded-native-chain-dec31]
+    branches: [dot/qa-source-guarded-native-terminal-dec31]
 
 permissions:
   contents: read
