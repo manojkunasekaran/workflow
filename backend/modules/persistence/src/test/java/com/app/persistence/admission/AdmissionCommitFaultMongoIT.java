@@ -27,14 +27,21 @@ class AdmissionCommitFaultMongoIT {
         int n=Integer.parseInt(port); assertTrue(n>0 && n<=65535);
         String uri="mongodb://127.0.0.1:"+n+"/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true&readConcernLevel=majority&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000";
         String appName="wap-qa-commit-fault-"+UUID.randomUUID();
-        List<BsonDocument> commits=Collections.synchronizedList(new ArrayList<>());
+        record CommitIdentity(String binaryId, byte subtype, long txnNumber) {}
+        List<CommitIdentity> commits=Collections.synchronizedList(new ArrayList<>());
+        List<Set<String>> lsidShapes=Collections.synchronizedList(new ArrayList<>());
         AtomicInteger faults=new AtomicInteger();
         var settings=MongoClientSettings.builder().applyConnectionString(new ConnectionString(uri)).applicationName(appName)
             .addCommandListener(new CommandListener() {
                 @Override public void commandStarted(CommandStartedEvent e) {
                     if ("commitTransaction".equals(e.getCommandName())) {
                         var cmd=e.getCommand();
-                        commits.add(new BsonDocument("lsid",cmd.get("lsid")).append("txnNumber",cmd.get("txnNumber")));
+                        var lsid=cmd.getDocument("lsid");
+                        var id=lsid.getBinary("id");
+                        // Freeze the command-event UUID bytes/type and txn number at capture time.
+                        commits.add(new CommitIdentity(Base64.getEncoder().encodeToString(id.getData().clone()),
+                                id.getType(),cmd.getInt64("txnNumber").getValue()));
+                        lsidShapes.add(Set.copyOf(lsid.keySet()));
                     }
                 }
                 @Override public void commandFailed(CommandFailedEvent e) {
@@ -69,11 +76,12 @@ class AdmissionCommitFaultMongoIT {
                     .append("data",new Document("failCommands",List.of("commitTransaction")).append("appName",appName)
                     .append("errorCode",1).append("errorLabels",List.of("UnknownTransactionCommitResult"))));
                 var command=new Command("org","actor","workflow",null,"key");
+                assertTrue(commits.isEmpty(),"fixture setup must not issue any commits on monitored client");
                 Outcome accepted=store.admit(command);
                 assertEquals(Decision.ACCEPTED,accepted.decision());
                 assertEquals(2,faults.get(),"two actual server-injected labelled failures expected");
                 assertEquals(3,commits.size(),"two failed commit commands plus successful same transaction");
-                System.out.println("QA diagnostic: resolver calls="+resolves.get()+"; commit lsid distinct="+commits.stream().map(x->x.get("lsid")).distinct().count()+"; txnNumber distinct="+commits.stream().map(x->x.get("txnNumber")).distinct().count()+"; txnNumber present="+commits.stream().filter(x->x.get("txnNumber")!=null).count()+"; lsid present="+commits.stream().filter(x->x.get("lsid")!=null).count());
+                System.out.println("QA diagnostic: resolver calls="+resolves.get()+"; UUID bytes distinct="+commits.stream().map(CommitIdentity::binaryId).distinct().count()+"; subtype distinct="+commits.stream().map(CommitIdentity::subtype).distinct().count()+"; txnNumber distinct="+commits.stream().map(CommitIdentity::txnNumber).distinct().count()+"; lsid key shapes="+lsidShapes.stream().distinct().toList());
                 assertEquals(1,resolves.get(),"admission body did not replay");
                 assertEquals(1,commits.stream().distinct().count(),"same logical session and transaction number");
                 assertCounts(db,accepted.rootId());
