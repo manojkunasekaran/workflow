@@ -185,6 +185,151 @@ class SourceFencedManualAdmissionMongoIT {
         }
     }
 
+    @Test
+    void actualPublicationWriterSerializesWithAdmissionAndRollsBackPointer() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port);
+        assertTrue(port.matches("[0-9]{1,5}"));
+        int number = Integer.parseInt(port);
+        assertTrue(number > 0 && number <= 65535);
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + number
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
+                + "&connectTimeoutMS=5000&socketTimeoutMS=10000");
+        var observer = new SourceGuardCommandObserver();
+        var settings = MongoClientSettings.builder().applyConnectionString(uri).addCommandListener(observer).build();
+        try (var clientA = MongoClients.create(settings); var clientB = MongoClients.create(uri)) {
+            var hello = clientA.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            String name = "wap_qa_actual_publication_" + UUID.randomUUID().toString().replace("-", "");
+            var db = clientA.getDatabase(name);
+            var template = new MongoTemplate(clientA, name);
+            var mapper = new WorkflowVersionSnapshotMapper();
+            String org = new ObjectId().toHexString(), workflow = UUID.randomUUID().toString();
+            var actor = user(SignInMethod.OAUTH, false);
+            var member = membership(actor, org, OrganizationRole.ORGANIZATION_ADMIN);
+            var def = definition(workflow, org, 130);
+            def.setDraftVersion(131);
+            var verified = new VerifiedActor(actor.getId(), org);
+            var actorScope = ScopedSourceWriteFence.Scope.actor(actor.getId());
+            var orgScope = ScopedSourceWriteFence.Scope.organization(org);
+            byte[] key = new byte[32]; Arrays.fill(key, (byte) 83);
+            var pool = Executors.newSingleThreadExecutor();
+            try {
+                template.insert(organization(org)); template.insert(actor); template.insert(member); template.insert(def);
+                var old = template.insert(snapshot(mapper,def,130,WorkflowVersionSnapshotType.PUBLISHED,actor));
+                var approved = template.insert(snapshot(mapper,def,131,WorkflowVersionSnapshotType.PUBLISHED,actor));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS)
+                        .createIndex(memberKeys(),new IndexOptions().unique(true).name(MEMBER_INDEX));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS)
+                        .createIndex(versionKeys(),new IndexOptions().unique(true).name(VERSION_INDEX));
+                var store = ManualAdmissionStore.openSourceFenced(clientA,name,CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).orElseThrow();
+                store.createSchemaForVerifiedEmptyFixture();
+                db.getCollection(GUARDS).insertOne(new Document("_id",org).append("state","ACTIVE")
+                        .append("revision",1L).append("zone","UTC").append("daily",3L).append("monthly",3L)
+                        .append("testDaily",0L).append("testMonthly",0L).append("admissionSequence",0L));
+                db.createCollection(ScopedSourceWriteFence.COLLECTION);
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(fixtureRow(actorScope),fixtureRow(orgScope)));
+                var publisher = DormantPublicationControlStore.openSourceFenced(clientB,name,CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).orElseThrow();
+                var shadow = DormantPublicationControlStore.openVerified(clientB,name,CLOCK,LIMITS,key,Duration.ofSeconds(5)).orElseThrow();
+                for (String collection : List.of(DormantPublicationControlStore.CONTROLS, DormantPublicationControlStore.AUTHORITIES,
+                        DormantPublicationControlStore.OPERATIONS, DormantPublicationControlStore.RECONCILIATION)) db.createCollection(collection);
+                db.getCollection(DormantPublicationControlStore.CONTROLS).createIndex(new Document("organizationId",1).append("workflowId",1),new IndexOptions().unique(true));
+                db.getCollection(DormantPublicationControlStore.AUTHORITIES).createIndex(new Document("organizationId",1).append("workflowId",1).append("actorRef",1),new IndexOptions().unique(true));
+                db.getCollection(DormantPublicationControlStore.RECONCILIATION).createIndex(new Document("organizationId",1).append("workflowId",1).append("desiredGeneration",1),new IndexOptions().unique(true));
+                String actorRef = actor.getId().toHexString();
+                String controlId = publisher.controlKey(org,workflow), authorityId = publisher.authorityKey(org,workflow,actorRef);
+                var controls = db.getCollection(DormantPublicationControlStore.CONTROLS);
+                var grants = db.getCollection(DormantPublicationControlStore.AUTHORITIES);
+                var defs = db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
+                var versions = db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
+                var scope = new Document("schemaVersion",1).append("organizationId",org).append("workflowId",workflow);
+                var control = new Document(scope).append("_id",controlId).append("sourceMode","SOURCE_POINTER_QA")
+                        .append("state","READY").append("revision",1L).append("generation",0L)
+                        .append("desiredState","PUBLISHED").append("desiredVersion",130).append("lastPublishedVersion",130)
+                        .append("expectedSourceStatus","PUBLISHED").append("expectedSourceVersion",130).append("expectedSourceDraftVersion",131)
+                        .append("approvedVersion",131).append("approvedSnapshotId",approved.getId()).append("appliedBindingState","UNVERIFIED");
+                var grant = new Document(scope).append("_id",authorityId).append("actorRef",actorRef)
+                        .append("state","ACTIVE").append("revision",1L).append("fence",0L).append("canPublish",true);
+                controls.insertOne(control); grants.insertOne(grant);
+                var source = defs.find(eq("_id",workflow)).first();
+                var oldSnapshot = versions.find(eq("_id",old.getId())).first();
+                var approvedSnapshot = versions.find(eq("_id",approved.getId())).first();
+                var publish = new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,1L,0L,
+                        DormantPublicationControlStore.Action.PUBLISH_APPROVED,131,"publish");
+                assertEquals(DormantPublicationControlStore.Decision.UNAVAILABLE,shadow.transition(publish).decision());
+                // A missing preapproved version or a stale draft version must not become a real pointer.
+                controls.updateOne(eq("_id",controlId),combine(set("approvedVersion",132),set("approvedSnapshotId",UUID.randomUUID().toString())));
+                var missing = new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,1L,0L,
+                        DormantPublicationControlStore.Action.PUBLISH_APPROVED,132,"missing");
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(missing).decision());
+                controls.replaceOne(eq("_id",controlId), control);
+                defs.updateOne(eq("_id",workflow),set("draftVersion",132));
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(publish).decision());
+                defs.replaceOne(eq("_id",workflow),source);
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).updateOne(eq("_id",member.getId()),set("role","MEMBER"));
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(publish).decision());
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).updateOne(eq("_id",member.getId()),set("role","ORGANIZATION_ADMIN"));
+                assertEquals(source,defs.find(eq("_id",workflow)).first());
+                assertEquals(control,controls.find(eq("_id",controlId)).first());
+                assertEquals(0L,db.getCollection(JOURNAL).countDocuments());
+                // Pause actual admission on stale source snapshot and invoke actual staged pointer writer.
+                var published = new AtomicReference<DormantPublicationControlStore.Outcome>();
+                var cmd = new Command(org,actorRef,workflow,null,"race-publish");
+                var won = race(pool,observer,()->store.admit(cmd),()->published.set(publisher.transition(publish)));
+                assertEquals(DormantPublicationControlStore.Decision.ACCEPTED,published.get().decision());
+                assertEquals(ACCEPTED,won.decision()); assertEquals(131,won.version());
+                assertEquals(131,defs.find(eq("_id",workflow)).first().getInteger("publishedVersion"));
+                assertEquals(131,controls.find(eq("_id",controlId)).first().getInteger("expectedSourceVersion"));
+                assertEquals(1L,db.getCollection(ROOTS).countDocuments());
+                var after = controls.find(eq("_id",controlId)).first();
+                var afterGrant = grants.find(eq("_id",authorityId)).first();
+                var afterSource = defs.find(eq("_id",workflow)).first();
+                var afterActor = row(db,actorScope); var afterOrg = row(db,orgScope);
+                var intent = db.getCollection(DormantPublicationControlStore.RECONCILIATION).find().first();
+                assertEquals("BLOCKED",intent.get("status")); assertFalse(intent.containsKey("dueAt"));
+                assertEquals("PUBLICATION_SOURCE_POINTER_QA",db.getCollection(JOURNAL).find(eq("_id",published.get().eventId())).first().get("action"));
+                var unpublish = new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,2L,1L,
+                        DormantPublicationControlStore.Action.UNPUBLISH,null,"unpublish");
+                // Last-write rejection rolls back pointer, source counters, control, grant and audit atomically.
+                db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document("sinkId","FAIL_QA_VALIDATOR")));
+                assertEquals(DormantPublicationControlStore.Decision.UNAVAILABLE,publisher.transition(unpublish).decision());
+                assertEquals(afterSource,defs.find(eq("_id",workflow)).first());
+                assertEquals(after,controls.find(eq("_id",controlId)).first());
+                assertEquals(afterGrant,grants.find(eq("_id",authorityId)).first());
+                assertEquals(afterActor,row(db,actorScope)); assertEquals(afterOrg,row(db,orgScope));
+                assertEquals(2L,db.getCollection(JOURNAL).countDocuments()); assertEquals(2L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(1L,db.getCollection(DormantPublicationControlStore.RECONCILIATION).countDocuments());
+                db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document()));
+                // Actual unpublish races fresh admission, which retries and must deny without charging.
+                var disabled = new AtomicReference<DormantPublicationControlStore.Outcome>();
+                var denied = race(pool,observer,()->store.admit(new Command(org,actorRef,workflow,null,"race-unpublish")),
+                        ()->disabled.set(publisher.transition(unpublish)));
+                assertEquals(DormantPublicationControlStore.Decision.ACCEPTED,disabled.get().decision());
+                assertEquals(DENIED,denied.decision()); assertNull(denied.rootId());
+                assertEquals("DRAFT",defs.find(eq("_id",workflow)).first().get("status"));
+                assertNull(defs.find(eq("_id",workflow)).first().get("publishedVersion"));
+                assertEquals(131,controls.find(eq("_id",controlId)).first().getInteger("lastPublishedVersion"));
+                assertEquals(REPLAYED,store.admit(cmd).decision());
+                assertEquals(DormantPublicationControlStore.Decision.REPLAYED,publisher.transition(publish).decision());
+                assertEquals(DormantPublicationControlStore.Decision.REPLAYED,publisher.transition(unpublish).decision());
+                assertEquals(1L,db.getCollection(ROOTS).countDocuments());
+                for (Document usage : db.getCollection(USAGE).find()) assertEquals(1L,usage.getLong("count"));
+                assertEquals(3L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(3L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(2L,db.getCollection(DormantPublicationControlStore.RECONCILIATION).countDocuments());
+                assertEquals(oldSnapshot,versions.find(eq("_id",old.getId())).first());
+                assertEquals(approvedSnapshot,versions.find(eq("_id",approved.getId())).first());
+                assertEquals(2,observer.writeConflicts.get());
+                System.out.println("PASS: actual source-ready publication pointer and blocked intents; two real admission conflicts publish/re-pin and unpublish/deny; missing snapshot, stale draft, member deny; rollback, replay and immutable snapshots");
+            } finally {
+                pool.shutdownNow(); assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS)); db.drop();
+            }
+        }
+    }
+
     private static Outcome race(ExecutorService pool,SourceGuardCommandObserver observer,Callable<Outcome> read,Runnable write) throws Exception {
         var pause=new Pause();
         assertTrue(observer.next.compareAndSet(null,pause));

@@ -118,7 +118,14 @@ public final class MongoManualAdmissionAuthorization implements ManualAdmissionS
                 && canonical(command.workflowId());
     }
 
-    private boolean hasMembership(ClientSession session) {
+    private boolean hasMembership(ClientSession session) { return hasMembership(session, false); }
+
+    boolean canAdministerPublication(ClientSession session, String org, String actorRef) {
+        return actor.organizationId().equals(org) && actor.userId().toHexString().equals(actorRef)
+                && hasMembership(session, true);
+    }
+
+    private boolean hasMembership(ClientSession session, boolean adminOnly) {
         // Existing account + actual tenant membership, never global platformAdmin fallback.
         // DEMO and unknown sign-in methods are outside this dormant production-pool slice.
         String actorHex = actor.userId().toHexString();
@@ -137,7 +144,7 @@ public final class MongoManualAdmissionAuthorization implements ManualAdmissionS
         Object role = member.get("role");
         return member.get("_id") instanceof ObjectId && actor.userId().equals(member.get("userId"))
                 && org.equals(member.get("organizationId"))
-                && (OrganizationRole.MEMBER.name().equals(role) || OrganizationRole.ORGANIZATION_ADMIN.name().equals(role));
+                && ((!adminOnly && OrganizationRole.MEMBER.name().equals(role)) || OrganizationRole.ORGANIZATION_ADMIN.name().equals(role));
     }
 
     private Document definition(ClientSession session,String id) {
