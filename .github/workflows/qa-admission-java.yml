@@ -2,7 +2,7 @@ name: QA Java admission transaction runner
 
 on:
   push:
-    branches: [dot/qa-admission-authority-slot-dec31]
+    branches: [dot/qa-pre-dispatch-cancel-dec31]
     paths:
       - '.github/workflows/qa-admission-java.yml'
       - 'test-fixtures/admission-java/**'
@@ -48,7 +48,7 @@ jobs:
           fi
           export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
           cd backend
-          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT,ManualAdmissionStoreMongoIT,OrganizationQuotaPolicyStoreMongoIT,OrganizationQuotaUsageStoreMongoIT,MongoManualAdmissionAuthorizationIT,DispatchOutboxStoreMongoIT,WorkerLeaseStoreMongoIT,WorkerConcurrencySlotsMongoIT,SourceAuthorityWorkerSlotsMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT,ManualAdmissionStoreMongoIT,OrganizationQuotaPolicyStoreMongoIT,OrganizationQuotaUsageStoreMongoIT,MongoManualAdmissionAuthorizationIT,DispatchOutboxStoreMongoIT,WorkerLeaseStoreMongoIT,WorkerConcurrencySlotsMongoIT,SourceAuthorityWorkerSlotsMongoIT,PreDispatchCancellationMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           report=modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.AdmissionTransactionRunnerMongoIT.xml
           # The explicit IT must run, never silently pass as no tests or a skip.
           store_report=modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.ManualAdmissionStoreMongoIT.xml
@@ -59,14 +59,15 @@ jobs:
           worker_report=modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.WorkerLeaseStoreMongoIT.xml
           slot_report=modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.WorkerConcurrencySlotsMongoIT.xml
           composed_report=modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.SourceAuthorityWorkerSlotsMongoIT.xml
-          python3 - "$report" "$store_report" "$policy_report" "$usage_report" "$authority_report" "$dispatch_report" "$worker_report" "$slot_report" "$composed_report" <<'PY'
+          cancel_report=modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.PreDispatchCancellationMongoIT.xml
+          python3 - "$cancel_report" "$report" "$store_report" "$policy_report" "$usage_report" "$authority_report" "$dispatch_report" "$worker_report" "$slot_report" "$composed_report" <<'PY'
           import sys
           import xml.etree.ElementTree as ET
           for report in sys.argv[1:]:
               root = ET.parse(report).getroot()
               assert root.attrib["tests"] == "1"
               assert all(root.attrib[k] == "0" for k in ("failures", "errors", "skipped"))
-          print("Verified all nine real Java driver integration tests passed")
+          print("Verified all ten real Java driver integration tests passed")
           PY
       - name: Bounded synthetic fixture logs on failure
         if: failure()
