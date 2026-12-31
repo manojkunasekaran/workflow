@@ -367,7 +367,7 @@ public final class DormantPublicationControlStore {
         Object desiredVersion = c.get("desiredVersion");
         boolean desire = ("UNPUBLISHED".equals(c.get("desiredState")) && desiredVersion == null)
                 || ("PUBLISHED".equals(c.get("desiredState"))
-                    && desiredVersion instanceof Integer v && v > 0 && v == highWater);
+                    && desiredVersion instanceof Integer v && v > 0 && v.equals(highWater));
         Object approved = c.get("approvedVersion"), approvedId = c.get("approvedSnapshotId");
         boolean approval = (approved == null && approvedId == null)
                 || (approved instanceof Integer v && v > highWater && approvedId instanceof String s && canonical(s));

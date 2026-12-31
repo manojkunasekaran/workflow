@@ -264,16 +264,6 @@ class SourceFencedManualAdmissionMongoIT {
                 controls.updateOne(eq("_id",controlId),combine(set("approvedVersion",132),set("approvedSnapshotId",UUID.randomUUID().toString())));
                 var missing = new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,1L,0L,
                         DormantPublicationControlStore.Action.PUBLISH_APPROVED,132,"missing");
-                // QA diagnostic: same private transaction body in throwaway caller-owned session, so a hidden
-                // runner failure surfaces as a fixture stack trace. No state writes survive this aborted session.
-                try (var diagnostic = begin(clientB)) {
-                    var direct = DormantPublicationControlStore.class.getDeclaredMethod("execute", ClientSession.class,
-                            Instant.class, DormantPublicationControlStore.Command.class, String.class, String.class);
-                    direct.setAccessible(true);
-                    var observed = (DormantPublicationControlStore.Outcome) direct.invoke(publisher,diagnostic,CLOCK.instant(),missing,"fixture-diagnostic","fixture-diagnostic");
-                    assertEquals(DormantPublicationControlStore.Decision.DENIED,observed.decision(),"Direct fixture body");
-                    diagnostic.abortTransaction();
-                }
                 assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(missing).decision());
                 controls.replaceOne(eq("_id",controlId), control);
                 defs.updateOne(eq("_id",workflow),set("draftVersion",132));
@@ -282,6 +272,10 @@ class SourceFencedManualAdmissionMongoIT {
                 db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).updateOne(eq("_id",member.getId()),set("role","MEMBER"));
                 assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(publish).decision());
                 db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).updateOne(eq("_id",member.getId()),set("role","ORGANIZATION_ADMIN"));
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).deleteOne(eq("_id",orgScope.guardId()));
+                assertEquals(DormantPublicationControlStore.Decision.UNAVAILABLE,publisher.transition(publish).decision());
+                assertEquals(fixtureRow(actorScope),row(db,actorScope));
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).insertOne(fixtureRow(orgScope));
                 assertEquals(source,defs.find(eq("_id",workflow)).first());
                 assertEquals(control,controls.find(eq("_id",controlId)).first());
                 assertEquals(0L,db.getCollection(JOURNAL).countDocuments());
@@ -325,6 +319,12 @@ class SourceFencedManualAdmissionMongoIT {
                 assertEquals(REPLAYED,store.admit(cmd).decision());
                 assertEquals(DormantPublicationControlStore.Decision.REPLAYED,publisher.transition(publish).decision());
                 assertEquals(DormantPublicationControlStore.Decision.REPLAYED,publisher.transition(unpublish).decision());
+                var reuse = new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,3L,2L,
+                        DormantPublicationControlStore.Action.PUBLISH_APPROVED,131,"reuse-old");
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(reuse).decision());
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).updateOne(eq("_id",member.getId()),set("role","MEMBER"));
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(publish).decision());
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(unpublish).decision());
                 assertEquals(1L,db.getCollection(ROOTS).countDocuments());
                 for (Document usage : db.getCollection(USAGE).find()) assertEquals(1L,usage.getLong("count"));
                 assertEquals(3L,db.getCollection(JOURNAL).countDocuments());
