@@ -7,7 +7,8 @@ import type { FormPublicView, FormSubmitResponse } from '@/types/form';
 import PublicFormPage from '../PublicFormPage';
 import { navigateToPublicFormCompletion, resolvePublicFormRedirect } from '../lib/publicFormRedirect';
 
-vi.mock('@/api/formPublicApi', () => ({
+vi.mock('@/api/formPublicApi', async importOriginal => ({
+    ...await importOriginal<typeof import('@/api/formPublicApi')>(),
     fetchPublicForm: vi.fn(),
     submitPublicForm: vi.fn(),
 }));
@@ -154,10 +155,21 @@ describe('Public form identity and completion lifecycle', () => {
         expect(pending).toBeDisabled();
         fireEvent.click(pending);
         expect(submitPublicForm).toHaveBeenCalledTimes(1);
-        await act(async () => submit.reject(new Error('Try again later')));
-        expect(screen.getByText('Try again later')).toBeInTheDocument();
+        await act(async () => submit.reject(new Error('private diagnostic: token=secret')));
+        expect(screen.getByRole('alert')).toHaveTextContent('We could not confirm your submission. Check with the form owner before trying again.');
+        expect(screen.queryByText(/private diagnostic/)).not.toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
         expect(navigateToPublicFormCompletion).not.toHaveBeenCalled();
+    });
+
+    it('announces loading and hides untrusted current load diagnostics', async () => {
+        const first = deferred<FormPublicView>();
+        vi.mocked(fetchPublicForm).mockReturnValue(first.promise);
+        render(app());
+        expect(screen.getByRole('status', { name: 'Loading form' })).toBeInTheDocument();
+        await act(async () => first.reject(new Error('private diagnostic: secret tenant data')));
+        expect(screen.getByRole('alert')).toHaveTextContent('Unable to load this form right now. Please try again later.');
+        expect(screen.queryByText(/private diagnostic/)).not.toBeInTheDocument();
     });
 
     it('navigates once after a current submission commits COMPLETE', async () => {

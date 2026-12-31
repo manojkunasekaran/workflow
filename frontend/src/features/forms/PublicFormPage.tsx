@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { fetchPublicForm, submitPublicForm } from '@/api/formPublicApi';
+import { fetchPublicForm, submitPublicForm, publicFormErrorMessage } from '@/api/formPublicApi';
 import { FormRenderer } from '@/features/forms/FormRenderer';
 import type { FormPublicView } from '@/types/form';
 import { Loader2 } from 'lucide-react';
@@ -39,7 +39,7 @@ function PublicFormSession({ slug, testMode }: { slug: string; testMode: boolean
             },
             (e: unknown) => {
                 if (cancelled) return;
-                setError(e instanceof Error ? e.message : 'Failed to load form');
+                setError(publicFormErrorMessage(e, 'load'));
                 setLoading(false);
             },
         );
@@ -72,7 +72,7 @@ function PublicFormSession({ slug, testMode }: { slug: string; testMode: boolean
         } catch (e) {
             // A current submission still reports failure through FormRenderer;
             // an obsolete session must not publish its diagnostic.
-            if (active.current) throw e;
+            if (active.current) throw new Error(publicFormErrorMessage(e, 'submit'));
         } finally {
             submitting.current = false;
         }
@@ -80,8 +80,8 @@ function PublicFormSession({ slug, testMode }: { slug: string; testMode: boolean
 
     if (loading) {
         return (
-            <div className="flex min-h-screen items-center justify-center">
-                <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+            <div role="status" aria-label="Loading form" className="flex min-h-screen items-center justify-center">
+                <Loader2 aria-hidden="true" className="h-8 w-8 animate-spin text-muted-foreground" />
             </div>
         );
     }
@@ -89,7 +89,7 @@ function PublicFormSession({ slug, testMode }: { slug: string; testMode: boolean
     if (error || !view) {
         return (
             <div className="flex min-h-screen items-center justify-center p-6">
-                <p className="text-destructive text-sm">{error ?? 'Form not found'}</p>
+                <p role="alert" className="text-destructive text-sm">{error ?? 'Form not found'}</p>
             </div>
         );
     }

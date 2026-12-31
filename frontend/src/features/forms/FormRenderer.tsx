@@ -305,7 +305,7 @@ export function FormRenderer({
                 </div>
             )}
 
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
+            {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
 
             {!hideSubmitButton ? (
                 <Button type="submit" disabled={disabled || submitting}>

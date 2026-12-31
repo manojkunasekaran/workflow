@@ -100,7 +100,7 @@ jobs:
 
       # Incrementally enforce lint on the reviewed public-form safety boundary.
       - name: Strict lint (public form)
-        run: yarn eslint src/features/forms/PublicFormPage.tsx src/features/forms/FormRenderer.tsx src/features/forms/lib/publicFormRedirect.ts src/features/forms/__tests__/PublicFormPage.test.tsx src/features/forms/__tests__/FormRenderer.test.tsx --max-warnings 0
+        run: yarn eslint src/api/formPublicApi.ts src/api/__tests__/formPublicApi.test.ts src/features/forms/PublicFormPage.tsx src/features/forms/FormRenderer.tsx src/features/forms/lib/publicFormRedirect.ts src/features/forms/__tests__/PublicFormPage.test.tsx src/features/forms/__tests__/FormRenderer.test.tsx --max-warnings 0
 
       - name: Strict lint (quota view contract)
         run: yarn eslint src/features/settings/components/quota/quotaUsage.ts src/features/settings/components/quota/__tests__/quotaUsage.test.ts --max-warnings 0
