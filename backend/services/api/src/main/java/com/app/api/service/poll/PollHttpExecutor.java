@@ -1,6 +1,9 @@
 package com.app.api.service.poll;
 
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.service.auth.CredentialAuthResolver;
+import com.app.common.exception.ValidationException;
+import com.app.common.net.OutboundUrlGuard;
 import com.app.common.model.trigger.PollHttpConfig;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -17,6 +20,10 @@ import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.client.ResourceAccessException;
 
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.Proxy;
+import java.net.URI;
 import java.time.Duration;
 import java.util.Objects;
 
@@ -29,6 +36,7 @@ public class PollHttpExecutor {
 
     private final CredentialAuthResolver credentialAuthResolver;
     private final ObjectMapper objectMapper;
+    private final WorkflowSecurityProperties securityProperties;
 
     /**
      * @param organizationId the organization that owns the trigger; credentials are resolved within it
@@ -44,10 +52,18 @@ public class PollHttpExecutor {
                     .failureReason(PollHttpResult.FailureReason.URL_REQUIRED)
                     .build();
         }
-        return executeRequest(httpConfig, organizationId, lastEtag);
+        // Reject an unapproved target before resolving/refreshing any credential or building a request.
+        long start = System.currentTimeMillis();
+        URI target;
+        try {
+            target = OutboundUrlGuard.requireAllowed(httpConfig.getUrl(), securityProperties.isAllowPrivateOutbound());
+        } catch (ValidationException e) {
+            return failedRequest(PollHttpResult.FailureReason.DESTINATION_DENIED, start);
+        }
+        return executeRequest(httpConfig, organizationId, lastEtag, target);
     }
 
-    private PollHttpResult executeRequest(PollHttpConfig httpConfig, String organizationId, String lastEtag) {
+    private PollHttpResult executeRequest(PollHttpConfig httpConfig, String organizationId, String lastEtag, URI target) {
         HttpHeaders headers = buildHeaders(httpConfig, lastEtag);
         credentialAuthResolver.applyAuth(httpConfig.getCredentialId(), organizationId, headers);
 
@@ -59,8 +75,12 @@ public class PollHttpExecutor {
 
         long start = System.currentTimeMillis();
         try {
-            ResponseEntity<String> response = PollHttpRetryPolicy.executeWithRetry(() ->
-                    restTemplate.exchange(httpConfig.getUrl(), method, requestEntity, String.class));
+            ResponseEntity<String> response = PollHttpRetryPolicy.executeWithRetry(() -> {
+                // Recheck immediately before each attempt, including retries after backoff.
+                // This is a preflight only: the HTTP client still resolves the host itself.
+                URI approved = OutboundUrlGuard.requireAllowed(target.toString(), securityProperties.isAllowPrivateOutbound());
+                return restTemplate.exchange(approved, method, requestEntity, String.class);
+            });
             long durationMs = System.currentTimeMillis() - start;
 
             if (response.getStatusCode() == HttpStatus.NOT_MODIFIED) {
@@ -88,6 +108,8 @@ public class PollHttpExecutor {
                     .rawBody(rawBody)
                     .etag(extractEtag(response.getHeaders()))
                     .build();
+        } catch (ValidationException e) {
+            return failedRequest(PollHttpResult.FailureReason.DESTINATION_DENIED, start);
         } catch (HttpStatusCodeException e) {
             long durationMs = System.currentTimeMillis() - start;
             return failedStatus(e.getStatusCode().value(), durationMs);
@@ -141,12 +163,24 @@ public class PollHttpExecutor {
         Duration timeout = Duration.ofMillis(timeoutMs);
         return new RestTemplateBuilder()
                 .requestFactory(() -> {
-                    SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+                    SimpleClientHttpRequestFactory factory = new NoRedirectRequestFactory();
+                    // The validated host is a direct target, not an implicit system HTTP proxy.
+                    factory.setProxy(Proxy.NO_PROXY);
                     factory.setConnectTimeout(timeout);
                     factory.setReadTimeout(timeout);
                     return factory;
                 })
                 .build();
+    }
+
+    // SimpleClientHttpRequestFactory normally follows GET redirects. Disable them after
+    // Spring prepares the connection for every HTTP method, while retaining native TLS checks.
+    private static final class NoRedirectRequestFactory extends SimpleClientHttpRequestFactory {
+        @Override
+        protected void prepareConnection(HttpURLConnection connection, String httpMethod) throws IOException {
+            super.prepareConnection(connection, httpMethod);
+            connection.setInstanceFollowRedirects(false);
+        }
     }
 
     private Object buildBody(PollHttpConfig httpConfig) {
