@@ -30,6 +30,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify SARIF evidence projection
+        run: python3 -m unittest discover -s .github/scripts -p test_codeql_summary.py
+
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
         with:
@@ -41,3 +44,16 @@ jobs:
         uses: github/codeql-action/analyze@v3
         with:
           category: "/language:${{ matrix.language }}"
+
+      - name: Report actual CodeQL findings (evidence, not release clearance)
+        shell: bash
+        env:
+          CODEQL_LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          case "$CODEQL_LANGUAGE" in
+            java-kotlin) sarif="$GITHUB_WORKSPACE/../results/java.sarif" ;;
+            javascript-typescript) sarif="$GITHUB_WORKSPACE/../results/javascript.sarif" ;;
+            *) echo "Unexpected CodeQL language"; exit 1 ;;
+          esac
+          python3 .github/scripts/codeql_summary.py "$sarif" --workspace "$GITHUB_WORKSPACE" | tee -a "$GITHUB_STEP_SUMMARY"
