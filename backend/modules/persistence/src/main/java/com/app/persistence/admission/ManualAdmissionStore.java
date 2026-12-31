@@ -108,14 +108,31 @@ public final class ManualAdmissionStore {
                 eq("organizationId", org), eq("actorRef", command.actorRef()),
                 eq("workflowId", command.workflowId()))).first();
         if (existing != null) {
-            String rootId = existing.getString("rootExecutionId");
-            Pin pin = new Pin(existing.getString("workflowDefinitionId"), existing.getInteger("workflowVersion"));
+            // Mongo equality can match array elements. Confirm exact scalar identities before replay,
+            // even if the current authorization adapter also validates the scoped historical root.
+            if (!identity.equals(existing.get("_id")) || !org.equals(existing.get("organizationId"))
+                    || !command.actorRef().equals(existing.get("actorRef"))
+                    || !command.workflowId().equals(existing.get("workflowId"))
+                    || !"MANUAL_V1".equals(existing.get("originNamespace"))
+                    || !"PRODUCTION".equals(existing.get("pool"))
+                    || !Integer.valueOf(1).equals(existing.get("digestVersion"))
+                    || !(existing.get("rootExecutionId") instanceof String rootId) || !rootId.matches("[A-Za-z0-9_-]{1,128}")
+                    || !(existing.get("workflowDefinitionId") instanceof String definitionId) || !definitionId.matches("[A-Za-z0-9_-]{1,128}")
+                    || !(existing.get("workflowVersion") instanceof Integer version) || version < 1
+                    || !(existing.get("fingerprint") instanceof String storedFingerprint)
+                    || !storedFingerprint.matches("[0-9a-f]{64}")) return outcome(Decision.DENIED);
+            Pin pin = new Pin(definitionId, version);
             Document root = collection(ROOTS).find(session, and(eq("_id", rootId), eq("organizationId", org),
                     eq("workflowId", command.workflowId()), eq("workflowDefinitionId", pin.workflowDefinitionId()),
                     eq("workflowVersion", pin.version()), eq("admissionId", identity))).first();
-            if (root == null || !authorization.canReadExisting(session, command, rootId, pin))
+            if (root == null || !rootId.equals(root.get("_id")) || !org.equals(root.get("organizationId"))
+                    || !command.workflowId().equals(root.get("workflowId"))
+                    || !pin.workflowDefinitionId().equals(root.get("workflowDefinitionId"))
+                    || !Integer.valueOf(pin.version()).equals(root.get("workflowVersion"))
+                    || !identity.equals(root.get("admissionId"))
+                    || !authorization.canReadExisting(session, command, rootId, pin))
                 return outcome(Decision.DENIED);
-            if (!fingerprint.equals(existing.getString("fingerprint"))) return outcome(Decision.CONFLICT);
+            if (!fingerprint.equals(storedFingerprint)) return outcome(Decision.CONFLICT);
             return new Outcome(Decision.REPLAYED, rootId, pin.version());
         }
         Pin pin = authorization.resolveNew(session, command);
