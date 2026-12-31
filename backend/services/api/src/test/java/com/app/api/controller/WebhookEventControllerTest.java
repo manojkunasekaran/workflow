@@ -1,6 +1,10 @@
 package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.service.settings.OrgWebhookSettingsService;
+import com.app.common.model.trigger.WebhookVerificationMode;
+import com.app.crypto.util.EncryptionService;
 import com.app.api.exception.WebhookInboundException;
 import com.app.api.service.webhook.WebhookEventVerifier;
 import com.app.api.service.webhook.WebhookInboundExecutionService;
@@ -25,12 +29,16 @@ import java.nio.charset.StandardCharsets;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
 @WebMvcTest(WebhookEventController.class)
 @ContextConfiguration(classes = {WebhookEventController.class, GlobalExceptionHandler.class})
@@ -116,9 +124,64 @@ class WebhookEventControllerTest {
         WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
         when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
-                .thenReturn(org.springframework.http.ResponseEntity.ok("echo"));
+                .thenReturn(org.springframework.http.ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN).body("echo"));
 
         mockMvc.perform(get("/webhook-events/tok-1")).andExpect(status().isOk());
+    }
+
+    @Test
+    void actualChallengeRemainsPlainUtf8EvenWhenBrowserRequestsHtml() throws Exception {
+        var resolved = resolvedWebhook("wf-1");
+        resolved.getInbound().setVerificationMode(WebhookVerificationMode.CHALLENGE);
+        resolved.getInbound().setChallengeQueryParam("challenge");
+        var real = new WebhookEventVerifier(mock(EncryptionService.class), mock(OrgWebhookSettingsService.class),
+                new WorkflowApiProperties());
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
+                .thenAnswer(call -> real.handleChallengeGet(call.getArgument(0), call.getArgument(1)));
+        String echo = "<script>alert(1)</script> ©";
+        mockMvc.perform(get("/webhook-events/tok-1").param("challenge", echo).accept(MediaType.TEXT_HTML))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(new MediaType("text", "plain", StandardCharsets.UTF_8)))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(content().bytes(echo.getBytes(StandardCharsets.UTF_8)));
+        verify(inboundExecutionService, never()).processInbound(any(), any());
+    }
+
+    @Test
+    void actualJsonChallengeIsEscapedAndTypedEvenWhenBrowserRequestsHtml() throws Exception {
+        var resolved = resolvedWebhook("wf-1");
+        resolved.getInbound().setVerificationMode(WebhookVerificationMode.CHALLENGE);
+        resolved.getInbound().setChallengeQueryParam("challenge");
+        resolved.getInbound().setChallengeResponseField("echo");
+        var real = new WebhookEventVerifier(mock(EncryptionService.class), mock(OrgWebhookSettingsService.class),
+                new WorkflowApiProperties());
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
+                .thenAnswer(call -> real.handleChallengeGet(call.getArgument(0), call.getArgument(1)));
+        String echo = "<script>alert(1)</script>\"\\\n";
+        mockMvc.perform(get("/webhook-events/tok-1").param("challenge", echo).accept(MediaType.TEXT_HTML))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(jsonPath("$.echo").value(echo));
+        verify(inboundExecutionService, never()).processInbound(any(), any());
+    }
+
+    @Test
+    void controllerRejectsUnexpectedHtmlVerifierResponseInsteadOfReflectingIt() throws Exception {
+        var resolved = resolvedWebhook("wf-1");
+        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
+                .thenReturn(org.springframework.http.ResponseEntity.ok().contentType(MediaType.TEXT_HTML)
+                        .body("<script>private</script>"));
+        mockMvc.perform(get("/webhook-events/tok-1").accept(MediaType.TEXT_HTML))
+                .andExpect(status().isInternalServerError())
+                .andExpect(content().contentType(new MediaType("text", "plain", StandardCharsets.UTF_8)))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(content().string("Webhook challenge unavailable."));
     }
 
     private WebhookInboundResolver.ResolvedWebhookInbound resolvedWebhook(String workflowId) {
