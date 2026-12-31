@@ -1,0 +1,50 @@
+name: QA only - public form lifecycle
+on:
+  push:
+    branches: ['dot/qa-public-form-lifecycle-dec31']
+permissions:
+  contents: read
+jobs:
+  verify-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '0e76eecbf697706b5f33ad1d489b2d9939853bd9'
+          test "$(git rev-parse HEAD^^{tree})" = '3a5ddb248495cdb107e613b470d755cddcad4965'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qa-public-form-lifecycle.yml')"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/qa-public-form-lifecycle.yml'
+          echo 'Exact product source equivalence verified.'
+  targeted:
+    needs: verify-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '0e76eecbf697706b5f33ad1d489b2d9939853bd9'
+          persist-credentials: false
+      - run: |
+          test "$(git rev-parse HEAD)" = '0e76eecbf697706b5f33ad1d489b2d9939853bd9'
+          test "$(git rev-parse HEAD^{tree})" = '3a5ddb248495cdb107e613b470d755cddcad4965'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - name: Scoped lint must pass without suppression
+        run: yarn eslint src/features/forms/PublicFormPage.tsx src/features/forms/lib/publicFormRedirect.ts src/features/forms/__tests__/PublicFormPage.test.tsx --max-warnings 0
+      - name: Form lifecycle regression
+        run: yarn vitest run src/features/forms/__tests__/PublicFormPage.test.tsx
+  full-ci:
+    needs: verify-source
+    uses: ./.github/workflows/ci.yml
