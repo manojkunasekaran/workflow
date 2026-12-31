@@ -1,0 +1,50 @@
+name: QA only - form description HTML trust boundary
+on:
+  push:
+    branches: ['dot/qa-form-description-html-dec31']
+permissions:
+  contents: read
+jobs:
+  verify-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '79dadea930e34f59ad54df4f1beb0575a686d184'
+          test "$(git rev-parse HEAD^^{tree})" = '081926614202efb1852f6dd37ab729aa16f35d0d'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qa-form-description-html.yml')"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/qa-form-description-html.yml'
+          echo 'Exact product source equivalence verified.'
+  targeted:
+    needs: verify-source
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '79dadea930e34f59ad54df4f1beb0575a686d184'
+          persist-credentials: false
+      - run: |
+          test "$(git rev-parse HEAD)" = '79dadea930e34f59ad54df4f1beb0575a686d184'
+          test "$(git rev-parse HEAD^{tree})" = '081926614202efb1852f6dd37ab729aa16f35d0d'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - name: Scoped lint must pass without suppression
+        run: yarn eslint src/features/forms/FormRenderer.tsx src/features/forms/__tests__/FormRenderer.test.tsx --max-warnings 0
+      - name: Rendered HTML and form lifecycle regression
+        run: yarn vitest run src/features/forms/__tests__/FormRenderer.test.tsx src/features/forms/__tests__/PublicFormPage.test.tsx
+  full-ci:
+    needs: verify-source
+    uses: ./.github/workflows/ci.yml
