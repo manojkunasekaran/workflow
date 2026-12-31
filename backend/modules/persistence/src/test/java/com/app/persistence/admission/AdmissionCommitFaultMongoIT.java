@@ -84,6 +84,10 @@ class AdmissionCommitFaultMongoIT {
                 System.out.println("QA diagnostic: resolver calls="+resolves.get()+"; UUID bytes distinct="+commits.stream().map(CommitIdentity::binaryId).distinct().count()+"; subtype distinct="+commits.stream().map(CommitIdentity::subtype).distinct().count()+"; txnNumber distinct="+commits.stream().map(CommitIdentity::txnNumber).distinct().count()+"; lsid key shapes="+lsidShapes.stream().distinct().toList());
                 assertEquals(1,resolves.get(),"admission body did not replay");
                 assertEquals(1,commits.stream().distinct().count(),"same logical session and transaction number");
+                for (CommitIdentity identity : commits) {
+                    assertEquals(4, Byte.toUnsignedInt(identity.subtype()), "standard UUID subtype");
+                    assertEquals(16, Base64.getDecoder().decode(identity.binaryId()).length, "128-bit UUID");
+                }
                 assertCounts(db,accepted.rootId());
                 Outcome replay=store.admit(command);
                 assertEquals(Decision.REPLAYED,replay.decision());
