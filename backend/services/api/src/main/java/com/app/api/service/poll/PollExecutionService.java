@@ -292,6 +292,8 @@ public class PollExecutionService {
         return versionRepository
                 .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
                         draft.getOrganizationId(), draft.getId(), draft.getPublishedVersion())
+                .filter(snapshot -> WorkflowVersionSnapshotMapper.matchesPublishedPin(
+                        snapshot, draft.getOrganizationId(), draft.getId(), draft.getPublishedVersion()))
                 .map(snapshotMapper::toReadOnlyDefinition)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "WorkflowVersion", draft.getId() + "@v" + draft.getPublishedVersion()));

@@ -5,7 +5,6 @@ import com.app.common.model.trigger.PollHttpConfig;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.web.client.RestTemplateBuilder;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -16,6 +15,7 @@ import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.time.Duration;
 import java.util.Objects;
@@ -23,7 +23,6 @@ import java.util.Objects;
 /**
  * Executes HTTP requests for poll triggers using API RestTemplate and credential auth.
  */
-@Slf4j
 @Component
 @RequiredArgsConstructor
 public class PollHttpExecutor {
@@ -42,7 +41,7 @@ public class PollHttpExecutor {
         if (httpConfig == null || httpConfig.getUrl() == null || httpConfig.getUrl().isBlank()) {
             return PollHttpResult.builder()
                     .success(false)
-                    .error("Poll HTTP URL is required")
+                    .failureReason(PollHttpResult.FailureReason.URL_REQUIRED)
                     .build();
         }
         return executeRequest(httpConfig, organizationId, lastEtag);
@@ -74,11 +73,15 @@ public class PollHttpExecutor {
                         .build();
             }
 
+            if (!response.getStatusCode().is2xxSuccessful()) {
+                return failedStatus(response.getStatusCode().value(), durationMs);
+            }
+
             String rawBody = response.getBody();
             Object parsed = parseBody(rawBody);
 
             return PollHttpResult.builder()
-                    .success(response.getStatusCode().is2xxSuccessful())
+                    .success(true)
                     .statusCode(response.getStatusCode().value())
                     .durationMs(durationMs)
                     .body(parsed)
@@ -87,22 +90,31 @@ public class PollHttpExecutor {
                     .build();
         } catch (HttpStatusCodeException e) {
             long durationMs = System.currentTimeMillis() - start;
-            return PollHttpResult.builder()
-                    .success(false)
-                    .statusCode(e.getStatusCode().value())
-                    .durationMs(durationMs)
-                    .body(parseBody(e.getResponseBodyAsString()))
-                    .rawBody(e.getResponseBodyAsString())
-                    .error("HTTP " + e.getStatusCode().value())
-                    .build();
-        } catch (Exception e) {
-            long durationMs = System.currentTimeMillis() - start;
-            return PollHttpResult.builder()
-                    .success(false)
-                    .durationMs(durationMs)
-                    .error("Network error: " + e.getMessage())
-                    .build();
+            return failedStatus(e.getStatusCode().value(), durationMs);
+        } catch (ResourceAccessException e) {
+            return failedRequest(PollHttpResult.FailureReason.NETWORK_FAILURE, start);
+        } catch (RuntimeException e) {
+            // A client exception can contain the full URI, credentials, and nested provider text.
+            // Neither the exception nor the source data is audit evidence.
+            return failedRequest(PollHttpResult.FailureReason.REQUEST_FAILURE, start);
         }
+    }
+
+    private static PollHttpResult failedStatus(int statusCode, long durationMs) {
+        return PollHttpResult.builder()
+                .success(false)
+                .statusCode(statusCode)
+                .durationMs(durationMs)
+                .failureReason(PollHttpResult.FailureReason.HTTP_STATUS)
+                .build();
+    }
+
+    private static PollHttpResult failedRequest(PollHttpResult.FailureReason reason, long start) {
+        return PollHttpResult.builder()
+                .success(false)
+                .durationMs(System.currentTimeMillis() - start)
+                .failureReason(reason)
+                .build();
     }
 
     private String extractEtag(HttpHeaders headers) {
@@ -124,7 +136,7 @@ public class PollHttpExecutor {
         return headers;
     }
 
-    private RestTemplate restTemplateFor(PollHttpConfig httpConfig) {
+    RestTemplate restTemplateFor(PollHttpConfig httpConfig) {
         int timeoutMs = httpConfig.getTimeoutMs() != null ? httpConfig.getTimeoutMs() : 30000;
         Duration timeout = Duration.ofMillis(timeoutMs);
         return new RestTemplateBuilder()

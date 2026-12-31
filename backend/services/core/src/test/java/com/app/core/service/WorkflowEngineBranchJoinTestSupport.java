@@ -34,6 +34,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -84,10 +86,11 @@ abstract class WorkflowEngineBranchJoinTestSupport {
                 50,
                 300_000L);
 
-        recordedTaskExecutions = new ArrayList<>();
+        recordedTaskExecutions = new CopyOnWriteArrayList<>();
+        AtomicInteger nextTaskExecutionId = new AtomicInteger();
         when(taskExecutionRepository.save(any(WorkflowTaskExecution.class))).thenAnswer(invocation -> {
             WorkflowTaskExecution saved = invocation.getArgument(0);
-            saved.setId("te-" + recordedTaskExecutions.size());
+            saved.setId("te-" + nextTaskExecutionId.getAndIncrement());
             recordedTaskExecutions.add(saved);
             return saved;
         });

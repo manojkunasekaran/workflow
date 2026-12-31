@@ -2,6 +2,7 @@ package com.app.api.service.auth;
 
 import com.app.api.oauth.OAuthClientCredentials;
 import com.app.api.oauth.OAuthHttpForm;
+import com.app.api.oauth.OAuthRefreshDiagnostics;
 import com.app.api.service.ConnectorOAuthPlatformService;
 import com.app.common.connector.ConnectorAuthType;
 import com.app.common.connector.ConnectorManifest;
@@ -128,7 +129,7 @@ public class CredentialAuthResolver {
                     Map.class);
             Map<String, Object> tokenResponse = response.getBody();
             if (tokenResponse == null || !tokenResponse.containsKey("access_token")) {
-                log.warn("OAuth refresh for credential '{}' returned no access_token", credential.getId());
+                log.warn("On-demand OAuth token refresh failed: NO_ACCESS_TOKEN");
                 return;
             }
 
@@ -139,9 +140,9 @@ public class CredentialAuthResolver {
             }
             credential.setCredentials(encryptionService.encryptMap(creds));
             credentialRepository.save(credential);
-            log.info("Refreshed OAuth token for credential '{}'", credential.getId());
+            log.info("On-demand OAuth token refresh succeeded");
         } catch (Exception e) {
-            log.warn("Failed to refresh OAuth token for credential '{}': {}", credential.getId(), e.getMessage());
+            log.warn("On-demand OAuth token refresh failed: {}", OAuthRefreshDiagnostics.describe(e));
         }
     }
 

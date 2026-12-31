@@ -13,6 +13,7 @@ import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowStatus;
 import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.common.exception.ValidationException;
+import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.trigger.ChangeDetectionConfig;
 import com.app.common.model.trigger.PollConfig;
 import com.app.common.model.trigger.PollEpoch;
@@ -36,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -46,6 +48,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -262,6 +265,67 @@ class PollExecutionServiceTest {
         assertEquals(1, result.getUnmatchedKeys().size());
         verify(executionService).triggerExecutionForOrganization(
                 eq(workflowId), eq("org-poll"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.POLL), eq(1));
+    }
+
+    @Test
+    void failedTransportWritesOnlyClassifiedDiagnosticAndPreviewDoesNotPersist() {
+        String workflowId = "wf-poll-failure";
+        WorkflowDefinition definition = buildDefinition(workflowId);
+        definition.setOrganizationId("org-poll");
+        TriggerRegistration registration = TriggerRegistration.builder()
+                .id("reg-failure").workflowDefinitionId(workflowId).build();
+        TriggerPollState state = TriggerPollState.builder()
+                .seenKeys(new ArrayList<>()).build();
+        // Actual producer rejects a missing URI-template variable before opening a connection.
+        PollHttpExecutor actual = new PollHttpExecutor(
+                org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
+                new com.fasterxml.jackson.databind.ObjectMapper());
+        PollHttpResult failed = actual.execute(PollHttpConfig.builder()
+                .url("http://127.0.0.1:1/{synthetic-secret-query}").method("GET").build(), "org-poll");
+        assertFalse(failed.isSuccess());
+        assertEquals("HTTP request failed", failed.getError());
+
+        when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
+        when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
+        when(registrationService.loadOrCreateState(registration, definition.getTrigger().getPoll())).thenReturn(state);
+        when(httpExecutor.execute(any(PollHttpConfig.class), eq("org-poll"), any())).thenReturn(failed);
+
+        PollTestResult preview = pollExecutionService.testPoll(workflowId);
+        assertFalse(preview.isSuccess());
+        assertEquals("HTTP request failed", preview.getError());
+        verify(registrationService, never()).recordPollFailure(any(), any());
+        verify(registrationService, never()).writePollLog(any(), anyLong(), anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any());
+
+        pollExecutionService.executePoll(workflowId);
+        verify(registrationService).recordPollFailure(registration, "HTTP request failed");
+        verify(registrationService).writePollLog(eq(registration), anyLong(), eq(0), eq(0),
+                eq(0), eq(0), eq(false), eq("HTTP request failed"));
+        verify(executionService, never()).triggerExecutionForOrganization(anyString(), any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void invalidPublishedPinIsRejectedBeforePollHttpOrReprocess() {
+        String workflowId = "wf-poll";
+        WorkflowDefinition draft = buildDefinition(workflowId);
+        draft.setOrganizationId("org-poll");
+        draft.setStatus(WorkflowStatus.PUBLISHED);
+        draft.setPublishedVersion(2);
+        WorkflowVersion backup = WorkflowVersion.builder()
+                .organizationId("org-poll").workflowDefinitionId(workflowId).version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PRE_RESTORE_BACKUP)
+                .trigger(draft.getTrigger()).build();
+        WorkflowVersion foreign = WorkflowVersion.builder()
+                .organizationId("org-other").workflowDefinitionId(workflowId).version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(draft.getTrigger()).build();
+        when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(draft));
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-poll", workflowId, 2))
+                .thenReturn(Optional.of(backup), Optional.of(foreign));
+
+        assertThrows(ResourceNotFoundException.class, () -> pollExecutionService.executePoll(workflowId));
+        assertThrows(ResourceNotFoundException.class, () -> pollExecutionService.reprocessItems(workflowId,
+                PollReprocessRequest.builder().itemKeys(List.of("item")).build()));
+        verifyNoInteractions(httpExecutor, registrationService, executionService, pollMetrics);
     }
 
     private WorkflowDefinition buildDefinition(String id) {
