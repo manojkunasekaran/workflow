@@ -1,0 +1,38 @@
+name: Execution history UI QA (do not merge)
+on:
+  push:
+    branches: [dot/qa-run-list-quality]
+permissions:
+  contents: read
+concurrency:
+  group: run-list-qa-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  execution-list-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      E2E_LIVE_BACKEND: "0"
+      VITE_API_URL: "/rest"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
+      - run: yarn test:unit:run
+      - run: yarn playwright install --with-deps chromium
+      - run: yarn playwright test --config playwright.execution-list.config.ts --reporter=line --trace=retain-on-failure
+      - name: Browser failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: execution-list-browser-failure
+          path: frontend/test-results/
+          retention-days: 7
