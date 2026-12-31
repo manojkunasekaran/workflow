@@ -26,11 +26,11 @@ docker network create "$net" >/dev/null
 # Same image line used by the documented production gateway. Upstream is a
 # synthetic empty-response server only; no user data or deployed API.
 docker run -d --name "$upstream" --network "$net" --network-alias api \
-    -v "$tmp/upstream.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.27-alpine >/dev/null
+    -v "$tmp/upstream.conf:/etc/nginx/conf.d/default.conf:ro" nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 >/dev/null
 docker run -d --name "$gateway" --network "$net" -p 127.0.0.1::80 \
-    -v "$root/deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.27-alpine >/dev/null
+    -v "$root/deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro" nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10 >/dev/null
 docker exec "$gateway" nginx -t
-# The deployment guide uses a mutable tag; report the actual image identity used.
+# Pin the exact CI-observed repository digest; report the actual image identity used.
 docker image inspect --format 'Nginx image ID: {{.Id}}; known immutable repository digests: {{json .RepoDigests}}' "$(docker inspect --format '{{.Image}}' "$gateway")"
 address="$(docker port "$gateway" 80/tcp)"
 [[ "$address" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]] || { echo 'Expected loopback-only ephemeral port'; exit 1; }

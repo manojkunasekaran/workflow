@@ -25,9 +25,11 @@ logs, disable security diagnostics, touch running gateways, or change tenant aut
 Existing downstream trusted request-ID propagation and canonical application audit remain gates.
 
 Test locally or in CI from the repository using `bash test-fixtures/nginx/access-log-smoke.sh`.
-It launches isolated synthetic containers using the documented Nginx 1.27-alpine tag (mutable; no verified production image digest was found in the deployment reference), records the actual image ID and known repository digests, and verifies the
+It launches isolated synthetic containers using a verified immutable Nginx repository digest, records the actual image ID and known repository digests, and verifies the
 actual config with nginx -t, exercises form, webhook, auth, OAuth, ordinary API and SPA routes
 through a loopback-only ephemeral port, checks the fixed JSON schema and verifies that path,
-query, referrer, auth, cookie, user-agent, caller request ID body and unknown extension-method markers never appear in
+query, referrer, auth, cookie, user-agent, caller request ID, body and unknown extension-method markers never appear in
 access logs. A synthetic upstream echoes the generated request ID to prove the edge overwrite.
 Cleanup is limited to that run's own containers/network. No production service is contacted.
+
+The synthetic CI fixture now pins the immutable repository digest observed in the successful [gateway test](https://github.com/manojkunasekaran/workflow/actions/runs/52915596347) (`nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10`). This pins test reproducibility only; the deployment guide's mutable image tag and production image/advisory review remain a separate release gate.
