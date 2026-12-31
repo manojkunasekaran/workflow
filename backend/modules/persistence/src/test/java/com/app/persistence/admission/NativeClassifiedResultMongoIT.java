@@ -348,6 +348,147 @@ class NativeClassifiedResultMongoIT {
         }
     }
 
+    @Test void exactRetentionPurgeIsAtomicHeldAndReplaySafe() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + port
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000&socketTimeoutMS=10000");
+        try (var client = MongoClients.create(uri); var reader = MongoClients.create(uri)) {
+            var hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"), hello.getList("hosts", String.class));
+            String name = "wap_qa_native_purge_" + UUID.randomUUID().toString().replace("-", "");
+            var db = client.getDatabase(name); var readDb = reader.getDatabase(name);
+            var clock = new MutableClock(Instant.parse("2026-12-30T12:00:00Z"));
+            var limits = new AdmissionTransactionRunner.Limits(10, 3, Duration.ofSeconds(20));
+            var admissions = admissions(client, name, clock, limits);
+            var workers = new WorkerLeaseStore(client, name, clock, limits, Duration.ofSeconds(5));
+            var stagedStore = new NativeClassifiedResultStore(client, name, clock, limits, Duration.ofHours(1));
+            FixtureKeyProvider keys = new FixtureKeyProvider();
+            var protection = new ClassifiedPayloadProtection(keys, (action, ctx) -> action == Action.SEAL, 128);
+            byte[] stableKey = new byte[32]; Arrays.fill(stableKey, (byte) 96);
+            try {
+                admissions.createSchemaForVerifiedEmptyFixture();
+                new TaskOccurrenceStore(client, name, clock, limits, 8).createSchemaForVerifiedEmptyFixture();
+                db.createCollection(CONCURRENCY_SLOTS);
+                insertGuard(db, "org-a");
+                var publisher = new DispatchOutboxStore(db, clock,
+                        new Limits(3, Duration.ofSeconds(2), Duration.ofSeconds(1), Duration.ofSeconds(4)));
+                Intent first = admitAndDispatch(admissions, publisher, "org-a", "purge");
+                var lease = workers.claimWithTenantConcurrencySlot(first, "worker-a").orElseThrow();
+                var id = identity(first); var expiry = clock.instant().plusSeconds(600);
+                assertTrue(stagedStore.prepare(lease, id));
+                assertTrue(stagedStore.stage(lease, id, candidate(protection, id), expiry));
+                String attempt = first.executionId() + ":0";
+                var guards = db.getCollection(GUARDS); var occurrences = db.getCollection(OCCURRENCES);
+                guards.updateOne(eq("_id", "org-a"), combine(set("classifiedAccessRevision", 1L), set("classifiedAccessSequence", 0L)));
+                occurrences.updateOne(eq("_id", attempt), combine(set("nativePayloadRevision", 1L),
+                        set("nativeAccessSequence", 0L), set("nativeLegalHold", false)));
+                db.createCollection("qa_native_purge_grants");
+                var grants = db.getCollection("qa_native_purge_grants");
+                grants.insertOne(new Document("_id", "retention-service").append("org", "org-a")
+                        .append("resource", id.context().resourceId()).append("revision", 1L).append("revoked", false));
+                NativeClassifiedPurgeStore.Authorization authorization = (session, actor, requested) -> {
+                    Document grant = readDb.getCollection("qa_native_purge_grants").find(session, eq("_id", actor)).first();
+                    if (grant == null || !requested.organizationId().equals(grant.get("org"))
+                            || !requested.context().resourceId().equals(grant.get("resource"))) return null;
+                    return new ClassifiedPayloadLifecycle.Grant(actor, requested.context(),
+                            ClassifiedPayloadLifecycle.Operation.PURGE, expiry.plusSeconds(600),
+                            grant.getLong("revision"), grant.getBoolean("revoked"));
+                };
+                var retention = new ClassifiedPayloadLifecycle.RetentionLimits(Duration.ofHours(1), Duration.ofMinutes(5));
+                var purge = new NativeClassifiedPurgeStore(reader, name, clock, limits, stableKey, retention, authorization);
+                var originalRoot = root(db, first);
+                var slot = db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", first.executionId())).first();
+                long events = db.getCollection(JOURNAL).countDocuments(), deliveries = db.getCollection(DELIVERY).countDocuments();
+                int calls = keys.calls;
+                var operation = UUID.randomUUID();
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("retention-service", id, operation));
+                clock.advance(Duration.ofSeconds(599));
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("retention-service", id, operation));
+                clock.advance(Duration.ofSeconds(1)); // exact exclusive expiry boundary
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("foreign", id, operation));
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("retention-service",
+                        new Identity("org-b", "definition", 2, "snapshot", first.executionId(), "task", 0, 0, 1), operation));
+                grants.updateOne(eq("_id", "retention-service"), set("revoked", true));
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("retention-service", id, operation));
+                grants.updateOne(eq("_id", "retention-service"), set("revoked", false));
+                occurrences.updateOne(eq("_id", attempt), set("nativeLegalHold", true));
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("retention-service", id, operation));
+                occurrences.updateOne(eq("_id", attempt), set("nativeLegalHold", false));
+                Document before = occurrences.find(eq("_id", attempt)).first();
+                for (String coll : List.of(JOURNAL, DELIVERY)) {
+                    db.runCommand(new Document("collMod", coll).append("validator", new Document("blocked", true)));
+                    assertEquals(NativeClassifiedPurgeStore.Result.UNAVAILABLE, purge.purge("retention-service", id, operation));
+                    assertEquals(before, occurrences.find(eq("_id", attempt)).first());
+                    assertEquals(0L, guards.find(eq("_id", "org-a")).first().getLong("classifiedAccessSequence"));
+                    assertEquals(events, db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(deliveries, db.getCollection(DELIVERY).countDocuments());
+                    db.runCommand(new Document("collMod", coll).append("validator", new Document()));
+                }
+                // Actual stale snapshot: hold is placed after purge authorization, before writes.
+                // Writer updates authority and occurrence revision atomically, forcing retry/deny.
+                var entered = new CountDownLatch(1); var changed = new CountDownLatch(1);
+                var once = new java.util.concurrent.atomic.AtomicBoolean(true);
+                var paused = new NativeClassifiedPurgeStore(reader, name, clock, limits, stableKey, retention,
+                        (session, actor, requested) -> {
+                            var grant = authorization.resolve(session, actor, requested);
+                            if (once.getAndSet(false)) {
+                                entered.countDown();
+                                try { if (!changed.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("QA timeout"); }
+                                catch (InterruptedException error) { Thread.currentThread().interrupt(); throw new IllegalStateException("QA interrupted"); }
+                            }
+                            return grant;
+                        });
+                var writer = new AdmissionTransactionRunner(client, clock, limits);
+                try (var pool = Executors.newSingleThreadExecutor()) {
+                    var pending = pool.submit(() -> paused.purge("retention-service", id, operation));
+                    assertTrue(entered.await(10, TimeUnit.SECONDS));
+                    try {
+                        var result = writer.run((session, now) -> {
+                            guards.updateOne(session, eq("_id", "org-a"), set("classifiedAccessRevision", 2L));
+                            grants.updateOne(session, eq("_id", "retention-service"), set("revision", 2L));
+                            occurrences.updateOne(session, eq("_id", attempt), combine(set("nativeLegalHold", true), inc("nativePayloadRevision", 1L)));
+                            return true;
+                        });
+                        assertInstanceOf(AdmissionTransactionRunner.Committed.class, result);
+                    } finally { changed.countDown(); }
+                    assertEquals(NativeClassifiedPurgeStore.Result.DENIED, pending.get(20, TimeUnit.SECONDS));
+                }
+                assertTrue(occurrences.find(eq("_id", attempt)).first().containsKey("nativeCiphertext"));
+                assertEquals(events, db.getCollection(JOURNAL).countDocuments());
+                var unhold = writer.run((session, now) -> {
+                    guards.updateOne(session, eq("_id", "org-a"), set("classifiedAccessRevision", 3L));
+                    grants.updateOne(session, eq("_id", "retention-service"), set("revision", 3L));
+                    occurrences.updateOne(session, eq("_id", attempt), combine(set("nativeLegalHold", false), inc("nativePayloadRevision", 1L)));
+                    return true;
+                });
+                assertInstanceOf(AdmissionTransactionRunner.Committed.class, unhold);
+                assertEquals(NativeClassifiedPurgeStore.Result.PURGED, purge.purge("retention-service", id, operation));
+                var tombstone = occurrences.find(eq("_id", attempt)).first();
+                assertEquals(NativeClassifiedPurgeStore.PURGED_STATE, tombstone.getString("state"));
+                assertFalse(tombstone.containsKey("nativeCiphertext"));
+                assertEquals(Date.from(expiry), tombstone.getDate("nativeCiphertextExpiresAt"));
+                assertEquals(Date.from(expiry), tombstone.getDate("nativePurgedAt"));
+                assertEquals(4L, tombstone.getLong("nativePayloadRevision"));
+                assertEquals(originalRoot, root(db, first));
+                assertEquals(slot, db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", first.executionId())).first());
+                assertEquals(NativeClassifiedPurgeStore.Result.REPLAYED, purge.purge("retention-service", id, operation));
+                assertEquals(NativeClassifiedPurgeStore.Result.DENIED, purge.purge("retention-service", id, UUID.randomUUID()));
+                assertEquals(events + 1, db.getCollection(JOURNAL).countDocuments());
+                assertEquals(deliveries + 1, db.getCollection(DELIVERY).countDocuments());
+                var audit = db.getCollection(JOURNAL).find(eq("action", "CLASSIFIED_PAYLOAD_PURGED")).first();
+                assertNotNull(audit); assertFalse(audit.toJson().contains(KNOWN));
+                assertFalse(audit.toJson().contains("fixture-key-v1")); assertFalse(audit.toJson().contains(operation.toString()));
+                assertEquals(calls, keys.calls); // purge has no provider dependency
+                System.out.println("PASS: actual classified retention purge at exclusive expiry, coordinated legal hold race, journal/delivery rollback, scoped replay, no key calls or root/slot removal");
+            } finally { db.drop(); }
+        }
+    }
+
     private static Identity identity(Intent intent) {
         return new Identity(intent.organizationId(), "definition", 2, "snapshot", intent.executionId(), "task", 0, 0, 1);
     }
