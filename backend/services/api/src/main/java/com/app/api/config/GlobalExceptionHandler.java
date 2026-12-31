@@ -22,15 +22,41 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Slf4j
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    // Never serialize binding errors themselves: rejected values and validator messages
+    // may contain submitted credentials. Preserve only reviewed static messages.
+    private static final Set<String> SAFE_VALIDATION_MESSAGES = Set.of(
+            "changeNote must not exceed 500 characters",
+            "note must not exceed 500 characters",
+            "must not be blank", "must not be null", "must not be empty",
+            "must be a well-formed email address", "must be greater than 0",
+            "must be greater than or equal to 0", "must be less than or equal to 0",
+            "size must be between 0 and 500");
+    private static final Pattern PARAMETER_NAME = Pattern.compile("[A-Za-z][A-Za-z0-9_-]{0,63}");
+
+    private static String safeValidationMessage(String message) {
+        if (message != null && message.length() <= 80
+                && SAFE_VALIDATION_MESSAGES.contains(message)) {
+            return message;
+        }
+        return "Validation failed";
+    }
+
+    private static String safeParameterName(String name) {
+        return name != null && PARAMETER_NAME.matcher(name).matches() ? name : null;
+    }
+
+
     @ExceptionHandler(ResourceNotFoundException.class)
     public ResponseEntity<ApiErrorResponse> handleResourceNotFound(ResourceNotFoundException ex) {
-        log.warn("Resource not found: {}", ex.getMessage());
+        log.warn("Resource not found");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("RESOURCE_NOT_FOUND")
@@ -42,7 +68,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(UnauthorizedException.class)
     public ResponseEntity<ApiErrorResponse> handleUnauthorized(UnauthorizedException ex) {
-        log.warn("Unauthorized: {}", ex.getMessage());
+        log.warn("Unauthorized request");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("UNAUTHORIZED")
@@ -54,7 +80,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(AccessDeniedException.class)
     public ResponseEntity<ApiErrorResponse> handleAccessDenied(AccessDeniedException ex) {
-        log.warn("Forbidden: {}", ex.getMessage());
+        log.warn("Forbidden request");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("FORBIDDEN")
@@ -66,7 +92,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(ValidationException.class)
     public ResponseEntity<ApiErrorResponse> handleValidation(ValidationException ex) {
-        log.warn("Validation error: {}", ex.getMessage());
+        log.warn("Validation error");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("VALIDATION_ERROR")
@@ -80,12 +106,14 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiErrorResponse> handleMethodArgumentNotValid(MethodArgumentNotValidException ex) {
         String message = ex.getBindingResult().getFieldErrors().stream()
                 .map(FieldError::getDefaultMessage)
-                .filter(m -> m != null && !m.isBlank())
+                .map(GlobalExceptionHandler::safeValidationMessage)
+                .distinct()
+                .limit(5)
                 .collect(Collectors.joining("; "));
         if (message.isBlank()) {
             message = "Validation failed";
         }
-        log.warn("Request validation failed: {}", message);
+        log.warn("Request validation failed");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("VALIDATION_ERROR")
@@ -97,7 +125,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ApiErrorResponse> handleMessageNotReadable(HttpMessageNotReadableException ex) {
-        log.warn("Malformed request payload: {}", ex.getMessage());
+        log.warn("Malformed request payload");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("BAD_REQUEST")
@@ -109,32 +137,33 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     public ResponseEntity<ApiErrorResponse> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
-        String paramName = ex.getName() != null ? ex.getName() : "parameter";
-        log.warn("Invalid parameter '{}': {}", paramName, ex.getMessage());
+        String paramName = safeParameterName(ex.getName());
+        log.warn("Invalid parameter");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("BAD_REQUEST")
                 .error("Bad Request")
-                .message("Invalid value for parameter '" + paramName + "'")
+                .message(paramName == null ? "Invalid parameter value" : "Invalid value for parameter '" + paramName + "'")
                 .build();
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(response);
     }
 
     @ExceptionHandler(MissingServletRequestParameterException.class)
     public ResponseEntity<ApiErrorResponse> handleMissingParam(MissingServletRequestParameterException ex) {
-        log.warn("Missing parameter '{}'", ex.getParameterName());
+        String paramName = safeParameterName(ex.getParameterName());
+        log.warn("Missing required parameter");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("BAD_REQUEST")
                 .error("Bad Request")
-                .message("Missing required parameter '" + ex.getParameterName() + "'")
+                .message(paramName == null ? "Missing required parameter" : "Missing required parameter '" + paramName + "'")
                 .build();
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(response);
     }
 
     @ExceptionHandler(NoResourceFoundException.class)
     public ResponseEntity<ApiErrorResponse> handleNoResourceFound(NoResourceFoundException ex) {
-        log.warn("Resource not found: {}", ex.getMessage());
+        log.warn("Resource not found");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("RESOURCE_NOT_FOUND")
@@ -146,7 +175,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
     public ResponseEntity<ApiErrorResponse> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
-        log.warn("Method not allowed: {}", ex.getMethod());
+        log.warn("Method not allowed");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("METHOD_NOT_ALLOWED")
@@ -158,7 +187,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(McpInboundException.class)
     public ResponseEntity<ApiErrorResponse> handleMcpInbound(McpInboundException ex) {
-        log.warn("MCP inbound rejected: {}", ex.getMessage());
+        log.warn("MCP inbound rejected");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("MCP_INBOUND_REJECTED")
@@ -170,7 +199,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(WebhookInboundException.class)
     public ResponseEntity<ApiErrorResponse> handleWebhookInbound(WebhookInboundException ex) {
-        log.warn("Webhook inbound rejected: {}", ex.getMessage());
+        log.warn("Webhook inbound rejected");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("WEBHOOK_INBOUND_REJECTED")
@@ -182,19 +211,19 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<ApiErrorResponse> handleIllegalArgument(IllegalArgumentException ex) {
-        log.warn("Bad request: {}", ex.getMessage());
+        log.warn("Bad request");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("BAD_REQUEST")
                 .error("Bad Request")
-                .message(ex.getMessage())
+                .message("Invalid request")
                 .build();
         return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(response);
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiErrorResponse> handleGeneral(Exception ex) {
-        log.error("Unexpected error: {}", ex.getMessage(), ex);
+        log.error("Unexpected request error");
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("INTERNAL_ERROR")
