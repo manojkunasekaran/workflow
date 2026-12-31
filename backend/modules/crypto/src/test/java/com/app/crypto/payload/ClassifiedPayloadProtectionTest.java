@@ -93,6 +93,8 @@ class ClassifiedPayloadProtectionTest {
         assertEquals(12, sealed.nonce().length);
         assertEquals(DATA.length + 16, sealed.ciphertext().length);
         assertArrayEquals(DATA, service.open(CONTEXT, sealed));
+        assertEquals(CONTEXT, keys.lastWrapContext);
+        assertEquals(CONTEXT, keys.lastUnwrapContext);
 
         byte[] wrapped = sealed.wrappedDataKey();
         byte[] nonce = sealed.nonce();
@@ -112,6 +114,8 @@ class ClassifiedPayloadProtectionTest {
         Context diagnostic = context("org-A", ResourceKind.REQUEST_DIAGNOSTIC, "req-7", 7L,
                 "payload-2", Classification.SANITIZED_DIAGNOSTIC, Purpose.SHORT_LIVED_DIAGNOSTIC);
         assertArrayEquals(DATA, service.open(diagnostic, service.seal(diagnostic, DATA)));
+        assertEquals(diagnostic, keys.lastWrapContext);
+        assertEquals(diagnostic, keys.lastUnwrapContext);
     }
 
     @Test
@@ -187,7 +191,7 @@ class ClassifiedPayloadProtectionTest {
         byte[] originalDek = keys.lastSyntheticDek.clone();
         byte[] rewrapped;
         try {
-            rewrapped = keys.wrapDataKey(e.keyVersion(), originalDek, keys.lastWrappingAad);
+            rewrapped = keys.wrapDataKey(CONTEXT, e.keyVersion(), originalDek, keys.lastWrappingAad);
         } finally {
             Arrays.fill(originalDek, (byte) 0);
         }
@@ -227,10 +231,10 @@ class ClassifiedPayloadProtectionTest {
             public String currentKeyVersion(Context context) {
                 throw new IllegalStateException("synthetic-provider-secret");
             }
-            public byte[] wrapDataKey(String keyVersion, byte[] dataKey, byte[] wrappingAad) {
+            public byte[] wrapDataKey(Context context, String keyVersion, byte[] dataKey, byte[] wrappingAad) {
                 return dataKey.clone(); // not a wrapped DEK (cannot pass size requirements).
             }
-            public byte[] unwrapDataKey(String keyVersion, byte[] wrapped, byte[] wrappingAad) {
+            public byte[] unwrapDataKey(Context context, String keyVersion, byte[] wrapped, byte[] wrappingAad) {
                 throw new IllegalStateException("synthetic-provider-secret");
             }
         };
@@ -251,10 +255,10 @@ class ClassifiedPayloadProtectionTest {
             public String currentKeyVersion(Context context) {
                 return "key-v1";
             }
-            public byte[] wrapDataKey(String keyVersion, byte[] dataKey, byte[] wrappingAad) {
+            public byte[] wrapDataKey(Context context, String keyVersion, byte[] dataKey, byte[] wrappingAad) {
                 return dataKey.clone(); // a broken provider's plaintext instead of authenticated wrapping
             }
-            public byte[] unwrapDataKey(String keyVersion, byte[] wrapped, byte[] wrappingAad) {
+            public byte[] unwrapDataKey(Context context, String keyVersion, byte[] wrapped, byte[] wrappingAad) {
                 return new byte[31]; // never usable as an AES-256 DEK
             }
         };
@@ -325,6 +329,8 @@ class ClassifiedPayloadProtectionTest {
         private final boolean ignoreWrappingAad;
         private String active = "key-v1";
         private String lastUnwrapRequested;
+        private Context lastWrapContext;
+        private Context lastUnwrapContext;
         private byte[] lastSyntheticDek;
         private byte[] lastWrappingAad;
         private int currentCalls;
@@ -355,8 +361,9 @@ class ClassifiedPayloadProtectionTest {
         }
 
         @Override
-        public byte[] wrapDataKey(String version, byte[] dataKey, byte[] aad) {
+        public byte[] wrapDataKey(Context context, String version, byte[] dataKey, byte[] aad) {
             wrapCalls++;
+            lastWrapContext = context;
             try {
                 // Synthetic DEKs only: held in the test fixture to exercise legitimate rewrap.
                 if (lastSyntheticDek != null) Arrays.fill(lastSyntheticDek, (byte) 0);
@@ -376,9 +383,10 @@ class ClassifiedPayloadProtectionTest {
         }
 
         @Override
-        public byte[] unwrapDataKey(String version, byte[] wrapped, byte[] aad)
+        public byte[] unwrapDataKey(Context context, String version, byte[] wrapped, byte[] aad)
                 throws GeneralSecurityException {
             unwrapCalls++;
+            lastUnwrapContext = context;
             lastUnwrapRequested = version;
             byte[] nonce = Arrays.copyOf(wrapped, 12);
             return initialized(Cipher.DECRYPT_MODE, version, nonce, aad)

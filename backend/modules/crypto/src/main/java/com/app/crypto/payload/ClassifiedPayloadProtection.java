@@ -96,7 +96,8 @@ public final class ClassifiedPayloadProtection {
     /**
      * Deployment-approved managed KEK integration. Implementations must use
      * authenticated wrapping (or KMS equivalent), bind the supplied canonical
-     * wrapping AAD, and enforce tenant/purpose restrictions independently.
+     * wrapping AAD, and enforce tenant/purpose restrictions independently using
+     * the same immutable typed context, not by parsing the AAD.
      *
      * Key IDs are opaque immutable versions, NOT rotating aliases. Unwrap
      * resolves exactly the specified version or fails; never try other keys.
@@ -109,10 +110,10 @@ public final class ClassifiedPayloadProtection {
     public interface ManagedKeyProvider {
         String currentKeyVersion(Context context) throws GeneralSecurityException;
 
-        byte[] wrapDataKey(String keyVersion, byte[] dataKey, byte[] wrappingAad)
+        byte[] wrapDataKey(Context context, String keyVersion, byte[] dataKey, byte[] wrappingAad)
                 throws GeneralSecurityException;
 
-        byte[] unwrapDataKey(String keyVersion, byte[] wrappedDataKey, byte[] wrappingAad)
+        byte[] unwrapDataKey(Context context, String keyVersion, byte[] wrappedDataKey, byte[] wrappingAad)
                 throws GeneralSecurityException;
     }
 
@@ -207,7 +208,7 @@ public final class ClassifiedPayloadProtection {
             byte[] nonce = new byte[NONCE_BYTES];
             random.nextBytes(nonce);
             providerKey = dataKey.clone();
-            wrappedDataKey = keys.wrapDataKey(keyVersion, providerKey,
+            wrappedDataKey = keys.wrapDataKey(context, keyVersion, providerKey,
                     aad("workflow-payload-wrap-v1", context, keyVersion, null));
             if (!within(wrappedDataKey, MIN_WRAPPED_KEY_BYTES, MAX_WRAPPED_KEY_BYTES)) {
                 throw unavailable();
@@ -244,7 +245,7 @@ public final class ClassifiedPayloadProtection {
                     || !within(envelope.ciphertext, TAG_BYTES + 1, maxPlaintextBytes + TAG_BYTES)) {
                 throw unavailable();
             }
-            dataKey = keys.unwrapDataKey(envelope.keyVersion, envelope.wrappedDataKey(),
+            dataKey = keys.unwrapDataKey(expectedContext, envelope.keyVersion, envelope.wrappedDataKey(),
                     aad("workflow-payload-wrap-v1", expectedContext, envelope.keyVersion, null));
             if (!within(dataKey, DEK_BYTES, DEK_BYTES)) {
                 throw unavailable();
