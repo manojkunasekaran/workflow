@@ -189,7 +189,7 @@ class ActualSourceGraphRabbitTerminalMongoIT {
                     assertEquals(Decision.REPLAYED,admissionsA.admit(firstCommand).decision());
                     assertEquals(quota,rows(db,USAGE));
                     assertNull(channel.basicGet("qa.pinned.chain.queue",true));
-                    System.out.println("PASS: actual mapped source and immutable graph pin, genuine Rabbit SENT and LEASED deliveries, cap1, classified synthetic fixture terminal slot release, genuine duplicates and unknown freeze; no native business effect");
+                    System.out.println("PASS: actual mapped source and immutable graph pin, genuine Rabbit SENT and LEASED deliveries, cap1, constant Boolean synthetic fixture terminal slot release, genuine duplicates and unknown freeze; no native business effect");
                 }
             } finally { db.drop(); }
         }
