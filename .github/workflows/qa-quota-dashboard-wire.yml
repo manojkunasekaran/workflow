@@ -1,0 +1,64 @@
+name: QA quota API wire and dashboard (not production)
+on:
+  push:
+    branches: [dot/qa-quota-dashboard-wire-dec31]
+permissions:
+  contents: read
+jobs:
+  wire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Compile API reactor and serialize exact Java quota DTO
+        working-directory: backend
+        run: |
+          timeout --kill-after=10s 480s mvn -B -pl services/api -am -Dtest=QuotaDashboardProjectionTest -Dsurefire.failIfNoSpecifiedTests=false test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('services/api/target/surefire-reports/TEST-com.app.api.dto.QuotaDashboardProjectionTest.xml').getroot()
+          assert root.attrib['tests'] == '3'
+          assert all(root.attrib[k] == '0' for k in ('failures','errors','skipped'))
+          print('PASS: three exact Java DTO tests')
+          PY
+          test -s services/api/target/quota-dashboard-wire-contract.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+        working-directory: frontend
+      - run: yarn build
+        working-directory: frontend
+      - run: yarn eslint src/features/settings/components/quota
+        working-directory: frontend
+      - name: Exact generated Java-to-TypeScript contract
+        run: yarn vitest run src/features/settings/components/quota/__tests__/quotaJavaWire.qa.test.ts
+        working-directory: frontend
+      - run: yarn test:unit:run
+        working-directory: frontend
+      - name: Install Chromium on standard Ubuntu runner
+        timeout-minutes: 4
+        run: yarn playwright install chromium
+        working-directory: frontend
+      - name: Strict local QA-only browser cases
+        run: yarn playwright test --config=playwright.quota-qa.config.ts
+        working-directory: frontend
+      - name: Verify all six actual Chromium tests ran without skip or retry
+        working-directory: frontend
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('test-results/quota-qa.xml').getroot()
+          cases = root.findall('.//testcase')
+          assert len(cases) == 6
+          assert all(not any(c.find(x) is not None for x in ('skipped','failure','error','flakyFailure','rerunFailure')) for c in cases)
+          print("PASS: six exact Chromium view cases")
+          PY
