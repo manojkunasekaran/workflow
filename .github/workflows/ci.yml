@@ -52,10 +52,10 @@ jobs:
           fi
           export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
           cd backend
-          timeout --kill-after=10s 600s mvn -B -ntp -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT,ScopedSourceWriteFenceMongoIT,SourceAuthorityPreparationMongoIT,AcceptedRootQuotaAccountingMongoIT,AcceptedRootPublicationMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          timeout --kill-after=10s 600s mvn -B -ntp -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT,ScopedSourceWriteFenceMongoIT,SourceAuthorityPreparationMongoIT,AcceptedRootQuotaAccountingMongoIT,AcceptedRootPublicationMongoIT,ManualRootAdmissionMongoIT,OrganizationQuotaUsageStoreMongoIT,AiReviewMetadataPreflightMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          for name, expected in (('AdmissionTransactionRunnerMongoIT', 1), ('ScopedSourceWriteFenceMongoIT', 1), ('SourceAuthorityPreparationMongoIT', 1), ('AcceptedRootQuotaAccountingMongoIT', 2), ('AcceptedRootPublicationMongoIT', 1)):
+          for name, expected in (('AdmissionTransactionRunnerMongoIT', 1), ('ScopedSourceWriteFenceMongoIT', 1), ('SourceAuthorityPreparationMongoIT', 1), ('AcceptedRootQuotaAccountingMongoIT', 2), ('AcceptedRootPublicationMongoIT', 1), ('ManualRootAdmissionMongoIT', 1), ('OrganizationQuotaUsageStoreMongoIT', 1), ('AiReviewMetadataPreflightMongoIT', 1)):
               root = ET.parse(f'modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.{name}.xml').getroot()
               assert int(root.attrib['tests']) == expected
               assert all(root.attrib[k] == '0' for k in ('failures','errors','skipped'))
@@ -120,6 +120,9 @@ jobs:
 
       - name: Strict lint (legacy checksum guidance)
         run: yarn eslint src/features/workflow-studio/task-type-schema/plugins/shared.ts src/features/workflow-studio/task-config/__tests__/DataTransformChecksumGuidance.test.tsx --max-warnings 0
+
+      - name: Strict lint (integration detail and aggregate insights scope)
+        run: yarn eslint src/features/integrations/IntegrationDetailPage.tsx src/features/integrations/components/IntegrationInsightsTab.tsx src/features/integrations/__tests__/IntegrationDetailPage.test.tsx --max-warnings 0
 
       - name: Type-check and build
         run: yarn build

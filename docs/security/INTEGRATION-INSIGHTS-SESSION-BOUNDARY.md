@@ -1,0 +1,9 @@
+# Integration detail and aggregate insights scope lifecycle
+
+The integration detail page and insights panel key state by actor, current organization and route integration ID. Remount clears old details, metrics, dialogs, selections and action messages. Request generations and current-auth/mount guards discard obsolete responses, errors and callbacks. The detail projection must match the route and any explicit organization identity; aggregate insights must match the requested integration ID. Refresh invalidates the parent's action snapshot; export/retry require a matching fresh result. A stale CSV is not downloaded, stale retries cannot update another scope or refresh its data, and stale insights rows cannot open a different context's sheet.
+
+Direct page publish/deprecate/remove/retry share one per-scope in-flight guard held by the enclosing page instance, surviving route-parameter/auth changes while that instance remains mounted. A reopened scope with an outstanding mutation cannot start another; old-session completion forces a fresh page load. Unknown outcomes use fixed text without raw diagnostics or automatic retries. Loading/action status has accessible semantics. Existing routes and request payloads unchanged. The pure row formatter is locally aliased without changing its public export.
+
+Client guards are not server auth/idempotency. Previously dispatched requests, complete page unmount, separate browser/tab/device, simultaneous use-case-level and aggregate operations, or server session/store transition require server guarantees. Existing nested Add/Edit dialogs retain independent mutation flows; stale parent refresh callbacks are guarded, but their mutations are not covered by this direct-page lock.
+
+Four tests use actual route/detail/insights UI, controlled transport/CSV and isolated nested dialogs/header organization switcher. Full strict lint for both source files and test plus normal build/unit/smoke CI required.

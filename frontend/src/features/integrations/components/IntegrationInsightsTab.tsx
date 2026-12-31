@@ -3,9 +3,12 @@ import {
     useCallback,
     useEffect,
     useImperativeHandle,
+    useLayoutEffect,
+    useRef,
     useState,
 } from 'react';
 import { BarChart3 } from 'lucide-react';
+import { useAuthStore } from '@/auth/authStore';
 import { integrationApi } from '@/api/integrationApi';
 import type { IntegrationInsights } from '@/types/api';
 import { Button } from '@/components/ui/button';
@@ -21,7 +24,7 @@ import {
 } from '@/components/ui/table';
 import {
     formatInsightTimestamp,
-    useCaseRowLabel,
+    useCaseRowLabel as formatUseCaseRowLabel,
 } from '@/features/integrations/lib/useCaseInsightsFormatters';
 import { InsightsMetricsOverview } from './insights/InsightsMetricsOverview';
 import { InsightsPanelSkeleton } from './insights/InsightsPanelSkeleton';
@@ -41,43 +44,88 @@ export interface IntegrationInsightsTabHandle {
 export const IntegrationInsightsTab = forwardRef<
     IntegrationInsightsTabHandle,
     IntegrationInsightsTabProps
->(function IntegrationInsightsTab(
-    { integrationId, onLoadingChange, onInsightsLoaded, onViewUseCaseInsights },
+>(function IntegrationInsightsTab(props, ref) {
+    const userId = useAuthStore((state) => state.me?.userId ?? null);
+    const organizationId = useAuthStore((state) => state.me?.activeOrganizationId ?? null);
+    return <ScopedIntegrationInsightsTab key={JSON.stringify([userId, organizationId, props.integrationId])}
+        {...props} userId={userId} organizationId={organizationId} ref={ref} />;
+});
+
+type ScopedIntegrationInsightsTabProps = IntegrationInsightsTabProps & {
+    userId: string | null;
+    organizationId: string | null;
+};
+
+const ScopedIntegrationInsightsTab = forwardRef<IntegrationInsightsTabHandle, ScopedIntegrationInsightsTabProps>(
+function ScopedIntegrationInsightsTab(
+    { integrationId, onLoadingChange, onInsightsLoaded, onViewUseCaseInsights, userId, organizationId },
     ref,
 ) {
     const [insights, setInsights] = useState<IntegrationInsights | null>(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
 
-    const loadInsights = useCallback(async () => {
-        try {
-            setIsLoading(true);
-            onLoadingChange?.(true);
-            setError(null);
-            const data = await integrationApi.getInsights(integrationId);
-            setInsights(data);
-            onInsightsLoaded?.(data);
-        } catch {
-            setError("We couldn't load integration insights right now.");
-            setInsights(null);
-        } finally {
-            setIsLoading(false);
-            onLoadingChange?.(false);
-        }
-    }, [integrationId, onInsightsLoaded, onLoadingChange]);
+    const active = useRef(false);
+    const generation = useRef(0);
+    const isCurrentSession = useCallback(() => {
+        const me = useAuthStore.getState().me;
+        return active.current && (me?.userId ?? null) === userId
+            && (me?.activeOrganizationId ?? null) === organizationId;
+    }, [userId, organizationId]);
+
+    useLayoutEffect(() => {
+        active.current = true;
+        return () => {
+            active.current = false;
+            generation.current += 1;
+        };
+    }, []);
+
+    const requestInsights = useCallback(() => {
+        if (!isCurrentSession()) return Promise.resolve();
+        const request = ++generation.current;
+        const isCurrent = () => isCurrentSession() && generation.current === request;
+        onLoadingChange?.(true);
+        return integrationApi.getInsights(integrationId).then(
+            (data) => {
+                if (!isCurrent()) return;
+                if (!data || data.integrationId !== integrationId) {
+                    setError("We couldn't load integration insights right now.");
+                    setInsights(null);
+                } else {
+                    setInsights(data);
+                    onInsightsLoaded?.(data);
+                }
+                setIsLoading(false);
+                onLoadingChange?.(false);
+            },
+            () => {
+                if (!isCurrent()) return;
+                setError("We couldn't load integration insights right now.");
+                setInsights(null);
+                setIsLoading(false);
+                onLoadingChange?.(false);
+            },
+        );
+    }, [integrationId, isCurrentSession, onInsightsLoaded, onLoadingChange]);
+
+    const loadInsights = useCallback(() => {
+        if (!isCurrentSession()) return;
+        setIsLoading(true);
+        setError(null);
+        void requestInsights();
+    }, [isCurrentSession, requestInsights]);
 
     useImperativeHandle(ref, () => ({
-        refresh: () => {
-            void loadInsights();
-        },
+        refresh: loadInsights,
     }), [loadInsights]);
 
     useEffect(() => {
-        void loadInsights();
-    }, [loadInsights]);
+        void requestInsights();
+    }, [requestInsights]);
 
     if (isLoading && !insights) {
-        return <InsightsPanelSkeleton />;
+        return <div role="status" aria-label="Loading integration insights"><InsightsPanelSkeleton /></div>;
     }
 
     if (error) {
@@ -141,9 +189,9 @@ export const IntegrationInsightsTab = forwardRef<
                                         key={row.workflowDefinitionId}
                                         className="cursor-pointer hover:bg-muted/40 transition-colors"
                                         data-testid={`integration-insights-row-${row.workflowDefinitionId}`}
-                                        onClick={() => onViewUseCaseInsights(row.workflowDefinitionId)}
+                                        onClick={() => { if (isCurrentSession()) onViewUseCaseInsights(row.workflowDefinitionId); }}
                                     >
-                                        <TableCell className="font-medium">{useCaseRowLabel(row)}</TableCell>
+                                        <TableCell className="font-medium">{formatUseCaseRowLabel(row)}</TableCell>
                                         <TableCell className="text-right tabular-nums">{row.totalRuns}</TableCell>
                                         <TableCell>
                                             <InsightsTableSuccessCell
@@ -165,7 +213,7 @@ export const IntegrationInsightsTab = forwardRef<
                                                 workflowDefinitionId={row.workflowDefinitionId}
                                                 onClick={(e) => {
                                                     e.stopPropagation();
-                                                    onViewUseCaseInsights(row.workflowDefinitionId);
+                                                    if (isCurrentSession()) onViewUseCaseInsights(row.workflowDefinitionId);
                                                 }}
                                             />
                                         </TableCell>

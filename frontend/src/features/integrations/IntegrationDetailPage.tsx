@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { useAuthStore } from '@/auth/authStore';
 import { integrationApi } from '@/api/integrationApi';
 import type { Integration, IntegrationInsights, UseCase } from '@/types/api';
 import { Button } from '@/components/ui/button';
@@ -25,8 +26,51 @@ import { cn } from '@/lib/utils';
 
 export default function IntegrationDetailPage() {
     const { id } = useParams<{ id: string }>();
+    const userId = useAuthStore((state) => state.me?.userId ?? null);
+    const organizationId = useAuthStore((state) => state.me?.activeOrganizationId ?? null);
+    const scope = JSON.stringify([userId, organizationId, id ?? null]);
+    const currentScope = useRef<string | null>(null);
+    const mutationLocks = useRef(new Set<string>());
+    const [pendingScopes, setPendingScopes] = useState<ReadonlySet<string>>(() => new Set());
+    const [refreshVersion, setRefreshVersion] = useState(0);
+
+    useLayoutEffect(() => {
+        currentScope.current = scope;
+        return () => { currentScope.current = null; };
+    }, [scope]);
+
+    const acquireMutation = () => {
+        if (currentScope.current !== scope || mutationLocks.current.has(scope)) return false;
+        mutationLocks.current.add(scope);
+        setPendingScopes(new Set(mutationLocks.current));
+        return true;
+    };
+    const releaseMutation = (obsoleteSession: boolean) => {
+        mutationLocks.current.delete(scope);
+        if (currentScope.current === null) return;
+        setPendingScopes(new Set(mutationLocks.current));
+        if (obsoleteSession && currentScope.current === scope) {
+            setRefreshVersion((previous) => previous + 1);
+        }
+    };
+
+    return <ScopedIntegrationDetailPage key={JSON.stringify([scope, refreshVersion])}
+        id={id} userId={userId} organizationId={organizationId} mutationPending={pendingScopes.has(scope)}
+        acquireMutation={acquireMutation} releaseMutation={releaseMutation} />;
+}
+
+interface ScopedIntegrationDetailPageProps {
+    id?: string;
+    userId: string | null;
+    organizationId: string | null;
+    mutationPending: boolean;
+    acquireMutation: () => boolean;
+    releaseMutation: (obsoleteSession: boolean) => void;
+}
+
+function ScopedIntegrationDetailPage({ id, userId, organizationId, mutationPending,
+    acquireMutation, releaseMutation }: ScopedIntegrationDetailPageProps) {
     const navigate = useNavigate();
-    
     const [integration, setIntegration] = useState<Integration | null>(null);
     const [useCases, setUseCases] = useState<UseCase[]>([]);
     const [isLoading, setIsLoading] = useState(true);
@@ -36,7 +80,7 @@ export default function IntegrationDetailPage() {
     const [useCaseToRemove, setUseCaseToRemove] = useState<UseCase | null>(null);
     const [isRemoving, setIsRemoving] = useState(false);
     const [activeTab, setActiveTab] = useState('use-cases');
-    const [insightsLoading, setInsightsLoading] = useState(false);
+    const [insightsLoading, setInsightsLoading] = useState(true);
     const insightsTabRef = useRef<IntegrationInsightsTabHandle>(null);
     const [useCaseInsightsOpen, setUseCaseInsightsOpen] = useState(false);
     const [useCaseInsightsWorkflowId, setUseCaseInsightsWorkflowId] = useState<string | null>(null);
@@ -47,73 +91,113 @@ export default function IntegrationDetailPage() {
     const [insightsActionMessage, setInsightsActionMessage] = useState<string | null>(null);
     const [insightsActionError, setInsightsActionError] = useState<string | null>(null);
 
+    const [mutationError, setMutationError] = useState<string | null>(null);
+    const active = useRef(false);
+    const generation = useRef(0);
+    const exporting = useRef(false);
+    const isCurrentSession = useCallback(() => {
+        const me = useAuthStore.getState().me;
+        return active.current && (me?.userId ?? null) === userId
+            && (me?.activeOrganizationId ?? null) === organizationId;
+    }, [userId, organizationId]);
+
+    useLayoutEffect(() => {
+        active.current = true;
+        return () => {
+            active.current = false;
+            generation.current += 1;
+        };
+    }, []);
+
     const openUseCaseInsights = (workflowDefinitionId: string) => {
+        if (!isCurrentSession()) return;
         setUseCaseInsightsWorkflowId(workflowDefinitionId);
         setUseCaseInsightsOpen(true);
     };
 
-    const loadData = async () => {
-        if (!id) return;
-        try {
-            setIsLoading(true);
-            setError(null);
-            const [intData, ucData] = await Promise.all([
-                integrationApi.getIntegration(id),
-                integrationApi.listUseCases(id)
-            ]);
-            setIntegration(intData);
-            setUseCases(ucData);
-        } catch (err) {
-            setError("We couldn't load integration details right now.");
-        } finally {
-            setIsLoading(false);
-        }
-    };
+    const requestData = useCallback(() => {
+        if (!id || !isCurrentSession()) return Promise.resolve();
+        const request = ++generation.current;
+        const isCurrent = () => isCurrentSession() && generation.current === request;
+        return Promise.all([integrationApi.getIntegration(id), integrationApi.listUseCases(id)]).then(
+            ([intData, ucData]) => {
+                if (!isCurrent()) return;
+                if (!intData || intData.id !== id || (organizationId && intData.organizationId && intData.organizationId !== organizationId)) {
+                    setError("We couldn't load integration details right now.");
+                    setIntegration(null);
+                    setUseCases([]);
+                } else {
+                    setIntegration(intData);
+                    setUseCases(ucData);
+                }
+                setIsLoading(false);
+            },
+            () => {
+                if (!isCurrent()) return;
+                setError("We couldn't load integration details right now.");
+                setIntegration(null);
+                setUseCases([]);
+                setIsLoading(false);
+            },
+        );
+    }, [id, isCurrentSession, organizationId]);
 
     useEffect(() => {
-        loadData();
-    }, [id]);
+        void requestData();
+    }, [requestData]);
 
-    const handlePublish = async () => {
-        if (!id) return;
-        try {
-            await integrationApi.publishIntegration(id);
-            await loadData();
-        } catch (err) {
-            // failed to publish
-        }
-    };
+    const loadData = useCallback(async () => {
+        if (!id || !isCurrentSession()) return;
+        setIsLoading(true);
+        setError(null);
+        setInsightsSnapshot(null);
+        setInsightsLoading(true);
+        await requestData();
+    }, [id, isCurrentSession, requestData]);
 
-    const handleDeprecate = async () => {
-        if (!id) return;
+    const handleStatusChange = async (operation: 'publish' | 'deprecate') => {
+        if (!id || !integration || !isCurrentSession()
+                || (operation === 'publish' ? integration.status !== 'DRAFT' : integration.status !== 'PUBLISHED')
+                || !acquireMutation()) return;
+        setMutationError(null);
         try {
-            await integrationApi.deprecateIntegration(id);
-            await loadData();
-        } catch (err) {
-            // failed to deprecate
+            if (operation === 'publish') await integrationApi.publishIntegration(id);
+            else await integrationApi.deprecateIntegration(id);
+            if (isCurrentSession()) await loadData();
+        } catch {
+            if (isCurrentSession()) setMutationError('Unable to confirm the integration status change. Refresh before trying again.');
+        } finally {
+            releaseMutation(!isCurrentSession());
         }
     };
 
     const handleViewUseCase = (useCase: UseCase) => {
-        // TODO: Replace with credential-binding flow
+        if (!isCurrentSession()) return;
         navigate(`/workflows/${useCase.id}`);
     };
 
     const handleRemoveUseCase = (useCase: UseCase) => {
-        setUseCaseToRemove(useCase);
+        if (isCurrentSession() && !mutationPending) setUseCaseToRemove(useCase);
     };
 
     const confirmRemoveUseCase = async () => {
-        if (!id || !useCaseToRemove) return;
+        if (!id || !useCaseToRemove || !isCurrentSession() || !acquireMutation()) return;
         setIsRemoving(true);
+        setMutationError(null);
         try {
             await integrationApi.removeUseCase(id, useCaseToRemove.id);
-            await loadData();
-            setUseCaseToRemove(null);
-        } catch (err) {
-            console.error('Failed to remove use case', err);
+            if (isCurrentSession()) {
+                await loadData();
+                if (isCurrentSession()) setUseCaseToRemove(null);
+            }
+        } catch {
+            if (isCurrentSession()) {
+                setMutationError('Unable to confirm use case removal. Refresh before trying again.');
+                setUseCaseToRemove(null);
+            }
         } finally {
-            setIsRemoving(false);
+            releaseMutation(!isCurrentSession());
+            if (isCurrentSession()) setIsRemoving(false);
         }
     };
 
@@ -122,27 +206,43 @@ export default function IntegrationDetailPage() {
         navigate('/integrations');
     };
 
+    const handleTabChange = (next: string) => {
+        if (!isCurrentSession()) return;
+        if (next === 'insights' && activeTab !== 'insights') {
+            setInsightsSnapshot(null);
+            setInsightsLoading(true);
+        }
+        setActiveTab(next);
+    };
+
     const handleExportInsights = async () => {
-        if (!id) return;
+        if (!id || !isCurrentSession() || !insightsSnapshot || insightsLoading || exporting.current) return;
+        exporting.current = true;
         setIsExportingInsights(true);
         setInsightsActionError(null);
+        setInsightsActionMessage(null);
         try {
             const { blob, filename } = await integrationApi.exportInsightsCsv(id);
+            if (!isCurrentSession()) return;
             downloadBlob(blob, filename);
             setInsightsActionMessage('Insights exported as CSV.');
         } catch {
-            setInsightsActionError("We couldn't export insights right now.");
+            if (isCurrentSession()) setInsightsActionError("We couldn't export insights right now.");
         } finally {
-            setIsExportingInsights(false);
+            exporting.current = false;
+            if (isCurrentSession()) setIsExportingInsights(false);
         }
     };
 
     const confirmRetryFailedExecutions = async () => {
-        if (!id) return;
+        if (!id || !isCurrentSession() || insightsLoading || !insightsSnapshot
+                || insightsSnapshot.failedRuns === 0 || !acquireMutation()) return;
         setIsRetryingFailed(true);
         setInsightsActionError(null);
+        setInsightsActionMessage(null);
         try {
             const result = await integrationApi.retryFailedExecutions(id);
+            if (!isCurrentSession()) return;
             if (result.queuedCount === 0 && result.eligibleFailedExecutions === 0) {
                 setInsightsActionMessage('No failed runs to retry.');
             } else if (result.queuedCount === 0) {
@@ -152,21 +252,34 @@ export default function IntegrationDetailPage() {
                     `Re-queued ${result.queuedCount} failed run${result.queuedCount === 1 ? '' : 's'}.`,
                 );
             }
+            setInsightsSnapshot(null);
+            setInsightsLoading(true);
             insightsTabRef.current?.refresh();
         } catch {
-            setInsightsActionError("We couldn't retry failed runs right now.");
+            if (isCurrentSession()) {
+                setInsightsActionError("We couldn't confirm whether failed runs were re-queued. Refresh and check the runs before trying again.");
+                setInsightsSnapshot(null);
+            }
         } finally {
-            setIsRetryingFailed(false);
-            setRetryFailedOpen(false);
+            releaseMutation(!isCurrentSession());
+            if (isCurrentSession()) {
+                setIsRetryingFailed(false);
+                setRetryFailedOpen(false);
+            }
         }
     };
 
-    const handleInsightsLoaded = useCallback((data: IntegrationInsights) => {
-        setInsightsSnapshot(data);
-        setInsightsActionMessage(null);
-    }, []);
+    const handleInsightsLoadingChange = useCallback((loading: boolean) => {
+        if (!isCurrentSession()) return;
+        setInsightsLoading(loading);
+        if (loading) setInsightsSnapshot(null);
+    }, [isCurrentSession]);
 
-    if (isLoading) {
+    const handleInsightsLoaded = useCallback((data: IntegrationInsights) => {
+        if (isCurrentSession() && data.integrationId === id) setInsightsSnapshot(data);
+    }, [id, isCurrentSession]);
+
+    if (isLoading && id) {
         return (
             <div className="flex h-full flex-col bg-background">
                 <PageHeader
@@ -179,7 +292,7 @@ export default function IntegrationDetailPage() {
                         />
                     }
                 />
-                <div className="flex flex-1 items-center justify-center">
+                <div role="status" aria-label="Loading integration details" className="flex flex-1 items-center justify-center">
                     <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
                 </div>
             </div>
@@ -237,16 +350,18 @@ export default function IntegrationDetailPage() {
                 actions={
                     <>
                         {integration.status === 'DRAFT' && (
-                            <Button size="sm" onClick={handlePublish}>Publish</Button>
+                            <Button size="sm" disabled={mutationPending} onClick={() => void handleStatusChange('publish')}>Publish</Button>
                         )}
                         {integration.status === 'PUBLISHED' && (
-                            <Button size="sm" variant="outline" onClick={handleDeprecate}>Deprecate</Button>
+                            <Button size="sm" variant="outline" disabled={mutationPending} onClick={() => void handleStatusChange('deprecate')}>Deprecate</Button>
                         )}
                     </>
                 }
             />
             
             <div className="flex-1 overflow-auto p-[var(--density-page-p)] space-y-[var(--density-section-gap)]">
+                {mutationError ? <ErrorBanner message={mutationError} /> : null}
+                {mutationPending && !isRemoving && !isRetryingFailed ? <p role="status" className="text-sm text-muted-foreground">An integration change is processing.</p> : null}
                 <div className="rounded-xl border bg-card text-card-foreground shadow-sm p-[var(--density-card-p)]">
                     <div className="flex items-start justify-between gap-4">
                         <div className="flex items-center gap-6">
@@ -271,14 +386,14 @@ export default function IntegrationDetailPage() {
                                 </div>
                             </div>
                         </div>
-                        <Button size="sm" variant="outline" className="shrink-0" onClick={() => setEditIntegrationOpen(true)}>
+                        <Button size="sm" variant="outline" className="shrink-0" disabled={mutationPending} onClick={() => setEditIntegrationOpen(true)}>
                             <Pencil className="mr-2 h-4 w-4" />
                             Edit
                         </Button>
                     </div>
                 </div>
                 
-                <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+                <Tabs value={activeTab} onValueChange={handleTabChange} className="w-full">
                     <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                         <TabsList>
                             <TabsTrigger value="use-cases" data-testid="integration-tab-use-cases">
@@ -293,6 +408,7 @@ export default function IntegrationDetailPage() {
                                 size="sm"
                                 variant="outline"
                                 data-testid="integration-add-use-case-btn"
+                                disabled={mutationPending}
                                 onClick={() => setAddUseCaseOpen(true)}
                             >
                                 <Plus className="mr-2 h-4 w-4" />
@@ -306,7 +422,7 @@ export default function IntegrationDetailPage() {
                                     size="sm"
                                     data-testid="integration-insights-export"
                                     onClick={() => void handleExportInsights()}
-                                    disabled={isExportingInsights || insightsLoading}
+                                    disabled={isExportingInsights || insightsLoading || !insightsSnapshot}
                                 >
                                     {isExportingInsights ? (
                                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -324,6 +440,7 @@ export default function IntegrationDetailPage() {
                                     disabled={
                                         insightsLoading
                                         || isRetryingFailed
+                                        || mutationPending
                                         || insightsSnapshot == null
                                         || insightsSnapshot.failedRuns === 0
                                     }
@@ -359,7 +476,7 @@ export default function IntegrationDetailPage() {
                                         useCase={uc}
                                         onView={handleViewUseCase}
                                         onViewInsights={() => openUseCaseInsights(uc.id)}
-                                        onRemove={handleRemoveUseCase}
+                                        onRemove={mutationPending ? undefined : handleRemoveUseCase}
                                     />
                                 ))}
                             </div>
@@ -380,7 +497,7 @@ export default function IntegrationDetailPage() {
                         ) : null}
                         {insightsActionMessage ? (
                             <p
-                                className="mb-4 text-sm text-muted-foreground"
+                                role="status" className="mb-4 text-sm text-muted-foreground"
                                 data-testid="integration-insights-action-message"
                             >
                                 {insightsActionMessage}
@@ -390,7 +507,7 @@ export default function IntegrationDetailPage() {
                             <IntegrationInsightsTab
                                 ref={insightsTabRef}
                                 integrationId={id}
-                                onLoadingChange={setInsightsLoading}
+                                onLoadingChange={handleInsightsLoadingChange}
                                 onInsightsLoaded={handleInsightsLoaded}
                                 onViewUseCaseInsights={openUseCaseInsights}
                             />
@@ -405,7 +522,7 @@ export default function IntegrationDetailPage() {
                     workflowDefinitionId={useCaseInsightsWorkflowId}
                     open={useCaseInsightsOpen}
                     onOpenChange={setUseCaseInsightsOpen}
-                    onIntegrationInsightsRefresh={() => insightsTabRef.current?.refresh()}
+                    onIntegrationInsightsRefresh={() => { if (isCurrentSession()) insightsTabRef.current?.refresh(); }}
                 />
             ) : null}
 
