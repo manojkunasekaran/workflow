@@ -69,8 +69,8 @@ public final class MongoManualAdmissionAuthorization implements ManualAdmissionS
                 .withReadConcern(ReadConcern.MAJORITY);
         var candidate = new MongoManualAdmissionAuthorization(db,actor,millis);
         try {
-            return candidate.indexReady(CollectionNames.ORGANIZATION_MEMBERSHIPS,MEMBER_INDEX,memberKeys())
-                    && candidate.indexReady(CollectionNames.WORKFLOW_VERSIONS,VERSION_INDEX,versionKeys())
+            return indexReady(db,millis,CollectionNames.ORGANIZATION_MEMBERSHIPS,MEMBER_INDEX,memberKeys())
+                    && versionIndexReady(db,millis)
                     ? Optional.of(candidate) : Optional.empty();
         } catch (RuntimeException invalidOrUnavailable) {
             return Optional.empty();
@@ -187,7 +187,11 @@ public final class MongoManualAdmissionAuthorization implements ManualAdmissionS
     static Document memberKeys() { return new Document("userId",1).append("organizationId",1); }
     static Document versionKeys() { return new Document("organizationId",1).append("workflowDefinitionId",1).append("version",1); }
 
-    private boolean indexReady(String collection,String name,Document expected) {
+    static boolean versionIndexReady(MongoDatabase db,long queryTimeoutMs) {
+        return indexReady(db,queryTimeoutMs,CollectionNames.WORKFLOW_VERSIONS,VERSION_INDEX,versionKeys());
+    }
+
+    private static boolean indexReady(MongoDatabase db,long queryTimeoutMs,String collection,String name,Document expected) {
         int seen = 0;
         int matching = 0;
         try (MongoCursor<Document> indexes = db.getCollection(collection).listIndexes()
