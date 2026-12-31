@@ -27,6 +27,10 @@ import com.app.common.enums.WorkflowStatus;
 import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import com.mongodb.ConnectionString;
+import com.mongodb.ReadConcern;
+import com.mongodb.ReadPreference;
+import com.mongodb.WriteConcern;
+import com.mongodb.TransactionOptions;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.GetResponse;
 import com.app.messaging.dispatch.RabbitDispatchPublishPort;
@@ -122,12 +126,27 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                 var graph = MongoDurableGraphResolver.openVerified(clientA, name, template.getConverter(), Duration.ofSeconds(5)).orElseThrow();
                 var runner = new AdmissionTransactionRunner(clientA, CLOCK, LIMITS);
                 var firstCommand = command(actor, orgA, workflowA, "first");
+                var actorScope = ScopedSourceWriteFence.Scope.actor(actor.getId());
+                var orgAScope = ScopedSourceWriteFence.Scope.organization(orgA);
+                var orgBScope = ScopedSourceWriteFence.Scope.organization(orgB);
+                db.createCollection(ScopedSourceWriteFence.COLLECTION);
+                var sourceGuards = db.getCollection(ScopedSourceWriteFence.COLLECTION);
+                // Missing readiness is a fail-closed state, not permission to use old prototype.
+                assertEquals(Decision.UNAVAILABLE, admissionsA.admit(firstCommand).decision());
+                for (String coll : List.of(ADMISSIONS, ROOTS, JOURNAL, DELIVERY, OUTBOX, USAGE))
+                    assertEquals(0L, db.getCollection(coll).countDocuments(), coll);
+                assertEquals(0L, sourceGuards.countDocuments());
+                sourceGuards.insertMany(List.of(sourceGuard(actorScope), sourceGuard(orgAScope), sourceGuard(orgBScope)));
                 var first = admissionsA.admit(firstCommand);
-                var second = admissionsB.admit(command(actor, orgB, workflowB, "second"));
+                var secondCommand = command(actor, orgB, workflowB, "second");
+                var second = admissionsB.admit(secondCommand);
                 assertEquals(Decision.ACCEPTED, first.decision());
                 assertEquals(Decision.ACCEPTED, second.decision());
                 assertEquals(Decision.DENIED, admissionsA.admit(command(actor, orgA, workflowB, "foreign")).decision());
                 assertEquals(Integer.valueOf(130), first.version());
+                assertEquals(2L, sourceGuards.find(eq("_id", actorScope.guardId())).first().getLong("serialization"));
+                assertEquals(1L, sourceGuards.find(eq("_id", orgAScope.guardId())).first().getLong("serialization"));
+                assertEquals(1L, sourceGuards.find(eq("_id", orgBScope.guardId())).first().getLong("serialization"));
                 var quota = rows(db, USAGE);
                 var firstIntent = new Intent(orgA, first.rootId(), 0);
                 var secondIntent = new Intent(orgB, second.rootId(), 0);
@@ -138,7 +157,28 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                 var changed = task("changed", null);
                 ((DataTransformTaskParameters) changed.getParameters()).setInputData("draft-not-original");
                 draft.setTasks(List.of(changed));
-                template.save(draft);
+                // A synthetic coordinated writer publishes changed graph version 131 in its own client and transaction.
+                var next = new WorkflowVersionSnapshotMapper().toSnapshot(draft, 131,
+                        WorkflowVersionSnapshotType.PUBLISHED, actor.getId().toHexString(), null, null, null);
+                next.setId(UUID.randomUUID().toString());
+                var mapped = new Document();
+                template.getConverter().write(next, mapped);
+                var mappedDefinition = new Document();
+                draft.setPublishedVersion(131);
+                template.getConverter().write(draft, mappedDefinition);
+                var writerFence = new ScopedSourceWriteFence(clientB, name);
+                try (var writer = clientB.startSession()) {
+                    writer.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                            .readPreference(ReadPreference.primary()).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+                    writerFence.fenceMutation(writer, List.of(orgAScope));
+                    var writerDb = clientB.getDatabase(name);
+                    writerDb.getCollection(CollectionNames.WORKFLOW_VERSIONS).insertOne(writer, mapped);
+                    assertEquals(1L, writerDb.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).replaceOne(writer,
+                            and(eq("_id", workflowA), eq("organizationId", orgA), eq("publishedVersion", 130)),
+                            mappedDefinition).getModifiedCount());
+                    writer.commitTransaction();
+                }
+                assertEquals(2L, sourceGuards.find(eq("_id", orgAScope.guardId())).first().getLong("authorityRevision"));
 
                 int rp = Integer.parseInt(System.getenv("WAP_QA_RABBIT_PORT"));
                 assertTrue(rp > 0 && rp <= 65535);
@@ -254,8 +294,27 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     }
                     assertEquals(Decision.REPLAYED, admissionsA.admit(firstCommand).decision());
                     assertEquals(quota, rows(db, USAGE));
+                    assertEquals(3L, sourceGuards.find(eq("_id", actorScope.guardId())).first().getLong("serialization"));
+                    assertEquals(3L, sourceGuards.find(eq("_id", orgAScope.guardId())).first().getLong("serialization"));
+                    // Revoke only tenant B membership using coordinated synthetic writer; deny replay/new without charge.
+                    try (var writer = clientB.startSession()) {
+                        writer.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT)
+                                .readPreference(ReadPreference.primary()).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+                        writerFence.fenceMutation(writer, List.of(orgBScope));
+                        assertEquals(1L, clientB.getDatabase(name).getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS)
+                                .deleteOne(writer, and(eq("organizationId", orgB), eq("userId", actor.getId()))).getDeletedCount());
+                        writer.commitTransaction();
+                    }
+                    var denied = admissionsB.admit(secondCommand);
+                    assertEquals(Decision.DENIED, denied.decision());
+                    assertNull(denied.rootId());
+                    assertEquals(Decision.DENIED, admissionsB.admit(command(actor, orgB, workflowB, "revoked-new")).decision());
+                    assertEquals(quota, rows(db, USAGE));
+                    assertEquals(2L, db.getCollection(ROOTS).countDocuments());
+                    assertEquals(3L, sourceGuards.find(eq("_id", actorScope.guardId())).first().getLong("serialization"));
+                    assertEquals(2L, sourceGuards.find(eq("_id", orgBScope.guardId())).first().getLong("serialization"));
                     assertNull(channel.basicGet("qa.native.chain.queue", true));
-                    System.out.println("PASS: actual scoped source admission, held root immutable mapped snapshot, genuine Rabbit SENT and LEASED delivery, actual core native hash, JCA encrypted Mongo checkpoint, duplicate/foreign/unknown denied, both slots held; no business terminal or KMS");
+                    System.out.println("PASS: actual source-fenced admission, missing guard denied, coordinated republish and revoke, held root immutable mapped snapshot, genuine Rabbit SENT and LEASED delivery, actual core native hash, JCA encrypted Mongo checkpoint, duplicate/foreign/unknown denied, both slots held; no business terminal or KMS");
                 }
             } finally { db.drop(); }
         }
@@ -358,9 +417,12 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
     }
 
     private static ManualAdmissionStore admissions(MongoClient client,MongoDatabase db,UserAccount actor,String org,byte[] key) {
-        var authorization = openVerified(client,db.getName(),new VerifiedActor(actor.getId(),org),Duration.ofSeconds(5))
-                .orElseThrow();
-        return new ManualAdmissionStore(client,db.getName(),CLOCK,LIMITS,key,authorization);
+        return ManualAdmissionStore.openSourceFenced(client, db.getName(), CLOCK, LIMITS, key,
+                new VerifiedActor(actor.getId(), org), Duration.ofSeconds(5)).orElseThrow();
+    }
+    private static Document sourceGuard(ScopedSourceWriteFence.Scope scope) {
+        return new Document("_id", scope.guardId()).append("state", "READY").append("protocol", 1)
+                .append("authorityRevision", 1L).append("serialization", 0L);
     }
     private static Command command(UserAccount actor,String org,String workflow,String key) {
         return new Command(org,actor.getId().toHexString(),workflow,null,key);
