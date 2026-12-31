@@ -40,6 +40,8 @@ jobs:
         run: yarn playwright test --config playwright.inspector.config.ts --reporter=line --trace=retain-on-failure
       - name: Repeat the BYOK keyboard focus regression three times without retries
         run: yarn playwright test --config playwright.byok.config.ts --grep 'lists only eligible providers and supports keyboard selection' --repeat-each=3 --retries=0 --reporter=line --trace=retain-on-failure
+      - name: Synthetic shared canvas design and inspector controls
+        run: yarn playwright test --config playwright.canvas.config.ts --reporter=line --trace=retain-on-failure
       - name: Synthetic browser failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
