@@ -26,12 +26,17 @@ import static com.mongodb.client.model.Updates.*;
 
 /**
  * Dormant generation-zero checkpoint store for a trusted, sequential pinned-graph executor.
- * No executable task adapter, external side effects, raw payloads, reclaim or production wiring.
+ * A closed synthetic fixture result is optional; no business adapter, external effects,
+ * raw payloads, reclaim or production wiring.
  */
 public final class TaskOccurrenceStore {
     static final String OCCURRENCES = "execution_task_occurrences";
     private static final String CURSOR = "taskOccurrenceCursor";
     private static final String PENDING = "pendingTaskOccurrenceId";
+    private static final String PENDING_FIXTURE = "pendingTaskFixtureOperation";
+    private static final String FIXTURE_OPERATION = "fixtureOperation";
+    private static final String FIXTURE_CLASSIFICATION = "fixtureResultClassification";
+    private static final String FIXTURE_VALUE = "fixtureBooleanResult";
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
     private final Clock clock;
@@ -62,25 +67,39 @@ public final class TaskOccurrenceStore {
 
     /** Known newly prepared metadata only. Existing PREPARED is never granted again. */
     public boolean prepare(WorkerLeaseStore.Lease lease, Occurrence occurrence) {
-        if (!supported(lease, occurrence)) return false;
+        return prepareInternal(lease, occurrence, null);
+    }
+
+    // Package-private synthetic path. No generic result field or user-provided result accepted.
+    boolean prepareFixture(WorkerLeaseStore.Lease lease, DeterministicFixtureTaskAdapter.VettedFixtureTask fixture) {
+        Objects.requireNonNull(fixture);
+        return prepareInternal(lease, fixture.occurrence(), fixture);
+    }
+
+    private boolean prepareInternal(WorkerLeaseStore.Lease lease, Occurrence occurrence,
+                                    DeterministicFixtureTaskAdapter.VettedFixtureTask fixture) {
+        if (!supported(lease, occurrence) || !fixtureTenantMatches(lease, fixture)) return false;
         String id = id(lease, occurrence);
         boolean committed = transaction((session, evaluatedAt) -> {
             Date now = Date.from(evaluatedAt);
             Bson expectedCursor = and(scalar(CURSOR, BsonType.INT64), eq(CURSOR, occurrence.ordinal()));
             if (occurrence.ordinal() == 0) expectedCursor = or(exists(CURSOR, false), expectedCursor);
-            Bson rootFilter = and(rootActive(lease, now), expectedCursor, exists(PENDING, false));
+            Bson rootFilter = and(rootActive(lease, now), expectedCursor, exists(PENDING, false),
+                    exists(PENDING_FIXTURE, false));
+            if (fixture != null) rootFilter = and(rootFilter, fixturePin(fixture));
             Document root = collection(ROOTS).find(session, rootFilter).first();
             if (root == null || !admitted(session, lease, root)) return false;
 
             // Root write serializes the ordinal with heartbeat and competing workers.
             Date writeTime = Date.from(clock.instant());
             if (!lease.expiresAt().isAfter(writeTime.toInstant())) return false;
-            if (collection(ROOTS).updateOne(session, and(rootFilter, active(lease, writeTime)),
-                    combine(set(CURSOR, occurrence.ordinal()), set(PENDING, id), set("updatedAt", writeTime)))
+            Bson rootUpdate = combine(set(CURSOR, occurrence.ordinal()), set(PENDING, id), set("updatedAt", writeTime));
+            if (fixture != null) rootUpdate = combine(rootUpdate, set(PENDING_FIXTURE, DeterministicFixtureTaskAdapter.OPERATION));
+            if (collection(ROOTS).updateOne(session, and(rootFilter, active(lease, writeTime)), rootUpdate)
                     .getModifiedCount() != 1)
                 throw new IllegalStateException("Occurrence root changed");
 
-            collection(OCCURRENCES).insertOne(session, new Document("_id", id)
+            Document prepared = new Document("_id", id)
                     .append("schemaVersion", 1).append("organizationId", lease.intent().organizationId())
                     .append("rootExecutionId", lease.intent().executionId())
                     .append("admissionId", root.getString("admissionId"))
@@ -90,8 +109,10 @@ public final class TaskOccurrenceStore {
                     .append("wakeGeneration", lease.intent().wakeGeneration())
                     .append("workerFence", lease.fence()).append("workerOwner", lease.owner())
                     .append("ordinal", occurrence.ordinal()).append("taskRef", occurrence.taskRef())
-                    .append("state", "PREPARED").append("preparedAt", writeTime));
-            audit(session, lease, root, occurrence, id, State.PREPARED, writeTime);
+                    .append("state", "PREPARED").append("preparedAt", writeTime);
+            if (fixture != null) prepared.append(FIXTURE_OPERATION, DeterministicFixtureTaskAdapter.OPERATION);
+            collection(OCCURRENCES).insertOne(session, prepared);
+            audit(session, lease, root, occurrence, id, State.PREPARED, writeTime, fixture != null);
             return true;
         });
         // A late commit may have recorded PREPARED, but is not a live authority token.
@@ -104,21 +125,40 @@ public final class TaskOccurrenceStore {
      * The future executor must atomically persist classified durable output references before use.
      */
     public boolean commitResult(WorkerLeaseStore.Lease lease, Occurrence occurrence) {
-        return transition(lease, occurrence, State.RESULT_COMMITTED);
+        return transition(lease, occurrence, State.RESULT_COMMITTED, null, null);
     }
 
     /** Freeze this cursor permanently until an independently designed reconciliation protocol exists. */
     public boolean markOutcomeUnknown(WorkerLeaseStore.Lease lease, Occurrence occurrence) {
-        return transition(lease, occurrence, State.OUTCOME_UNKNOWN);
+        return transition(lease, occurrence, State.OUTCOME_UNKNOWN, null, null);
     }
 
-    private boolean transition(WorkerLeaseStore.Lease lease, Occurrence occurrence, State target) {
-        if (!supported(lease, occurrence)) return false;
+    boolean commitFixtureResult(WorkerLeaseStore.Lease lease, DeterministicFixtureTaskAdapter.VettedFixtureTask fixture,
+                                DeterministicFixtureTaskAdapter.Result result) {
+        Objects.requireNonNull(fixture);
+        if (result != DeterministicFixtureTaskAdapter.Result.CONSTANT_TRUE) return false;
+        return transition(lease, fixture.occurrence(), State.RESULT_COMMITTED, fixture, result);
+    }
+
+    /** Synthetic test/reconciliation denial path: freeze, never authorize repeat. */
+    boolean markFixtureOutcomeUnknown(WorkerLeaseStore.Lease lease,
+                                      DeterministicFixtureTaskAdapter.VettedFixtureTask fixture) {
+        Objects.requireNonNull(fixture);
+        return transition(lease, fixture.occurrence(), State.OUTCOME_UNKNOWN, fixture, null);
+    }
+
+    private boolean transition(WorkerLeaseStore.Lease lease, Occurrence occurrence, State target,
+                               DeterministicFixtureTaskAdapter.VettedFixtureTask fixture,
+                               DeterministicFixtureTaskAdapter.Result result) {
+        if (!supported(lease, occurrence) || !fixtureTenantMatches(lease, fixture)) return false;
         String id = id(lease, occurrence);
         return transaction((session, evaluatedAt) -> {
             Date now = Date.from(evaluatedAt);
             Bson rootFilter = and(rootActive(lease, now), scalar(CURSOR, BsonType.INT64),
-                    eq(CURSOR, occurrence.ordinal()), scalar(PENDING, BsonType.STRING), eq(PENDING, id));
+                    eq(CURSOR, occurrence.ordinal()), scalar(PENDING, BsonType.STRING), eq(PENDING, id),
+                    fixture == null ? exists(PENDING_FIXTURE, false)
+                            : exactString(PENDING_FIXTURE, DeterministicFixtureTaskAdapter.OPERATION));
+            if (fixture != null) rootFilter = and(rootFilter, fixturePin(fixture));
             Document root = collection(ROOTS).find(session, rootFilter).first();
             if (root == null || !admitted(session, lease, root)) return false;
 
@@ -134,24 +174,44 @@ public final class TaskOccurrenceStore {
                     exactString("workerOwner", lease.owner()),
                     scalar("ordinal", BsonType.INT64), eq("ordinal", occurrence.ordinal()),
                     exactString("taskRef", occurrence.taskRef()), exactString("state", "PREPARED"),
-                    scalar("preparedAt", BsonType.DATE_TIME), exists("resolvedAt", false));
+                    scalar("preparedAt", BsonType.DATE_TIME), exists("resolvedAt", false),
+                    exists(FIXTURE_CLASSIFICATION, false), exists(FIXTURE_VALUE, false),
+                    fixture == null ? exists(FIXTURE_OPERATION, false)
+                            : exactString(FIXTURE_OPERATION, DeterministicFixtureTaskAdapter.OPERATION));
             if (collection(OCCURRENCES).find(session, attemptFilter).projection(new Document("_id", 1)).first() == null)
                 return false;
 
             Date writeTime = Date.from(clock.instant());
             if (!lease.expiresAt().isAfter(writeTime.toInstant())) return false;
             Bson rootUpdate = target == State.RESULT_COMMITTED
-                    ? combine(inc(CURSOR, 1L), unset(PENDING), set("updatedAt", writeTime))
+                    ? combine(inc(CURSOR, 1L), unset(PENDING), unset(PENDING_FIXTURE), set("updatedAt", writeTime))
                     : combine(set("taskOccurrenceBlocked", true), set("updatedAt", writeTime));
             if (collection(ROOTS).updateOne(session, and(rootFilter, active(lease, writeTime)), rootUpdate)
                     .getMatchedCount() != 1)
                 throw new IllegalStateException("Occurrence root changed");
-            if (collection(OCCURRENCES).updateOne(session, attemptFilter,
-                    combine(set("state", target.name()), set("resolvedAt", writeTime))).getModifiedCount() != 1)
+            Bson attemptUpdate = combine(set("state", target.name()), set("resolvedAt", writeTime));
+            if (result != null) {
+                attemptUpdate = combine(attemptUpdate,
+                        set(FIXTURE_CLASSIFICATION, DeterministicFixtureTaskAdapter.CLASSIFICATION),
+                        set(FIXTURE_VALUE, result.value()));
+            }
+            if (collection(OCCURRENCES).updateOne(session, attemptFilter, attemptUpdate).getModifiedCount() != 1)
                 throw new IllegalStateException("Occurrence changed");
-            audit(session, lease, root, occurrence, id, target, writeTime);
+            audit(session, lease, root, occurrence, id, target, writeTime, fixture != null);
             return true;
         });
+    }
+
+    private static boolean fixtureTenantMatches(WorkerLeaseStore.Lease lease,
+                                                DeterministicFixtureTaskAdapter.VettedFixtureTask fixture) {
+        return fixture == null || lease.intent().organizationId().equals(fixture.organizationId());
+    }
+
+    private static Bson fixturePin(DeterministicFixtureTaskAdapter.VettedFixtureTask fixture) {
+        return and(exactString("organizationId", fixture.organizationId()),
+                exactString("workflowId", fixture.workflowId()),
+                exactString("workflowDefinitionId", fixture.definitionId()),
+                scalar("workflowVersion", BsonType.INT32), eq("workflowVersion", fixture.version()));
     }
 
     private Bson rootActive(WorkerLeaseStore.Lease lease, Date now) {
@@ -174,16 +234,16 @@ public final class TaskOccurrenceStore {
     }
 
     private void audit(ClientSession session, WorkerLeaseStore.Lease lease, Document root,
-                       Occurrence occurrence, String id, State state, Date now) {
+                       Occurrence occurrence, String id, State state, Date now, boolean fixture) {
         String event = UUID.randomUUID().toString();
         String org = lease.intent().organizationId();
         String run = lease.intent().executionId();
-        collection(JOURNAL).insertOne(session, new Document("_id", event).append("eventId", event)
+        Document entry = new Document("_id", event).append("eventId", event)
                 .append("schemaVersion", 1).append("partitionType", "VERIFIED_ORG")
                 .append("partitionScopeId", org).append("organizationId", org)
-                .append("operationEventKey", "task-occurrence:" + id + ":" + state.name())
+                .append("operationEventKey", (fixture ? "fixture-task-occurrence:" : "task-occurrence:") + id + ":" + state.name())
                 .append("operationId", run).append("correlationId", run)
-                .append("domain", "EXECUTION").append("action", "TASK_" + state.name())
+                .append("domain", "EXECUTION").append("action", (fixture ? "FIXTURE_TASK_" : "TASK_") + state.name())
                 .append("source", "ENGINE").append("producer", "task-occurrence")
                 .append("actorKind", "SERVICE").append("actorRef", lease.owner())
                 .append("resourceType", "TASK_OCCURRENCE").append("resourceId", id)
@@ -192,7 +252,9 @@ public final class TaskOccurrenceStore {
                 .append("taskRef", occurrence.taskRef()).append("occurrenceOrdinal", occurrence.ordinal())
                 .append("wakeGeneration", lease.intent().wakeGeneration()).append("workerFence", lease.fence())
                 .append("outcome", state == State.OUTCOME_UNKNOWN ? "UNKNOWN" : "ACCEPTED")
-                .append("occurredAt", now).append("recordedAt", now));
+                .append("occurredAt", now).append("recordedAt", now);
+        if (fixture) entry.append("evidenceKind", "SYNTHETIC_FIXTURE");
+        collection(JOURNAL).insertOne(session, entry);
         collection(DELIVERY).insertOne(session, new Document("_id", event).append("schemaVersion", 1)
                 .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
                 .append("eventId", event).append("sinkId", "CANONICAL_PROJECTION").append("status", "PENDING")
