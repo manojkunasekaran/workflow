@@ -120,6 +120,35 @@ class WorkerLeaseStoreMongoIT {
                 assertEquals(1L,db.getCollection(ManualAdmissionStore.ADMISSIONS).countDocuments());
                 for (Document bucket : db.getCollection(ManualAdmissionStore.USAGE).find()) assertEquals(1L,bucket.getLong("count"));
                 System.out.println("PASS: admitted root, one worker claim with audit, owner/fence and heartbeat expiry reject stale tokens, no automatic recovery or extra charge");
+
+                // A verified broker delivery may precede persistence of the publisher confirm.
+                var second = admissions.admit(new ManualAdmissionStore.Command("org","actor","workflow",null,"key-2"));
+                assertEquals(ManualAdmissionStore.Decision.ACCEPTED,second.decision());
+                Intent secondIntent = new Intent("org",second.rootId(),0);
+                var secondDispatch = publisher.claim(secondIntent,"publisherB").orElseThrow();
+                db.getCollection(OUTBOX).updateOne(eq("_id",second.rootId()+":0"),new Document("$set",new Document("organizationId",List.of("org","foreign"))));
+                assertTrue(a.claim(secondIntent,"workerA").isEmpty()); // malformed array is not tenant identity
+                db.getCollection(OUTBOX).updateOne(eq("_id",second.rootId()+":0"),new Document("$set",new Document("organizationId","org")));
+                var secondWorker = a.claim(secondIntent,"workerA").orElseThrow();
+                assertTrue(a.holdsLease(secondWorker));
+                assertTrue(publisher.markSent(secondDispatch,ConfirmEvidence.POSITIVE_ROUTED));
+
+                var third = admissions.admit(new ManualAdmissionStore.Command("org","actor","workflow",null,"key-3"));
+                assertEquals(ManualAdmissionStore.Decision.ACCEPTED,third.decision());
+                Intent thirdIntent = new Intent("org",third.rootId(),0);
+                publisher.claim(thirdIntent,"publisherB").orElseThrow();
+                long auditBefore = db.getCollection(ManualAdmissionStore.JOURNAL).countDocuments();
+                long deliveryBefore = db.getCollection(ManualAdmissionStore.DELIVERY).countDocuments();
+                Document thirdRootBefore = db.getCollection(ROOTS).find(eq("_id",third.rootId())).first();
+                // Actual server validation failure occurs after provisional root update.
+                assertEquals(1.0,((Number)db.runCommand(new Document("collMod",ManualAdmissionStore.JOURNAL)
+                        .append("validator",new Document("action",new Document("$ne","WORKER_CLAIM"))))
+                        .get("ok")).doubleValue());
+                assertThrows(WorkerLeaseStore.StoreUnavailable.class,()->b.claim(thirdIntent,"workerB"));
+                assertEquals(thirdRootBefore,db.getCollection(ROOTS).find(eq("_id",third.rootId())).first());
+                assertEquals(auditBefore,db.getCollection(ManualAdmissionStore.JOURNAL).countDocuments());
+                assertEquals(deliveryBefore,db.getCollection(ManualAdmissionStore.DELIVERY).countDocuments());
+                System.out.println("PASS: due LEASED dispatch can claim before confirm persistence; actual journal rejection rolls back root and audit delivery");
             } finally {
                 db.drop();
             }

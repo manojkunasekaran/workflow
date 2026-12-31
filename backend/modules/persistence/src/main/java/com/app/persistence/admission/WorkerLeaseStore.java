@@ -64,18 +64,22 @@ public final class WorkerLeaseStore {
             var rootFilter = and(identity(intent), eq("status", "QUEUED"),
                     scalar("workerFence", BsonType.INT64), eq("workerFence", 0L),
                     exists("workerOwner", false), exists("workerLeaseUntil", false),
-                    scalar("admissionId", BsonType.STRING));
+                    scalar("admissionId", BsonType.STRING), scalar("workflowId",BsonType.STRING),
+                    scalar("workflowDefinitionId",BsonType.STRING), scalar("workflowVersion",BsonType.INT32));
             Document root = collection(ROOTS).find(session, rootFilter).first();
             if (root == null) return Optional.<Lease>empty();
             Document admission = collection(ADMISSIONS).find(session, and(
-                    eq("_id", root.getString("admissionId")), eq("organizationId", intent.organizationId()),
+                    eq("_id", root.getString("admissionId")), scalar("organizationId",BsonType.STRING), eq("organizationId", intent.organizationId()),
+                    scalar("rootExecutionId",BsonType.STRING),scalar("workflowId",BsonType.STRING),
+                    scalar("workflowDefinitionId",BsonType.STRING),scalar("workflowVersion",BsonType.INT32),
                     eq("rootExecutionId", intent.executionId()), eq("workflowId", root.getString("workflowId")),
                     eq("workflowDefinitionId", root.getString("workflowDefinitionId")),
                     eq("workflowVersion", root.getInteger("workflowVersion")))).first();
             if (admission == null) return Optional.<Lease>empty();
             // LEASED permits a real broker delivery before publisher confirmation is persisted.
             Document dispatch = collection(OUTBOX).find(session, and(
-                    eq("_id", intent.executionId() + ":0"), eq("organizationId", intent.organizationId()),
+                    eq("_id", intent.executionId() + ":0"), scalar("organizationId",BsonType.STRING), eq("organizationId", intent.organizationId()),
+                    scalar("executionId",BsonType.STRING),
                     eq("executionId", intent.executionId()), scalar("schemaVersion", BsonType.INT32),
                     eq("schemaVersion", 1), scalar("wakeGeneration", BsonType.INT64), eq("wakeGeneration", 0L),
                     scalar("status", BsonType.STRING), in("status", "LEASED", "SENT"),
