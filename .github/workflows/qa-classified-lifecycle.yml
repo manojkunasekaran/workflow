@@ -1,0 +1,19 @@
+name: QA only classified lifecycle
+on:
+  push:
+    branches: ['dot/qa-classified-payload-lifecycle-20261231']
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Crypto module and upstream tests
+        working-directory: backend
+        run: mvn -B -ntp -pl modules/crypto -am verify
