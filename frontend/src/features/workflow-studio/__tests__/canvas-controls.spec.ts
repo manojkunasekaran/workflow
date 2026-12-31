@@ -27,14 +27,17 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await expect(zoom).toBeVisible();
         await expect(group.getByRole('button')).toHaveCount(6);
         await expect(group.getByRole('button', { name: 'Undo', exact: true })).toBeDisabled();
+        const zoomOut = group.getByRole('button', { name: 'Zoom out', exact: true });
+        const unfocusedShadow = await zoomOut.evaluate(el => getComputedStyle(el).boxShadow);
         await zoom.focus();
         await page.keyboard.press('Tab');
-        const zoomOut = group.getByRole('button', { name: 'Zoom out', exact: true });
         await expect(zoomOut).toBeFocused();
         await expect.poll(() => zoomOut.evaluate((el) => {
             const style = getComputedStyle(el);
-            return style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2;
-        })).toBe(true);
+            const ring = style.boxShadow.match(/(rgb\([^)]+\)) 0px 0px 0px 4px/)?.[1];
+            return el.matches(':focus-visible') && ring && ring !== style.backgroundColor ? style.boxShadow : '';
+        })).not.toBe('');
+        expect(await zoomOut.evaluate(el => getComputedStyle(el).boxShadow)).not.toBe(unfocusedShadow);
         const viewport = page.locator('.react-flow__viewport').first();
         const before = await viewport.evaluate(el => new DOMMatrixReadOnly(getComputedStyle(el).transform).a);
         await page.keyboard.press('Enter');
@@ -62,3 +65,21 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await expect(group.getByRole('button', { name: 'Undo', exact: true })).toHaveCount(0);
     });
 }
+
+test.describe('coarse pointer controls', () => {
+    test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+    test('execution canvas exposes 44px touch targets', async ({ page }) => {
+        await page.goto('/executions/exec-1');
+        expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
+        const group = page.getByRole('group', { name: 'Canvas controls' });
+        const buttons = group.getByRole('button');
+        await expect(buttons).toHaveCount(3);
+        for (const button of await buttons.all()) {
+            await expect(button).toBeVisible();
+            const box = await button.boundingBox();
+            expect(box).not.toBeNull();
+            expect(box!.width).toBeGreaterThanOrEqual(44);
+            expect(box!.height).toBeGreaterThanOrEqual(44);
+        }
+    });
+});
