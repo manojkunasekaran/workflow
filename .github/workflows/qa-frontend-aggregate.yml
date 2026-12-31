@@ -44,6 +44,10 @@ jobs:
         run: yarn playwright test --config playwright.canvas.config.ts --reporter=line --trace=retain-on-failure
       - name: Synthetic execution history browser regression
         run: yarn playwright test --config playwright.execution-list.config.ts --reporter=line --trace=retain-on-failure
+      - name: Synthetic historical execution detail and versioned regression
+        run: yarn playwright test --config playwright.historical-detail.config.ts historical-execution-detail.spec.ts versioned-executions.spec.ts --reporter=line --trace=retain-on-failure
+      - name: Synthetic legacy historical missing snapshot regression
+        run: yarn playwright test --config playwright.historical-detail.config.ts e2e-versioning-executions.spec.ts --grep 'shows unavailable state without draft graph' --reporter=line --trace=retain-on-failure
       - name: Synthetic browser failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
