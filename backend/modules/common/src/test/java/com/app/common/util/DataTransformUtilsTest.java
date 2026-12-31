@@ -38,6 +38,16 @@ class DataTransformUtilsTest {
     }
 
     @Test
+    void calculateStringHash_preservesExplicitLegacyChecksumAndStrongDefault() {
+        assertEquals("900150983cd24fb0d6963f7d28e17f72", DataTransformUtils.calculateStringHash("abc", " md5 "));
+        String sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assertEquals(sha256, DataTransformUtils.calculateStringHash("abc", null));
+        assertEquals(sha256, DataTransformUtils.calculateStringHash("abc", "SHA-256"));
+        assertEquals(sha256, DataTransformUtils.calculateStringHash("abc", "unsupported"));
+        assertEquals(sha256, DataTransformUtils.sha256Hex("abc"));
+    }
+
+    @Test
     void sha256Hex_differsForDifferentContent() {
         String first = DataTransformUtils.sha256Hex("alpha");
         String second = DataTransformUtils.sha256Hex("beta");

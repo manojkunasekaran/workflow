@@ -294,16 +294,6 @@ public final class DataTransformUtils {
     }
 
     /**
-     * Generates a cryptographic hash for a given string payload.
-     *
-     * @param rawInput   The string to calculate the hash for.
-     * @param expression The hashing algorithm (e.g., "MD5", defaults to "SHA-256").
-     * @return The securely generated hexadecimal hash hash string.
-     * @throws IllegalArgumentException if input is not a String.
-     * @throws RuntimeException         if the requested hash algorithm is
-     *                                  unavailable.
-     */
-    /**
      * Removes values at the given JsonPath expressions from a parsed JSON structure.
      * Missing paths are ignored.
      */
@@ -377,6 +367,12 @@ public final class DataTransformUtils {
         }
     }
 
+    /**
+     * Workflow data-transformation checksum. MD5 is retained only for explicitly
+     * selected legacy interoperability; it is collision-prone and MUST NOT be
+     * used for authentication, signatures, integrity or other security decisions.
+     * Existing default/unknown expression behavior is SHA-256.
+     */
     public static Object calculateStringHash(Object rawInput, String expression) {
         if (!(rawInput instanceof String)) {
             throw new IllegalArgumentException("Input data for CALCULATE_HASH must be a String.");
@@ -395,7 +391,7 @@ public final class DataTransformUtils {
             }
             return hexString.toString();
         } catch (Exception e) {
-            throw new RuntimeException("Failed to calculate hash (" + algorithm + "): " + e.getMessage(), e);
+            throw new RuntimeException("Failed to calculate hash (" + algorithm + ")");
         }
     }
 }
