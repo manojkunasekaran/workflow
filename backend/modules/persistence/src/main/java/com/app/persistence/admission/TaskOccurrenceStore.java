@@ -224,7 +224,7 @@ public final class TaskOccurrenceStore {
         return and(active(lease, now), scalar("admissionId", BsonType.STRING),
                 scalar("workflowId", BsonType.STRING), scalar("workflowDefinitionId", BsonType.STRING),
                 scalar("workflowVersion", BsonType.INT32), gt("workflowVersion", 0),
-                exists("taskOccurrenceBlocked", false));
+                exists("taskOccurrenceBlocked", false), exists(NativeClassifiedResultStore.PLAN, false));
     }
 
     private boolean admitted(ClientSession session, WorkerLeaseStore.Lease lease, Document root) {

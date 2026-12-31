@@ -257,7 +257,7 @@ final class FixtureTerminalStore {
                 scalar("workflowDefinitionId", BsonType.STRING), scalar("workflowVersion", BsonType.INT32),
                 gt("workflowVersion", 0), exists("fixtureCompletedAt", false),
                 exists("pendingTaskOccurrenceId", false), exists("pendingTaskFixtureOperation", false),
-                exists("taskOccurrenceBlocked", false));
+                exists("taskOccurrenceBlocked", false), exists(NativeClassifiedResultStore.PLAN, false));
     }
 
     private void audit(ClientSession session, Lease lease, Document root, String action, int steps, Long revision, Date now) {
