@@ -34,12 +34,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 
 @ExtendWith(MockitoExtension.class)
 abstract class WorkflowEngineBranchJoinTestSupport {
@@ -83,10 +86,11 @@ abstract class WorkflowEngineBranchJoinTestSupport {
                 50,
                 300_000L);
 
-        recordedTaskExecutions = new ArrayList<>();
+        recordedTaskExecutions = new CopyOnWriteArrayList<>();
+        AtomicInteger nextTaskExecutionId = new AtomicInteger();
         when(taskExecutionRepository.save(any(WorkflowTaskExecution.class))).thenAnswer(invocation -> {
             WorkflowTaskExecution saved = invocation.getArgument(0);
-            saved.setId("te-" + recordedTaskExecutions.size());
+            saved.setId("te-" + nextTaskExecutionId.getAndIncrement());
             recordedTaskExecutions.add(saved);
             return saved;
         });
@@ -99,6 +103,18 @@ abstract class WorkflowEngineBranchJoinTestSupport {
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setTaskOutputs(new ConcurrentHashMap<>());
         execution.setTaskExecutionSummaries(new ArrayList<>());
+
+        lenient().when(executionRepository.claimRunning(any(), any())).thenAnswer(invocation -> {
+            WorkflowExecutionStatus expected = invocation.getArgument(1);
+            synchronized (execution) {
+                if (execution.getStatus() != expected) {
+                    return 0L;
+                }
+                execution.setStatus(WorkflowExecutionStatus.RUNNING);
+                execution.setEndTime(null);
+                return 1L;
+            }
+        });
 
         when(executionRepository.findById("exec-1")).thenReturn(Optional.of(execution));
     }

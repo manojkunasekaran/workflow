@@ -38,6 +38,7 @@ public class AdminConnectorController {
     @PostMapping
     public ConnectorManifest create(@RequestBody ConnectorManifest manifest) {
         platformAdminAccess.requirePlatformAdmin();
+        manifest.setId(null); // Create is never an update of a client-selected row.
         manifest.setScope(ConnectorScope.SYSTEM);
         manifest.setOrganizationId(null); // Force system scope
         return connectorRegistry.save(manifest);

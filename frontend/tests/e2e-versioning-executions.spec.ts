@@ -18,7 +18,15 @@ let simState: VersioningSimulatorState;
 let activeInterceptor: SimulatorInterceptor | null = null;
 
 test.describe('Versioned Execution Graph, Header & List Badges (F5, F13)', () => {
-    test.beforeEach(async ({ page }) => {
+    test.beforeEach(async ({ page, baseURL }) => {
+        if (!isLiveBackendMode()) {
+            const origin = new URL(baseURL!).origin;
+            await page.route('**/*', route => {
+                const url = new URL(route.request().url());
+                if (url.origin !== origin || url.pathname === '/rest' || url.pathname.startsWith('/rest/')) return route.abort('blockedbyclient');
+                return route.continue();
+            });
+        }
         activeInterceptor = null;
         simState = await setupVersioningSimulation(page, {
             workflows: [],
@@ -262,7 +270,7 @@ test.describe('Versioned Execution Graph, Header & List Badges (F5, F13)', () =>
     });
 
     test.describe('Tier 2 — Negative, Boundary & Edge Cases', () => {
-        test('[Negative][F5][F13] falls back to draft definition when pinned version snapshot returns 404', async ({
+        test('[Negative][F5][F13] shows unavailable state without draft graph when pinned version snapshot returns 404', async ({
             page,
         }) => {
             const trigger = buildFormTrigger();
@@ -320,8 +328,10 @@ test.describe('Versioned Execution Graph, Header & List Badges (F5, F13)', () =>
             }
 
             await page.goto(`/executions/${execId}`);
-            await expect(page.getByTestId(TEST_IDS.executionCanvasContainer)).toBeVisible();
-            await expect(page.getByTestId(TEST_IDS.taskNode('http_fallback'))).toBeVisible();
+            await expect(page.getByTestId('execution-version-fallback-banner')).toBeVisible();
+            await expect(page.getByTestId(TEST_IDS.executionCanvasContainer)).toHaveCount(0);
+            await expect(page.getByTestId(TEST_IDS.taskNode('http_fallback'))).toHaveCount(0);
+            await expect(page.getByRole('button', { name: 'Retry snapshot' })).toBeVisible();
             await expect(
                 page.getByTestId(TEST_IDS.executionWorkflowVersionBadge),
             ).toContainText(expectedVerText);

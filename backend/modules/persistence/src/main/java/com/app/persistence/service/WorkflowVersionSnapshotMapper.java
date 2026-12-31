@@ -47,6 +47,22 @@ public class WorkflowVersionSnapshotMapper {
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
 
+    /**
+     * Runtime readers must only accept an exact tenant-scoped published pin.
+     * The general history mapper remains usable for pre-restore backups.
+     */
+    public static boolean matchesPublishedPin(WorkflowVersion snapshot, String organizationId,
+                                              String workflowDefinitionId, Integer version) {
+        return snapshot != null
+                && organizationId != null && !organizationId.isBlank()
+                && workflowDefinitionId != null && !workflowDefinitionId.isBlank()
+                && version != null && version > 0
+                && snapshot.getSnapshotType() == WorkflowVersionSnapshotType.PUBLISHED
+                && organizationId.equals(snapshot.getOrganizationId())
+                && workflowDefinitionId.equals(snapshot.getWorkflowDefinitionId())
+                && version.equals(snapshot.getVersion());
+    }
+
     public WorkflowDefinition toReadOnlyDefinition(WorkflowVersion version) {
         Objects.requireNonNull(version, "WorkflowVersion must not be null");
 

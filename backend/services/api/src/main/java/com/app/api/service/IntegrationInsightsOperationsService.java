@@ -200,6 +200,9 @@ public class IntegrationInsightsOperationsService {
     public IntegrationInsightsRetryResponse retryFailedExecutions(
             String integrationId,
             Optional<String> workflowDefinitionId) {
+        // Retry creates a new manual root. Do not return a misleading successful
+        // batch response or fetch/copy source inputs when admission is unavailable.
+        workflowExecutionService.requireLegacyManualIngressAvailable();
         requireIntegration(integrationId);
 
         List<String> definitionIds = resolveDefinitionIds(integrationId, workflowDefinitionId);

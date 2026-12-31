@@ -4,6 +4,7 @@ import com.app.api.dto.ConnectorTestRequest;
 import com.app.api.dto.ConnectorTestResult;
 import com.app.api.service.ConnectorTestService;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.service.organization.OrganizationAdminAccess;
 import com.app.common.connector.ConnectorManifest;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.persistence.connector.ConnectorRegistry;
@@ -21,6 +22,7 @@ public class ConnectorController {
     private final ConnectorRegistry connectorRegistry;
     private final ConnectorTestService connectorTestService;
     private final OrganizationAccess organizationAccess;
+    private final OrganizationAdminAccess orgAdminAccess;
 
     @GetMapping
     public List<ConnectorManifest> listAll() {
@@ -39,6 +41,7 @@ public class ConnectorController {
      */
     @PostMapping
     public ConnectorManifest create(@RequestBody ConnectorManifest manifest) {
+        orgAdminAccess.requireOrgAdmin();
         return connectorRegistry.createOrganizationConnector(manifest, organizationAccess.requireOrganizationId());
     }
 
@@ -48,6 +51,7 @@ public class ConnectorController {
      */
     @PutMapping("/{connectorId}")
     public ConnectorManifest update(@PathVariable String connectorId, @RequestBody ConnectorManifest manifest) {
+        orgAdminAccess.requireOrgAdmin();
         manifest.setConnectorId(connectorId);
         return connectorRegistry.updateOrganizationConnector(
                 connectorId, manifest, organizationAccess.requireOrganizationId());
@@ -55,6 +59,7 @@ public class ConnectorController {
 
     @DeleteMapping("/{connectorId}")
     public void delete(@PathVariable String connectorId) {
+        orgAdminAccess.requireOrgAdmin();
         ConnectorManifest existing = connectorRegistry
                 .findOrganizationConnector(connectorId, organizationAccess.requireOrganizationId())
                 .orElseThrow(() -> new ResourceNotFoundException("ConnectorManifest", connectorId));

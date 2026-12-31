@@ -1,17 +1,14 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import {
     Code2,
     X,
-    Copy,
-    Check,
-    ChevronDown,
-    ChevronUp,
     AlertCircle,
 } from 'lucide-react';
 import type { WorkflowExecution, WorkflowTaskExecution } from '@/api/executionApi';
 import type { WorkflowDefinition } from '@/types/api';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { TaskExecutionOutput } from '@/features/executions/TaskExecutionOutput';
 import { ExecutionStatusBadge } from '@/features/executions/ExecutionStatusBadge';
 import { HumanTaskRespondForm } from '@/features/executions/HumanTaskRespondForm';
 import { canRespondToHumanTask } from '@/features/executions/lib/humanTaskExecution';
@@ -32,62 +29,6 @@ interface TaskExecutionDialogProps {
     taskExecutions: WorkflowTaskExecution[];
     onOpenChange: (open: boolean) => void;
     onRefresh: () => void;
-}
-
-// ─── Tone helpers ─────────────────────────────────────────────────────────────
-
-// ─── Collapsible output section ───────────────────────────────────────────────
-function OutputSection({ executionData }: { executionData: unknown }) {
-    const [open, setOpen] = useState(true);
-    const [copied, setCopied] = useState(false);
-
-    if (executionData === undefined || executionData === null) return null;
-
-    let text = '';
-    try {
-        text = JSON.stringify(executionData, null, 2);
-    } catch {
-        text = String(executionData);
-    }
-
-    return (
-        <div>
-            <button
-                type="button"
-                className="flex w-full items-center justify-between py-2 text-left"
-                onClick={() => setOpen((v) => !v)}
-            >
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Output data
-                </span>
-                {open ? (
-                    <ChevronUp className="h-3.5 w-3.5 text-muted-foreground/60" />
-                ) : (
-                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground/60" />
-                )}
-            </button>
-            {open && (
-                <div className="relative mt-1">
-                    <button
-                        type="button"
-                        onClick={() => {
-                            void navigator.clipboard.writeText(text).then(() => {
-                                setCopied(true);
-                                setTimeout(() => setCopied(false), 1500);
-                            });
-                        }}
-                        className="absolute right-2 top-2 z-10 flex items-center gap-1 rounded border border-border bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground transition hover:text-foreground"
-                    >
-                        {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                        {copied ? 'Copied' : 'Copy'}
-                    </button>
-                    <pre className="scrollbar-thin max-h-56 overflow-auto rounded-md border border-border bg-muted/40 p-3 font-mono text-[11px] leading-relaxed text-foreground/80">
-                        {text}
-                    </pre>
-                </div>
-            )}
-        </div>
-    );
 }
 
 // ─── Subtitle — task type · duration (tooltip shows start → end) ─────────────
@@ -265,7 +206,7 @@ export function TaskExecutionDialog({
 
                             {/* Output data */}
                             {taskExecution?.executionData != null ? (
-                                <OutputSection executionData={taskExecution.executionData} />
+                                <TaskExecutionOutput key={taskExecution.id} executionData={taskExecution.executionData} />
                             ) : null}
                         </div>
 

@@ -1,8 +1,14 @@
 // Should read the rules before creating/updating the test files
 import { test, expect } from '@playwright/test';
+import { setupAuthenticatedSession, E2E_DEFAULT_ORGANIZATION } from '@/test-utils/e2e/setupAuthenticatedSession';
 
 test.describe('AGENTS_TASK End-to-End Features', () => {
     test.beforeEach(async ({ page }) => {
+        await setupAuthenticatedSession(page);
+        await page.route('**/rest/credentials**', route => route.fulfill({ json: [
+            { id: 'openai-owned', name: 'OpenAI owned', connectorId: 'openai', type: 'API_KEY',
+              credentialScope: 'PERSONAL', organizationId: E2E_DEFAULT_ORGANIZATION.id, userId: 'e2e-user-id' },
+        ] }));
         // Mock the workflows POST endpoint so we can verify the payload and avoid actual saving
         await page.route('**/rest/workflows', async (route) => {
             const request = route.request();
@@ -61,7 +67,9 @@ test.describe('AGENTS_TASK End-to-End Features', () => {
         await expect(page.getByTestId('task-config-dialog')).toBeVisible();
 
         await page.getByTestId('task-field-model').fill('gpt-4o');
-        await page.getByTestId('task-field-providerUrl').fill('https://mock.api/v1/chat');
+        await page.getByRole('combobox', { name: 'Connection' }).click();
+        await page.getByRole('option', { name: /OpenAI owned/ }).click();
+        await page.getByTestId('task-field-providerUrl').fill('https://api.openai.com/v1/chat/completions');
         await page.getByTestId('task-field-userPrompt').fill('Help me extract emails');
         // 'stream' is a segmented toggle
         await page.getByTestId('task-field-stream-true').click();
@@ -127,7 +135,8 @@ test.describe('AGENTS_TASK End-to-End Features', () => {
 
         // Verify AGENTS_TASK payload properties
         expect(savedAgentTask.parameters.model).toBe('gpt-4o');
-        expect(savedAgentTask.parameters.providerUrl).toBe('https://mock.api/v1/chat');
+        expect(savedAgentTask.parameters.providerUrl).toBe('https://api.openai.com/v1/chat/completions');
+        expect(savedAgentTask.parameters.credentialId).toBe('openai-owned');
         expect(savedAgentTask.parameters.userPrompt).toBe('Help me extract emails');
         expect(savedAgentTask.parameters.stream).toBe('true');
         

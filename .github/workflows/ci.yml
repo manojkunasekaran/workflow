@@ -31,14 +31,17 @@ jobs:
           java-version: "21"
           cache: maven
 
-      - name: Build and test
+      - name: Build and test (including in-process backend E2E)
         working-directory: backend
+        env:
+          # Never target a deployed API from the ordinary CI test gate.
+          E2E_API_BASE_URL: ""
         run: mvn -B -ntp verify
 
   frontend:
-    name: Frontend (lint, type-check, unit tests)
+    name: Frontend (lint, type-check, unit tests, browser smoke)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: frontend
@@ -67,3 +70,21 @@ jobs:
 
       - name: Unit tests
         run: yarn test:unit:run
+
+      - name: Install Chromium for browser smoke
+        run: yarn playwright install --with-deps chromium
+
+      - name: Mocked browser smoke
+        id: browser-smoke
+        run: yarn test:e2e:smoke
+
+      - name: Upload browser failure diagnostics
+        if: failure() && steps.browser-smoke.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-smoke-failure
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          if-no-files-found: warn
+          retention-days: 7

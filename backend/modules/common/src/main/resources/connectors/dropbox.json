@@ -257,7 +257,7 @@
                 {
                     "key": "path",
                     "label": "Folder Path",
-                    "type": false,
+                    "type": "STRING",
                     "required": true,
                     "supportsExpression": true,
                     "placeholder": "/"

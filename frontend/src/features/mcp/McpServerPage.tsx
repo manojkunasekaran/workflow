@@ -118,11 +118,12 @@ export default function McpServerPage() {
         setTimeout(() => setCopiedKey(null), 2000);
     };
 
+    const inboundUnavailable = settings?.inboundAvailable !== true;
     const clientConfigJson = useMemo(() => {
-        if (!settings) return '';
+        if (!settings || inboundUnavailable) return '';
         const token = revealedToken ?? '<YOUR_TOKEN>';
         return buildMcpConfig(settings.globalEndpointUrl, token);
-    }, [settings, revealedToken]);
+    }, [settings, revealedToken, inboundUnavailable]);
 
     return (
         <div className="flex h-full flex-col bg-background">
@@ -222,6 +223,15 @@ export default function McpServerPage() {
                                         </div>
                                         <div className="rounded-xl border bg-card text-card-foreground shadow-sm p-6 space-y-8">
                                             
+                                            {inboundUnavailable && (
+                                                <div role="status" className="flex items-start gap-3 rounded-lg border border-warning/30 bg-warning-muted p-4">
+                                                    <AlertTriangle aria-hidden="true" className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+                                                    <div>
+                                                        <p className="font-semibold">{settings.inboundUnavailableReason || "MCP inbound server is temporarily unavailable"}</p>
+                                                        <p className="mt-1 text-sm text-muted-foreground">Inbound access is paused while tenant identity and tool isolation are secured. Existing configuration is retained; outbound MCP connections are unaffected.</p>
+                                                    </div>
+                                                </div>
+                                            )}
                                             <div className="flex items-center justify-between">
                                                 <div>
                                                     <h3 className="font-semibold text-lg">Enable MCP server</h3>
@@ -232,23 +242,25 @@ export default function McpServerPage() {
                                                 <button
                                                     type="button"
                                                     role="switch"
-                                                    aria-checked={settings.enabled}
-                                                    disabled={saving}
+                                                    aria-label="Enable MCP server"
+                                                    aria-checked={settings.enabled && !inboundUnavailable}
+                                                    disabled={saving || inboundUnavailable}
                                                     onClick={() => save({ enabled: !settings.enabled })}
                                                     className={cn(
                                                         'peer inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors',
-                                                        settings.enabled ? 'bg-primary' : 'bg-input',
+                                                        settings.enabled && !inboundUnavailable ? 'bg-primary' : 'bg-input',
                                                     )}
                                                 >
                                                     <span
                                                         className={cn(
                                                             'pointer-events-none block h-5 w-5 rounded-full bg-background shadow-lg transition-transform',
-                                                            settings.enabled ? 'translate-x-5' : 'translate-x-0',
+                                                            settings.enabled && !inboundUnavailable ? 'translate-x-5' : 'translate-x-0',
                                                         )}
                                                     />
                                                 </button>
                                             </div>
 
+                                            {!inboundUnavailable && <>
                                             <UrlCopyRow
                                                 label="MCP endpoint URL"
                                                 value={settings.globalEndpointUrl}
@@ -335,6 +347,8 @@ export default function McpServerPage() {
                                                 </div>
                                             </div>
 
+                                            </>}
+
                                             <div className="flex items-center justify-between pt-6 border-t">
                                                 <div>
                                                     <h4 className="font-medium">Allow STDIO transport</h4>
@@ -345,6 +359,7 @@ export default function McpServerPage() {
                                                 <button
                                                     type="button"
                                                     role="switch"
+                                                    aria-label="Allow STDIO transport"
                                                     aria-checked={settings.allowStdioTransport ?? false}
                                                     disabled={saving}
                                                     onClick={() => save({ allowStdioTransport: !settings.allowStdioTransport })}

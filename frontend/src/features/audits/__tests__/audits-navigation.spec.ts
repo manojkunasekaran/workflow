@@ -81,6 +81,30 @@ test.describe('Workflow Audits Navigation & Filtering', () => {
         await expect(page.getByTestId('audit-row-aud-2')).not.toBeVisible();
     });
 
+    test('native date controls follow the applied light and dark theme', async ({ page }) => {
+        await page.route('**/rest/audits*', (route) => route.fulfill({
+            json: { content: [], totalElements: 0, totalPages: 0, number: 0, size: 20 },
+        }));
+        await page.emulateMedia({ colorScheme: 'light' });
+        await page.goto('/audits');
+
+        const from = page.getByTestId('audits-filter-from');
+        const to = page.getByTestId('audits-filter-to');
+        await expect(page.locator('html')).toHaveClass(/\blight\b/);
+        await expect(from).toHaveCSS('color-scheme', 'light');
+        await expect(to).toHaveCSS('color-scheme', 'light');
+
+        await page.emulateMedia({ colorScheme: 'dark' });
+        await expect(page.locator('html')).toHaveClass(/\bdark\b/);
+        await expect(from).toHaveCSS('color-scheme', 'dark');
+        await expect(to).toHaveCSS('color-scheme', 'dark');
+
+        // A switch back must clear the dark native affordance too.
+        await page.emulateMedia({ colorScheme: 'light' });
+        await expect(from).toHaveCSS('color-scheme', 'light');
+        await expect(to).toHaveCSS('color-scheme', 'light');
+    });
+
     test('[Negative] displays error banner when org audits endpoint returns 500', async ({
         page,
     }) => {

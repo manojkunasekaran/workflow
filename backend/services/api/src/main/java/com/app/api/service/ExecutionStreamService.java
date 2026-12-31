@@ -20,44 +20,73 @@ public class ExecutionStreamService {
 
     private final ExecutionEventSubscriber eventSubscriber;
     private final ObjectMapper objectMapper;
-    private final Map<String, SseEmitter> emitters = new ConcurrentHashMap<>();
+    private final Map<SseEmitter, Consumer<String>> listeners = new ConcurrentHashMap<>();
 
     public SseEmitter subscribe(String executionId) {
         SseEmitter emitter = new SseEmitter(0L);
-        emitters.put(executionId, emitter);
-
         Consumer<String> listener = payload -> forwardIfMatch(executionId, emitter, payload);
-        eventSubscriber.addListener(listener);
+        listeners.put(emitter, listener);
 
-        emitter.onCompletion(() -> cleanup(executionId, listener));
-        emitter.onTimeout(() -> cleanup(executionId, listener));
-        emitter.onError(ex -> cleanup(executionId, listener));
+        emitter.onCompletion(() -> cleanup(emitter));
+        emitter.onTimeout(() -> cleanup(emitter));
+        emitter.onError(ex -> cleanup(emitter));
+        try {
+            eventSubscriber.addListener(listener);
+        } catch (RuntimeException ex) {
+            cleanup(emitter);
+            emitter.completeWithError(ex);
+            throw ex;
+        }
 
         return emitter;
     }
 
-    public void sendSnapshot(SseEmitter emitter, ExecutionEvent event) throws IOException {
-        emitter.send(SseEmitter.event()
-                .name("execution")
-                .data(objectMapper.writeValueAsString(event)));
+    /** Explicitly discard a subscription before returning a response to the client. */
+    public void unsubscribe(SseEmitter emitter) {
+        cleanup(emitter);
+        emitter.complete();
     }
 
-    private void forwardIfMatch(String executionId, SseEmitter emitter, String payload) {
+    public void sendSnapshot(SseEmitter emitter, ExecutionEvent event) throws IOException {
         try {
-            ExecutionEvent event = objectMapper.readValue(payload, ExecutionEvent.class);
-            if (!executionId.equals(event.executionId())) {
-                return;
-            }
             emitter.send(SseEmitter.event()
                     .name("execution")
-                    .data(payload));
-        } catch (Exception e) {
-            log.debug("Failed to forward SSE for {}: {}", executionId, e.getMessage());
+                    .data(objectMapper.writeValueAsString(event)));
+        } catch (IOException | RuntimeException ex) {
+            cleanup(emitter);
+            // During controller initialization there is no established stream to close.
+            emitter.completeWithError(ex);
+            throw ex;
         }
     }
 
-    private void cleanup(String executionId, Consumer<String> listener) {
-        eventSubscriber.removeListener(listener);
-        emitters.remove(executionId);
+    private void forwardIfMatch(String executionId, SseEmitter emitter, String payload) {
+        ExecutionEvent event;
+        try {
+            event = objectMapper.readValue(payload, ExecutionEvent.class);
+        } catch (IOException | RuntimeException ex) {
+            // Malformed bus messages must not tear down valid subscriptions or be logged verbatim.
+            log.debug("Invalid execution event: {}", ex.getClass().getSimpleName());
+            return;
+        }
+        if (event == null || !executionId.equals(event.executionId())) {
+            return;
+        }
+        try {
+            emitter.send(SseEmitter.event()
+                    .name("execution")
+                    .data(payload));
+        } catch (IOException | RuntimeException ex) {
+            cleanup(emitter);
+            // For established SSE connections the servlet container handles completion on I/O errors.
+            log.debug("Execution stream send failed: {}", ex.getClass().getSimpleName());
+        }
+    }
+
+    private void cleanup(SseEmitter emitter) {
+        Consumer<String> listener = listeners.remove(emitter);
+        if (listener != null) {
+            eventSubscriber.removeListener(listener);
+        }
     }
 }
