@@ -62,7 +62,7 @@ import { cn } from '@/lib/utils';
 const CANVAS_TOOL_BUTTON_CLASS = cn(
     'flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-card text-foreground shadow-sm',
     '[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11',
-    'transition-colors enabled:hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+    'transition-colors enabled:hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
     'disabled:opacity-50 disabled:cursor-not-allowed',
 );
 
