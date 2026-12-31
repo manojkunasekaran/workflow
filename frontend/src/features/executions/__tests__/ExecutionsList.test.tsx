@@ -1,7 +1,7 @@
 // Should read the rules before creating/updating the test files
 import type { ReactNode } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import ExecutionsList from '../ExecutionsList';
@@ -107,6 +107,7 @@ describe('ExecutionsList', () => {
         expect(workflowApi.getVersion).toHaveBeenCalledWith('wf-1', 1);
         expect(workflowApi.getById).toHaveBeenCalledWith('wf-1');
         expect(screen.getByTestId('execution-version-badge-exec-v1')).toHaveTextContent('v1');
+        expect(screen.getByRole('link', { name: /Order Flow v1.*View execution details/ })).toHaveAttribute('href', '/executions/exec-v1');
         expect(screen.queryByTestId('execution-draft-badge-exec-v1')).not.toBeInTheDocument();
 
         expect(screen.getByTestId('execution-workflow-name-exec-draft')).toHaveTextContent(
@@ -117,8 +118,9 @@ describe('ExecutionsList', () => {
     });
 
     it('[Negative] renders executions-error-banner when executions API fails', async () => {
-        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-        vi.mocked(executionApi.getPage).mockRejectedValue(new Error('500 Server Error'));
+        vi.mocked(executionApi.getPage).mockRejectedValueOnce(new Error('500 Server Error')).mockResolvedValue({
+            content: [], totalElements: 0, totalPages: 0, number: 0, size: 30,
+        });
 
         render(
             <TooltipProvider>
@@ -132,48 +134,68 @@ describe('ExecutionsList', () => {
             expect(screen.getByTestId('executions-error-banner')).toBeInTheDocument();
         });
         expect(screen.queryByTestId('executions-table-container')).not.toBeInTheDocument();
-        errorSpy.mockRestore();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        await waitFor(() => expect(screen.getByTestId('executions-empty-state')).toHaveTextContent('No executions found'));
     });
 
-    it('[Edge] falls back to getById when pinned getVersion returns 404 for a row', async () => {
-        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        vi.mocked(executionApi.getPage).mockResolvedValue({
-            content: [
-                {
-                    id: 'exec-missing',
-                    workflowId: 'wf-1',
-                    workflowVersion: 42,
-                    status: 'COMPLETED',
-                    startTime: '2026-12-24T12:00:00Z',
-                    taskExecutionSummaries: [],
-                },
-            ],
-            totalElements: 1,
-            totalPages: 1,
-            number: 0,
-            size: 30,
-        });
-        vi.mocked(workflowApi.getVersion).mockRejectedValue(new Error('Version 42 missing'));
-        vi.mocked(workflowApi.getById).mockResolvedValue({
-            id: 'wf-1',
-            name: 'Fallback Name',
-            tasks: [],
-        });
+    it.each(['missing', 'wrong definition', 'wrong version', 'backup'] as const)(
+        '[Negative] does not present draft or mismatched snapshot fields for a pinned execution (%s)',
+        async (scenario) => {
+            vi.mocked(executionApi.getPage).mockResolvedValue({
+                content: [
+                    {
+                        id: 'exec-missing',
+                        workflowId: 'wf-1',
+                        workflowVersion: 42,
+                        status: 'FAILED',
+                        startTime: '2026-12-24T12:00:00Z',
+                        taskExecutionSummaries: [{ taskExecutionId: 'te-failed', taskDefinitionId: 't1', status: 'FAILED' }],
+                    },
+                ],
+                totalElements: 1,
+                totalPages: 1,
+                number: 0,
+                size: 30,
+            });
+            if (scenario === 'missing') {
+                vi.mocked(workflowApi.getVersion).mockRejectedValue(new Error('Version 42 missing'));
+            } else {
+                vi.mocked(workflowApi.getVersion).mockResolvedValue({
+                    id: 'ver-42',
+                    workflowDefinitionId: scenario === 'wrong definition' ? 'other-workflow' : 'wf-1',
+                    version: scenario === 'wrong version' ? 43 : 42,
+                    snapshotType: scenario === 'backup' ? 'PRE_RESTORE_BACKUP' : 'PUBLISHED',
+                    name: 'Inaccurate Snapshot',
+                    taskCount: 0,
+                    publishedAt: '2026-12-24T09:00:00Z',
+                    tasks: [],
+                });
+            }
+            vi.mocked(workflowApi.getById).mockResolvedValue({
+                id: 'wf-1',
+                name: 'Fallback Name',
+                tasks: [],
+            });
 
-        render(
-            <TooltipProvider>
-                <MemoryRouter>
-                    <ExecutionsList />
-                </MemoryRouter>
-            </TooltipProvider>,
-        );
-
-        await waitFor(() => {
-            expect(screen.getByTestId('execution-workflow-name-exec-missing')).toHaveTextContent(
-                'Fallback Name',
+            render(
+                <TooltipProvider>
+                    <MemoryRouter>
+                        <ExecutionsList />
+                    </MemoryRouter>
+                </TooltipProvider>,
             );
-        });
-        expect(screen.getByTestId('execution-version-badge-exec-missing')).toHaveTextContent('v42');
-        warnSpy.mockRestore();
-    });
+
+            await waitFor(() => {
+                expect(screen.getByTestId('execution-workflow-name-exec-missing')).toHaveTextContent(
+                    'Pinned version unavailable',
+                );
+            });
+            expect(screen.getByTestId('execution-version-badge-exec-missing')).toHaveTextContent('v42');
+            expect(screen.getByTestId('execution-failed-step-exec-missing')).toHaveTextContent('Step unavailable');
+            expect(screen.getByText('Unavailable', { exact: true })).toBeInTheDocument();
+            expect(screen.queryByText('Fallback Name')).not.toBeInTheDocument();
+            expect(screen.queryByText('Inaccurate Snapshot')).not.toBeInTheDocument();
+            expect(workflowApi.getById).not.toHaveBeenCalled();
+        },
+    );
 });

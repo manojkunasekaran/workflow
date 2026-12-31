@@ -42,6 +42,8 @@ jobs:
         run: yarn playwright test --config playwright.byok.config.ts --grep 'lists only eligible providers and supports keyboard selection' --repeat-each=3 --retries=0 --reporter=line --trace=retain-on-failure
       - name: Synthetic shared canvas design and inspector controls
         run: yarn playwright test --config playwright.canvas.config.ts --reporter=line --trace=retain-on-failure
+      - name: Synthetic execution history browser regression
+        run: yarn playwright test --config playwright.execution-list.config.ts --reporter=line --trace=retain-on-failure
       - name: Synthetic browser failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
