@@ -1,0 +1,129 @@
+name: QA combined dispatch publisher
+
+on:
+  push:
+    branches: [dot/p0-dispatch-publisher]
+
+permissions:
+  contents: read
+
+jobs:
+  java-driver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      QA_NAME: wap-qa-rabbit-${{ github.run_id }}-${{ github.run_attempt }}
+      QA_IMAGE: docker.io/library/rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69
+      COMPOSE_PROJECT_NAME: wap-admission-java-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout verified fixture
+        uses: actions/checkout@v4
+        with:
+          ref: 8e7c422c659fa5a6b4a4dd4bcc6969079910af40
+          path: qa-mongo-fixture
+          persist-credentials: false
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Validate fixture and run original smoke
+        shell: bash
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml config --quiet
+          timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml run --rm qa-mongo-transaction-smoke
+      - name: Start verified synthetic Rabbit broker
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$QA_NAME" =~ ^wap-qa-rabbit-[0-9]+-[0-9]+$ ]]
+          docker network create "$QA_NAME"
+          docker volume create "$QA_NAME"
+          docker pull "$QA_IMAGE"
+          # Only initialize this newly-created synthetic volume, never a host directory.
+          docker run --rm --user 0:0 --network none --entrypoint sh \
+            -v "$QA_NAME:/var/lib/rabbitmq" "$QA_IMAGE" -ec '
+              dir=/var/lib/rabbitmq
+              cookie="$dir/.erlang.cookie"
+              chown rabbitmq:rabbitmq "$dir"
+              chmod 700 "$dir"
+              if [ ! -s "$cookie" ]; then
+                umask 077
+                od -An -N 32 -tx1 /dev/urandom | tr -d " \\n" > "$cookie"
+              fi
+              chown rabbitmq:rabbitmq "$cookie"
+              chmod 400 "$cookie"
+              test "$(stat -c %u:%g "$dir")" = "$(id -u rabbitmq):$(id -g rabbitmq)"
+              test "$(stat -c %u:%g "$cookie")" = "$(id -u rabbitmq):$(id -g rabbitmq)"
+              test "$(stat -c %a "$cookie")" = 400
+              echo "Synthetic volume ownership and restrictive cookie mode verified"
+            '
+          start_broker() {
+            docker run -d --name "$QA_NAME" --hostname wap-qa-rabbit \
+              --network "$QA_NAME" -p 127.0.0.1::5672 \
+              -e RABBITMQ_DEFAULT_USER=wap_qa -e RABBITMQ_DEFAULT_PASS=synthetic_fixture_only \
+              -e RABBITMQ_DEFAULT_VHOST=wap_qa -v "$QA_NAME:/var/lib/rabbitmq" "$QA_IMAGE"
+            for _ in $(seq 1 60); do
+              state=$(docker inspect --format '{{.State.Status}}' "$QA_NAME")
+              if [[ "$state" != running ]]; then
+                docker logs --tail 100 "$QA_NAME" || true
+                docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$QA_NAME"
+                return 1
+              fi
+              if timeout 10s docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity; then break; fi
+              sleep 2
+            done
+            docker exec "$QA_NAME" rabbitmq-diagnostics -q check_port_connectivity
+            binding=$(docker port "$QA_NAME" 5672/tcp)
+            [[ "$binding" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]
+            export WAP_QA_RABBIT_PORT="${BASH_REMATCH[1]}"
+            export WAP_QA_RABBIT_REQUIRED=true
+          }
+          start_broker
+          echo "WAP_QA_RABBIT_PORT=$WAP_QA_RABBIT_PORT" >> "$GITHUB_ENV"
+      - name: Verify combined Java dispatch publisher
+        shell: bash
+        run: |
+          address=$(docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml port qa-mongo-rs 27017)
+          if [[ ! "$address" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]; then
+            echo "Expected one ephemeral loopback-only Mongo port"
+            exit 1
+          fi
+          export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
+          cd backend
+          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=DispatchLeasePublisherTest,DispatchPublisherMongoRabbitIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          for name, count in [('DispatchLeasePublisherTest','3'),('DispatchPublisherMongoRabbitIT','1')]:
+              root=ET.parse('modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.'+name+'.xml').getroot()
+              assert root.attrib['tests']==count
+              assert all(root.attrib[k]=='0' for k in ('failures','errors','skipped'))
+          print('Verified three unit tests and one real combined service integration')
+          PY
+      - name: Bounded synthetic fixture logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml logs --no-color --tail 100
+      - name: Remove only this job's fixture and volume
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml down --volumes --remove-orphans
+
+      - name: Bounded synthetic broker diagnostics
+        if: failure()
+        run: |
+          if docker container inspect "$QA_NAME" >/dev/null 2>&1; then
+            docker logs --tail 100 "$QA_NAME" || true
+            docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$QA_NAME"
+          fi
+      - name: Remove only this synthetic fixture
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$QA_NAME" =~ ^wap-qa-rabbit-[0-9]+-[0-9]+$ ]]
+          if docker container inspect "$QA_NAME" >/dev/null 2>&1; then docker rm -f "$QA_NAME"; fi
+          if docker volume inspect "$QA_NAME" >/dev/null 2>&1; then docker volume rm "$QA_NAME"; fi
+          if docker network inspect "$QA_NAME" >/dev/null 2>&1; then docker network rm "$QA_NAME"; fi

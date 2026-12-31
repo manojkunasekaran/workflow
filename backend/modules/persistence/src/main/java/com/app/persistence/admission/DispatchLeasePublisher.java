@@ -20,12 +20,13 @@ public final class DispatchLeasePublisher {
     public enum Outcome { SENT, RETAINED, STALE }
     public Outcome publish(DispatchOutboxStore.Lease lease, Duration confirmWait) {
         Objects.requireNonNull(lease);
-        if (confirmWait == null || confirmWait.isNegative() || confirmWait.isZero()
+        if (confirmWait == null || confirmWait.compareTo(Duration.ofMillis(1)) < 0
                 || confirmWait.compareTo(Duration.ofSeconds(30)) > 0)
             throw new IllegalArgumentException("Invalid confirm wait");
         // Reserve a margin for fenced persistence; no send on expired or uncertain preflight.
         if (Duration.between(clock.instant(), lease.expiresAt()).compareTo(confirmWait.plusSeconds(1)) <= 0
-                || !store.holdsLease(lease)) return Outcome.STALE;
+                || !store.holdsLease(lease)
+                || Duration.between(clock.instant(), lease.expiresAt()).compareTo(confirmWait.plusSeconds(1)) <= 0) return Outcome.STALE;
         var intent = lease.intent();
         var envelope = new DispatchPublishPort.Envelope(1, intent.executionId(), intent.wakeGeneration(),
                 intent.executionId() + ":" + intent.wakeGeneration());

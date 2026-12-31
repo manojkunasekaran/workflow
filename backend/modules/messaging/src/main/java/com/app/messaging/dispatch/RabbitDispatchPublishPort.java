@@ -17,6 +17,7 @@ public final class RabbitDispatchPublishPort implements DispatchPublishPort {
 
     public RabbitDispatchPublishPort(Connection connection, String trustedExchange, String trustedRoutingKey) {
         this.connection = Objects.requireNonNull(connection);
+        if (connection instanceof Recoverable) throw new IllegalArgumentException("Automatic recovery is not permitted");
         this.exchange = address(trustedExchange);
         this.routingKey = address(trustedRoutingKey);
     }
@@ -25,6 +26,8 @@ public final class RabbitDispatchPublishPort implements DispatchPublishPort {
         Objects.requireNonNull(envelope);
         if (timeout == null || timeout.compareTo(Duration.ofMillis(1)) < 0 || timeout.compareTo(Duration.ofSeconds(30)) > 0)
             throw new IllegalArgumentException("Invalid confirm wait");
+        // Budget includes channel setup, but underlying blocking RPC/socket calls must be bounded separately.
+        long deadline = System.nanoTime() + timeout.toNanos();
         Channel channel = null;
         boolean attempted = false;
         try {
@@ -38,16 +41,16 @@ public final class RabbitDispatchPublishPort implements DispatchPublishPort {
             AtomicBoolean returned = new AtomicBoolean();
             AtomicBoolean mismatched = new AtomicBoolean();
             channel.addReturnListener((code, text, ex, key, props, bytes) -> {
-                if (correlation.equals(props.getCorrelationId()) && exchange.equals(ex) && routingKey.equals(key))
+                if (props != null && correlation.equals(props.getCorrelationId()) && exchange.equals(ex) && routingKey.equals(key))
                     returned.set(true);
                 else mismatched.set(true);
             });
             channel.addConfirmListener((tag, multiple) -> {
-                if (tag == sequence || (multiple && tag > sequence)) {
+                if (tag == sequence) {
                     evidence.set(Result.ROUTED); confirmed.countDown();
                 }
             }, (tag, multiple) -> {
-                if (tag == sequence || (multiple && tag > sequence)) {
+                if (tag == sequence) {
                     evidence.set(Result.NACK); confirmed.countDown();
                 }
             });
@@ -55,11 +58,13 @@ public final class RabbitDispatchPublishPort implements DispatchPublishPort {
             byte[] body = ("{\"schemaVersion\":1,\"executionId\":\"" + envelope.executionId()
                     + "\",\"wakeGeneration\":" + envelope.wakeGeneration() + ",\"intentId\":\""
                     + envelope.intentId() + "\"}").getBytes(StandardCharsets.UTF_8);
+            if (deadline - System.nanoTime() <= 0) return Result.UNAVAILABLE;
             attempted = true;
             channel.basicPublish(exchange, routingKey, true,
                     new AMQP.BasicProperties.Builder().contentType("application/json").deliveryMode(2)
                             .correlationId(correlation).messageId(envelope.intentId()).build(), body);
-            if (!confirmed.await(timeout.toMillis(), TimeUnit.MILLISECONDS) || mismatched.get()) return Result.AMBIGUOUS;
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0 || !confirmed.await(remaining, TimeUnit.NANOSECONDS) || mismatched.get()) return Result.AMBIGUOUS;
             // RabbitMQ sends mandatory returns before the corresponding positive confirm.
             if (returned.get()) return Result.UNROUTABLE;
             return evidence.get() == Result.ROUTED ? Result.ROUTED : Result.NACK;
