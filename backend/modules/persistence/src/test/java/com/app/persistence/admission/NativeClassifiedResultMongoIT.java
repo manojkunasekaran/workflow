@@ -489,6 +489,158 @@ class NativeClassifiedResultMongoIT {
         }
     }
 
+    @Test void boundedReconciliationQueueIsTenantScopedAuditedAndNeverReleasesHeldSlots() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + port
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000&socketTimeoutMS=10000");
+        try (var client = MongoClients.create(uri); var reader = MongoClients.create(uri)) {
+            var hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"), hello.getList("hosts", String.class));
+            String name = "wap_qa_reconciliation_" + UUID.randomUUID().toString().replace("-", "");
+            var db = client.getDatabase(name); var readDb = reader.getDatabase(name);
+            var clock = new MutableClock(Instant.parse("2026-12-30T12:00:00Z"));
+            var limits = new AdmissionTransactionRunner.Limits(10, 3, Duration.ofSeconds(20));
+            var admissions = admissions(client, name, clock, limits);
+            var workers = new WorkerLeaseStore(client, name, clock, limits, Duration.ofSeconds(5));
+            var stage = new NativeClassifiedResultStore(client, name, clock, limits, Duration.ofHours(1));
+            var keys = new FixtureKeyProvider();
+            var protection = new ClassifiedPayloadProtection(keys, (action, ctx) -> action == Action.SEAL, 128);
+            byte[] stableKey = new byte[32]; Arrays.fill(stableKey, (byte) 93);
+            try {
+                admissions.createSchemaForVerifiedEmptyFixture();
+                new TaskOccurrenceStore(client, name, clock, limits, 8).createSchemaForVerifiedEmptyFixture();
+                db.createCollection(CONCURRENCY_SLOTS);
+                insertGuard(db, "org-a"); insertGuard(db, "org-b");
+                db.getCollection(GUARDS).updateOne(eq("_id", "org-a"), combine(set("concurrencyCap", 6L),
+                        set("classifiedAccessRevision", 1L), set("classifiedAccessSequence", 0L), set("reconciliationReadSequence", 0L)));
+                var publisher = new DispatchOutboxStore(db, clock,
+                        new Limits(3, Duration.ofSeconds(2), Duration.ofSeconds(1), Duration.ofSeconds(4)));
+                var expiry = clock.instant().plusSeconds(600);
+                var expected = new java.util.HashMap<String, NativeReconciliationQueue.Reason>();
+                Identity purgeId = null;
+                for (var reason : NativeReconciliationQueue.Reason.values()) {
+                    var root = admitAndDispatch(admissions, publisher, "org-a", reason.name());
+                    var lease = workers.claimWithTenantConcurrencySlot(root, "worker-a").orElseThrow();
+                    Identity id = identity(root); assertTrue(stage.prepare(lease, id));
+                    switch (reason) {
+                        case UNKNOWN_HELD -> assertTrue(stage.markUnknown(lease, id));
+                        case PREPARED_LEASE_EXPIRED -> { }
+                        case STAGED_RETENTION_EXPIRED -> assertTrue(stage.stage(lease, id, candidate(protection, id), expiry));
+                        case PURGED_HELD -> {
+                            assertTrue(stage.stage(lease, id, candidate(protection, id), expiry));
+                            purgeId = id;
+                            db.getCollection(OCCURRENCES).updateOne(eq("_id", root.executionId() + ":0"),
+                                    combine(set("nativePayloadRevision", 1L), set("nativeAccessSequence", 0L), set("nativeLegalHold", false)));
+                        }
+                    }
+                    expected.put(root.executionId(), reason);
+                }
+                var foreign = admitAndDispatch(admissions, publisher, "org-b", "foreign");
+                var foreignLease = workers.claimWithTenantConcurrencySlot(foreign, "worker-b").orElseThrow();
+                assertTrue(stage.prepare(foreignLease, identity(foreign)));
+                assertTrue(stage.markUnknown(foreignLease, identity(foreign)));
+                clock.advance(Duration.ofSeconds(600));
+                var purge = new NativeClassifiedPurgeStore(client, name, clock, limits, stableKey,
+                        new ClassifiedPayloadLifecycle.RetentionLimits(Duration.ofHours(1), Duration.ofMinutes(5)),
+                        (session, actor, id) -> new ClassifiedPayloadLifecycle.Grant(actor, id.context(),
+                                ClassifiedPayloadLifecycle.Operation.PURGE, expiry.plusSeconds(600), 1L, false));
+                assertNotNull(purgeId);
+                assertEquals(NativeClassifiedPurgeStore.Result.PURGED, purge.purge("fixture-retention", purgeId, UUID.randomUUID()));
+                // A live prepared lease is not an expired or guessed outcome; scan must skip it.
+                var healthy = admitAndDispatch(admissions, publisher, "org-a", "healthy");
+                var healthyLease = workers.claimWithTenantConcurrencySlot(healthy, "worker-a").orElseThrow();
+                assertTrue(stage.prepare(healthyLease, identity(healthy)));
+                assertEquals(ManualAdmissionStore.Decision.ACCEPTED, admissions.admit(
+                        new ManualAdmissionStore.Command("org-a", "actor", "workflow", null, "queued")).decision());
+
+                var template = new org.springframework.data.mongodb.core.MongoTemplate(client, name);
+                var operator = new com.app.common.entity.UserAccount();
+                operator.setId(new org.bson.types.ObjectId());
+                operator.setSignInMethod(com.app.common.auth.SignInMethod.OAUTH);
+                operator.setProviderUserId("synthetic-" + UUID.randomUUID()); operator.setPlatformAdmin(false);
+                template.insert(operator);
+                var membership = new com.app.common.entity.OrganizationMembership();
+                membership.setId(new org.bson.types.ObjectId()); membership.setUserId(operator.getId());
+                membership.setOrganizationId("org-a"); membership.setRole(com.app.common.auth.OrganizationRole.ORGANIZATION_ADMIN);
+                template.insert(membership);
+                db.getCollection(com.app.common.constant.CollectionNames.ORGANIZATION_MEMBERSHIPS)
+                        .createIndex(MongoManualAdmissionAuthorization.memberKeys(), new com.mongodb.client.model.IndexOptions()
+                                .unique(true).name(MongoManualAdmissionAuthorization.MEMBER_INDEX));
+                String actor = operator.getId().toHexString();
+                db.createCollection("qa_reconciliation_grants");
+                db.getCollection("qa_reconciliation_grants").insertOne(new Document("_id", actor).append("organizationId", "org-a")
+                        .append("permission", "RECONCILIATION_VIEW"));
+                NativeReconciliationQueue.Authorization auth = (session, requestedActor, requestedOrg) -> {
+                    if (!actor.equals(requestedActor) || !"org-a".equals(requestedOrg)) return false;
+                    var account = readDb.getCollection(com.app.common.constant.CollectionNames.USER_ACCOUNTS)
+                            .find(session, eq("_id", operator.getId())).first();
+                    var member = readDb.getCollection(com.app.common.constant.CollectionNames.ORGANIZATION_MEMBERSHIPS)
+                            .find(session, com.mongodb.client.model.Filters.and(eq("userId", operator.getId()), eq("organizationId", requestedOrg)))
+                            .hintString(MongoManualAdmissionAuthorization.MEMBER_INDEX).limit(2).into(new java.util.ArrayList<>());
+                    var grant = readDb.getCollection("qa_reconciliation_grants").find(session, eq("_id", actor)).first();
+                    return account != null && operator.getId().equals(account.get("_id")) && "OAUTH".equals(account.get("signInMethod"))
+                            && member.size() == 1 && operator.getId().equals(member.getFirst().get("userId"))
+                            && requestedOrg.equals(member.getFirst().get("organizationId"))
+                            && "ORGANIZATION_ADMIN".equals(member.getFirst().get("role"))
+                            && grant != null && requestedOrg.equals(grant.get("organizationId"))
+                            && "RECONCILIATION_VIEW".equals(grant.get("permission"));
+                };
+                var queue = new NativeReconciliationQueue(reader, name, clock, limits, stableKey, auth);
+                assertEquals(NativeReconciliationQueue.Decision.UNAVAILABLE, queue.read(actor, "org-a", null, 1, UUID.randomUUID()).decision());
+                db.getCollection(ROOTS).createIndex(NativeReconciliationQueue.indexKeys(),
+                        new com.mongodb.client.model.IndexOptions().name(NativeReconciliationQueue.INDEX));
+                assertEquals(NativeReconciliationQueue.Decision.DENIED, queue.read(actor, "org-b", null, 1, UUID.randomUUID()).decision());
+                assertEquals(NativeReconciliationQueue.Decision.DENIED, queue.read("forged", "org-a", null, 1, UUID.randomUUID()).decision());
+                long events = db.getCollection(JOURNAL).countDocuments(), deliveries = db.getCollection(DELIVERY).countDocuments();
+                var rootsBefore = db.getCollection(ROOTS).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
+                var slotsBefore = db.getCollection(CONCURRENCY_SLOTS).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
+                var rowsBefore = db.getCollection(OCCURRENCES).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>());
+                var found = new java.util.HashMap<String, NativeReconciliationQueue.Reason>();
+                String cursor = null; int pages = 0;
+                do {
+                    var operation = UUID.randomUUID();
+                    var page = queue.read(actor, "org-a", cursor, 1, operation);
+                    assertEquals(NativeReconciliationQueue.Decision.AVAILABLE, page.decision());
+                    assertTrue(page.items().size() <= 1);
+                    for (var item : page.items()) {
+                        assertNull(found.put(item.rootId(), item.reason()));
+                        assertEquals(2, item.version()); assertEquals("definition", item.definitionId());
+                        assertNotEquals(foreign.executionId(), item.rootId());
+                        assertFalse(item.toString().contains(KNOWN)); assertFalse(item.toString().contains("fixture-key-v1"));
+                    }
+                    assertEquals(NativeReconciliationQueue.Decision.UNAVAILABLE, queue.read(actor, "org-a", cursor, 1, operation).decision());
+                    cursor = page.nextAfter();
+                    assertTrue(++pages <= 6);
+                } while (cursor != null);
+                assertEquals(5, pages); assertEquals(expected, found);
+                assertEquals(events + pages, db.getCollection(JOURNAL).countDocuments());
+                assertEquals(deliveries + pages, db.getCollection(DELIVERY).countDocuments());
+                rejectAudit(db, "RECONCILIATION_ACCESS_AUTHORIZED");
+                var failed = queue.read(actor, "org-a", null, 1, UUID.randomUUID());
+                assertEquals(NativeReconciliationQueue.Decision.UNAVAILABLE, failed.decision()); assertTrue(failed.items().isEmpty());
+                allowAudit(db);
+                assertEquals((long) pages, db.getCollection(GUARDS).find(eq("_id", "org-a")).first().getLong("reconciliationReadSequence"));
+                db.getCollection("qa_reconciliation_grants").deleteOne(eq("_id", actor));
+                var denied = queue.read(actor, "org-a", null, 1, UUID.randomUUID());
+                assertEquals(NativeReconciliationQueue.Decision.DENIED, denied.decision()); assertTrue(denied.items().isEmpty());
+                assertEquals(rootsBefore, db.getCollection(ROOTS).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>()));
+                assertEquals(slotsBefore, db.getCollection(CONCURRENCY_SLOTS).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>()));
+                assertEquals(rowsBefore, db.getCollection(OCCURRENCES).find().sort(new Document("_id", 1)).into(new java.util.ArrayList<>()));
+                assertEquals(events + pages, db.getCollection(JOURNAL).countDocuments());
+                for (Document event : db.getCollection(JOURNAL).find(eq("action", "RECONCILIATION_ACCESS_AUTHORIZED"))) {
+                    assertEquals("org-a", event.get("organizationId")); assertEquals("ACCEPTED", event.get("outcome"));
+                    assertFalse(event.containsKey("metadata")); assertFalse(event.toJson().contains(KNOWN));
+                }
+                System.out.println("PASS: actual tenant held reconciliation keyset with four specific states, mapped scoped operator, denied foreign/revoked/missing index, no execution mutation");
+            } finally { db.drop(); }
+        }
+    }
+
     private static Identity identity(Intent intent) {
         return new Identity(intent.organizationId(), "definition", 2, "snapshot", intent.executionId(), "task", 0, 0, 1);
     }
