@@ -1,0 +1,41 @@
+name: QA quota dashboard component (not production)
+on:
+  push:
+    branches: [dot/qa-quota-dashboard-dec31]
+permissions:
+  contents: read
+jobs:
+  qa-quota-dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - name: Build and type-check product
+        run: yarn build
+      - name: Lint new quota feature
+        run: yarn eslint src/features/settings/components/quota
+      - name: All frontend unit tests
+        run: yarn test:unit:run
+      - name: Install Chromium
+        run: yarn playwright install --with-deps chromium
+      - name: Strict local mocked component browser
+        run: yarn playwright test --config=playwright.quota-qa.config.ts
+      - name: Verify all six actual browser tests ran, none skipped or retried
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('test-results/quota-qa.xml').getroot()
+          cases = root.findall('.//testcase')
+          assert len(cases) == 6, len(cases)
+          assert all(not any(c.find(x) is not None for x in ('skipped','failure','error','flakyFailure','rerunFailure')) for c in cases)
+          print("PASS: six exact Chromium view cases, no skips, failures or retries")
+          PY
