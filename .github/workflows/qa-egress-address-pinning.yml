@@ -1,0 +1,28 @@
+name: QA egress transport dependency evidence
+on:
+  push:
+    branches: [dot/p0-egress-address-pinning-dec31]
+permissions:
+  contents: read
+jobs:
+  dependency-inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build isolated reactor for effective dependency inventory
+        working-directory: backend
+        run: mvn -B -ntp -pl services/api,services/core -am -DskipTests install
+      - name: Print actual API and core runtime HTTP transport dependencies
+        working-directory: backend
+        run: |
+          for module in api core; do
+            echo "=== Runtime dependency tree: $module ==="
+            mvn -B -ntp -f "services/$module/pom.xml" org.apache.maven.plugins:maven-dependency-plugin:3.7.1:tree -Dscope=runtime
+          done
