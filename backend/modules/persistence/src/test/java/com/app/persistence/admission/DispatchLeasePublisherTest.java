@@ -35,4 +35,16 @@ class DispatchLeasePublisherTest {
         assertEquals(DispatchLeasePublisher.Outcome.RETAINED,new DispatchLeasePublisher(store,port,Clock.fixed(NOW,ZoneOffset.UTC)).publish(LEASE,Duration.ofSeconds(2)));
         verify(store,never()).markSent(any(),any());
     }
+    @Test void nackAndAmbiguousNeverMarkSent() {
+        for (var evidence : java.util.List.of(DispatchPublishPort.Result.NACK, DispatchPublishPort.Result.AMBIGUOUS)) {
+            DispatchOutboxStore store=mock(DispatchOutboxStore.class);
+            when(store.holdsLease(LEASE)).thenReturn(true);
+            var reason=evidence==DispatchPublishPort.Result.NACK ? DispatchOutboxStore.FailureReason.NACK : DispatchOutboxStore.FailureReason.AMBIGUOUS_CONFIRM;
+            when(store.recordFailure(LEASE,reason)).thenReturn(true);
+            DispatchPublishPort port=mock(DispatchPublishPort.class);
+            when(port.publish(any(),any())).thenReturn(evidence);
+            assertEquals(DispatchLeasePublisher.Outcome.RETAINED,new DispatchLeasePublisher(store,port,Clock.fixed(NOW,ZoneOffset.UTC)).publish(LEASE,Duration.ofSeconds(2)));
+            verify(store,never()).markSent(any(),any());
+        }
+    }
 }

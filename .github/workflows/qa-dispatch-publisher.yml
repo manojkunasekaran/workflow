@@ -31,6 +31,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Ordinary common messaging persistence unit reactor
+        run: cd backend && timeout --kill-after=10s 300s mvn -B -pl modules/persistence -am test
       - name: Validate fixture and run original smoke
         shell: bash
         run: |
@@ -98,11 +100,11 @@ jobs:
           timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=DispatchLeasePublisherTest,DispatchPublisherMongoRabbitIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          for name, count in [('DispatchLeasePublisherTest','3'),('DispatchPublisherMongoRabbitIT','1')]:
+          for name, count in [('DispatchLeasePublisherTest','4'),('DispatchPublisherMongoRabbitIT','1')]:
               root=ET.parse('modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.'+name+'.xml').getroot()
               assert root.attrib['tests']==count
               assert all(root.attrib[k]=='0' for k in ('failures','errors','skipped'))
-          print('Verified three unit tests and one real combined service integration')
+          print('Verified four unit tests and one real combined service integration')
           PY
       - name: Bounded synthetic fixture logs on failure
         if: failure()

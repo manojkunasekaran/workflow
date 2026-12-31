@@ -95,6 +95,12 @@ class DispatchPublisherMongoRabbitIT {
                 assertNotNull(delivered);
                 assertEquals(root.rootId()+":0",delivered.getProps().getMessageId());
                 assertEquals(2,delivered.getProps().getDeliveryMode());
+                var body=new com.fasterxml.jackson.databind.ObjectMapper().readTree(delivered.getBody());
+                assertEquals(4,body.size());
+                assertEquals(1,body.get("schemaVersion").intValue());
+                assertEquals(root.rootId(),body.get("executionId").textValue());
+                assertEquals(0L,body.get("wakeGeneration").longValue());
+                assertEquals(root.rootId()+":0",body.get("intentId").textValue());
                 assertNull(channel.basicGet("qa.integrated.queue",true));
                 assertEquals("SENT",db.getCollection(OUTBOX).find(eq("_id",root.rootId()+":0")).first().getString("status"));
                 assertEquals(original,db.getCollection(ROOTS).find(eq("_id",root.rootId())).first());
