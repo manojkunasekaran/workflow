@@ -1,0 +1,224 @@
+package com.app.persistence.mcp;
+
+import com.app.common.constant.CollectionNames;
+import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.model.mcp.McpServicePrincipalVerifier;
+import com.app.common.model.mcp.McpServicePrincipalVerifier.Scope;
+import com.app.common.model.mcp.McpTenantDiscovery;
+import com.app.common.model.mcp.McpTenantInvocation;
+import com.app.common.model.trigger.*;
+import com.mongodb.*;
+import com.mongodb.client.*;
+import com.mongodb.client.model.Collation;
+import com.mongodb.client.model.IndexOptions;
+import org.bson.Document;
+import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.MongoTemplate;
+
+import java.time.*;
+import java.util.*;
+
+
+import static com.app.persistence.mcp.MongoMcpGrantLookup.*;
+import static com.app.persistence.mcp.MongoMcpTenantCatalog.*;
+import static com.app.persistence.mcp.MongoMcpCredentialStore.*;
+import static com.app.persistence.mcp.MongoMcpInvocationFence.FENCE_READY;
+import static com.app.persistence.mcp.MongoMcpInvocationFence.SNAPSHOT;
+import static com.mongodb.client.model.Filters.eq;
+import static com.mongodb.client.model.Updates.set;
+import static org.junit.jupiter.api.Assertions.*;
+
+class MongoMcpInvocationFenceIT {
+    private static final Instant NOW = Instant.parse("2026-12-31T00:00:00Z");
+    private static final Clock CLOCK = Clock.fixed(NOW,ZoneOffset.UTC);
+
+    private static final String INV_FENCE = MongoMcpInvocationFence.FENCE;
+    @Test void freshTransactionFenceConflictRollbackAndTenantIsolation() {
+        assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        int number = Integer.parseInt(port); assertTrue(number > 0 && number <= 65535);
+        try (MongoClient client = MongoClients.create("mongodb://127.0.0.1:" + number
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000")) {
+            Document hello = client.getDatabase("admin").runCommand(new Document("hello",1));
+            assertEquals("wap-qa-rs",hello.getString("setName"));
+            assertEquals(List.of("qa-mongo-rs:27017"),hello.getList("hosts",String.class));
+            assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
+            MongoDatabase db = client.getDatabase("wap_qa_mcp_fence_" + UUID.randomUUID().toString().replace("-",""))
+                    .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
+            try {
+                for (String c : List.of(ADMINS,TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,JOURNAL,DELIVERY,ACTIVE,READY,
+                        CollectionNames.WORKFLOW_DEFINITIONS,CollectionNames.WORKFLOW_VERSIONS))
+                    db.createCollection(c);
+                db.getCollection(ACTIVE).createIndex(new Document("organizationId",1).append("toolName",1),unique(NAME_INDEX));
+                db.getCollection(ACTIVE).createIndex(new Document("organizationId",1).append("workflowDefinitionId",1),unique(WORKFLOW_INDEX));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).createIndex(
+                        new Document("organizationId",1).append("workflowDefinitionId",1).append("version",1),unique(VERSION_INDEX));
+                for (String org : List.of("org-a","org-b")) {
+                    seedAuthority(db,org);
+                    db.getCollection(READY).insertOne(new Document("_id",org).append("schemaVersion",1)
+                            .append("ready",true).append(FENCE_READY,true).append(INV_FENCE,0L));
+                }
+                MongoTemplate template = new MongoTemplate(client,db.getName());
+                String wfA=seedTool(db,template,"org-a","shared",2);
+                String wfB=seedTool(db,template,"org-b","shared",7);
+                var issuer = new MongoMcpCredentialStore(client,db,CLOCK,Duration.ofDays(1));
+                Admin adminA = new Admin("org-a","admin",5), adminB = new Admin("org-b","admin",5);
+                Result a=issuer.issue(new Issue(adminA,"op-a","cred-a","subject",Set.of(Scope.INVOKE),Duration.ofHours(1)));
+                Result b=issuer.issue(new Issue(adminB,"op-b","cred-b","subject",Set.of(Scope.INVOKE),Duration.ofHours(1)));
+                Result discover=issuer.issue(new Issue(adminA,"op-discover","cred-discover","subject",Set.of(Scope.DISCOVER),Duration.ofHours(1)));
+                assertEquals(Decision.ISSUED,a.decision()); assertEquals(Decision.ISSUED,b.decision());
+                assertEquals(Decision.ISSUED,discover.decision());
+                String digestA=McpServicePrincipalVerifier.digestForLookup(a.token()).orElseThrow();
+                String digestB=McpServicePrincipalVerifier.digestForLookup(b.token()).orElseThrow();
+
+                // Test-only explicit migration provisioning. The real dormant issuer and
+                // authoritative catalog do not yet provision invocation fence metadata.
+                for (String name : List.of(TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,ACTIVE,CollectionNames.WORKFLOW_DEFINITIONS))
+                    db.getCollection(name).updateMany(new Document(),set(INV_FENCE,0L));
+                MongoMcpInvocationFence fence = new MongoMcpInvocationFence(client,db,CLOCK);
+
+                try (ClientSession s = client.startSession()) {
+                    assertThrows(IllegalStateException.class,()->fence.verifyAndFence(s,a.token(),"shared"));
+                }
+                try (ClientSession s = client.startSession()) {
+                    s.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.LOCAL)
+                            .writeConcern(WriteConcern.MAJORITY.withJournal(true)).readPreference(ReadPreference.primary()).build());
+                    deny(fence,s,a.token(),"shared");
+                }
+                try (ClientSession s = tx(client)) {
+                    var proof = fence.verifyAndFence(s,a.token(),"shared");
+                    assertEquals("org-a",proof.principal().organizationId());
+                    assertEquals("cred-a",proof.principal().credentialId());
+                    assertEquals(wfA,proof.workflow()); assertEquals(2,proof.pin());
+                    assertFalse(proof.toString().contains("cred-a"));
+                    // Roll back a successful proof in the caller's transaction.
+                    s.abortTransaction();
+                }
+                assertCounters(db,"org-a","cred-a",digestA,wfA,0L);
+                assertCounters(db,"org-b","cred-b",digestB,wfB,0L);
+
+                // Commit proof-only counters in this isolated fixture, never production.
+                try (ClientSession s = tx(client)) {
+                    fence.verifyAndFence(s,a.token(),"shared");
+                    s.commitTransaction();
+                }
+                assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
+                assertCounters(db,"org-b","cred-b",digestB,wfB,0L);
+
+                for (String name : List.of("Shared","unknown","../invalid")) {
+                    try (ClientSession s = tx(client)) { deny(fence,s,a.token(),name); }
+                }
+                try (ClientSession s = tx(client)) { deny(fence,s,discover.token(),"shared"); }
+                assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
+
+                // A missing late counter aborts every earlier authority counter update.
+                var defs = db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
+                defs.updateOne(eq("_id",wfA),com.mongodb.client.model.Updates.unset(INV_FENCE));
+                try (ClientSession s = tx(client)) { deny(fence,s,a.token(),"shared"); }
+                defs.updateOne(eq("_id",wfA),set(INV_FENCE,1L));
+                assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
+                db.getCollection(READY).updateOne(eq("_id","org-a"),set(FENCE_READY,false));
+                try (ClientSession s = tx(client)) { deny(fence,s,a.token(),"shared"); }
+                db.getCollection(READY).updateOne(eq("_id","org-a"),set(FENCE_READY,true));
+                assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
+
+                // Snapshot sees initially valid authority, then a REAL issuer revoke commits
+                // in another transaction BEFORE our fence attempts to write stale rows.
+                try (ClientSession s = tx(client)) {
+                    assertEquals(false,db.getCollection(TOKENS).find(s,eq("_id",digestA)).first().getBoolean("revoked"));
+                    assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(adminA,"revoke-a","cred-a",1)).decision());
+                    deny(fence,s,a.token(),"shared");
+                }
+                assertTrue(db.getCollection(TOKENS).find(eq("_id",digestA)).first().getBoolean("revoked"));
+                assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
+                try (ClientSession s = tx(client)) { deny(fence,s,a.token(),"shared"); }
+
+                // Staged coherent republish: insert new immutable snapshot, change active
+                // registration and current definition pointer in another transaction.
+                try (ClientSession s = tx(client)) {
+                    assertEquals(7,defs.find(s,eq("_id",wfB)).first().getInteger("publishedVersion"));
+                    var versions = db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
+                    Document old=versions.find(eq("workflowDefinitionId",wfB)).first();
+                    Document next=new Document(old);
+                    next.put("_id",UUID.randomUUID().toString());
+                    next.put("version",8);
+                    try (ClientSession publish = tx(client)) {
+                        versions.insertOne(publish,next);
+                        defs.updateOne(publish,eq("_id",wfB),set("publishedVersion",8));
+                        db.getCollection(ACTIVE).updateOne(publish,eq("workflowDefinitionId",wfB),set("pinnedVersion",8));
+                        publish.commitTransaction();
+                    }
+                    deny(fence,s,b.token(),"shared"); // stale pin snapshot cannot commit
+                }
+                assertCounters(db,"org-b","cred-b",digestB,wfB,0L);
+                assertEquals(8,defs.find(eq("_id",wfB)).first().getInteger("publishedVersion"));
+                try (ClientSession s = tx(client)) {
+                    var proof=fence.verifyAndFence(s,b.token(),"shared");
+                    assertEquals(wfB,proof.workflow()); assertEquals(8,proof.pin());
+                    s.commitTransaction();
+                }
+                assertCounters(db,"org-b","cred-b",digestB,wfB,1L);
+                assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
+                // No immutable version is modified by proof; only republish inserted a new version.
+                var versionRows=db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
+                assertEquals(3,versionRows.countDocuments());
+                assertEquals(0,versionRows.countDocuments(com.mongodb.client.model.Filters.exists(INV_FENCE)));
+                // Only three issuance and one revocation audit event. No root/charge/dispatch.
+                assertEquals(4,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(4,db.getCollection(DELIVERY).countDocuments());
+                System.out.println("PASS: same-snapshot issued INVOKE fence, caller rollback, real revoke/republish write conflicts, fresh exact pin, tenant isolation");
+            } finally { db.drop(); }
+        }
+    }
+
+    private static ClientSession tx(MongoClient client) {
+        ClientSession s=client.startSession(ClientSessionOptions.builder().causallyConsistent(false).build());
+        s.startTransaction(SNAPSHOT);
+        return s;
+    }
+
+    private static void deny(MongoMcpInvocationFence fence,ClientSession session,String token,String name) {
+        assertThrows(IllegalStateException.class,()->fence.verifyAndFence(session,token,name));
+        assertFalse(session.hasActiveTransaction());
+    }
+
+    private static void assertCounters(MongoDatabase db,String org,String credential,String digest,String workflow,long expected) {
+        assertEquals(expected,db.getCollection(TOKENS).find(eq("_id",digest)).first().getLong(INV_FENCE));
+        assertEquals(expected,db.getCollection(CREDENTIALS).find(eq("_id",credential)).first().getLong(INV_FENCE));
+        assertEquals(expected,db.getCollection(ORGANIZATIONS).find(eq("_id",org)).first().getLong(INV_FENCE));
+        assertEquals(expected,db.getCollection(SUBJECTS).find(eq("_id",org+":subject")).first().getLong(INV_FENCE));
+        assertEquals(expected,db.getCollection(READY).find(eq("_id",org)).first().getLong(INV_FENCE));
+        assertEquals(expected,db.getCollection(ACTIVE).find(eq("workflowDefinitionId",workflow)).first().getLong(INV_FENCE));
+        assertEquals(expected,db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).find(eq("_id",workflow)).first().getLong(INV_FENCE));
+    }
+
+    private static String seedTool(MongoDatabase db,MongoTemplate template,String org,String tool,int pin) {
+        String wf=UUID.randomUUID().toString();
+        db.getCollection(ACTIVE).insertOne(new Document("schemaVersion",1).append("organizationId",org)
+                .append("workflowDefinitionId",wf).append("toolName",tool).append("pinnedVersion",pin).append("active",true));
+        template.insert(WorkflowDefinition.builder().id(wf).organizationId(org).status(WorkflowStatus.PUBLISHED)
+                .publishedVersion(pin).trigger(TriggerConfig.builder().type(TriggerType.MANUAL).build()).build());
+        template.insert(WorkflowVersion.builder().id(UUID.randomUUID().toString()).organizationId(org)
+                .workflowDefinitionId(wf).version(pin).snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(TriggerConfig.builder().type(TriggerType.MCP).mcp(McpTriggerConfig.builder().toolName(tool)
+                        .active(true).description("synthetic-private-description").build()).build()).build());
+        return wf;
+    }
+    private static void seedAuthority(MongoDatabase db,String org) {
+        db.getCollection(ADMINS).insertOne(new Document("_id",org+":admin").append("schemaVersion",1).append("organizationId",org)
+                .append("actorRef","admin").append("revision",5L).append("enabled",true).append("canManageMcpCredentials",true).append(FENCE,0L));
+        db.getCollection(ORGANIZATIONS).insertOne(new Document("_id",org).append("schemaVersion",1).append("revision",4L)
+                .append("enabled",true).append("inboundEnabled",true).append(FENCE,0L).append("scopes",List.of("DISCOVER","INVOKE")));
+        db.getCollection(SUBJECTS).insertOne(new Document("_id",org+":subject").append("schemaVersion",1).append("organizationId",org)
+                .append("subjectId","subject").append("revision",3L).append("enabled",true).append(FENCE,0L)
+                .append("scopes",List.of("DISCOVER","INVOKE")));
+    }
+    private static IndexOptions unique(String name) {
+        return new IndexOptions().name(name).unique(true).collation(Collation.builder().locale("simple").build());
+    }
+}

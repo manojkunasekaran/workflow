@@ -48,6 +48,13 @@ public final class MongoMcpGrantLookup implements GrantLookup {
         }
     }
 
+    // Caller must own an active verified transaction; this does not create or commit one.
+    List<GrantSnapshot> findInTransaction(ClientSession session, String digest) {
+        if (session == null || !session.hasActiveTransaction() || digest == null || !DIGEST.matcher(digest).matches())
+            return List.of();
+        return resolve(session, digest);
+    }
+
     private List<GrantSnapshot> resolve(ClientSession session, String digest) {
         Document token = point(session, TOKENS, digest);
         if (token == null) return List.of();

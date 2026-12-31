@@ -66,6 +66,17 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
         return readSnapshot(org,and(eq(ORG,org),eq(NAME,toolName)),null,2);
     }
 
+    // For the proof-only invocation fence: reuse the exact existing bounded catalog checks
+    // with the caller's snapshot. Index inspection remains outside the transaction itself.
+    CatalogSnapshot findExactInTransaction(ClientSession session, Principal principal, String toolName) {
+        if (session == null || !session.hasActiveTransaction() || !validPrincipal(principal,Scope.INVOKE)
+                || toolName == null || !TOOL.matcher(toolName).matches()) throw invalid();
+        String org = principal.organizationId();
+        return resolve(session,org,and(eq(ORG,org),eq(NAME,toolName)),null,2);
+    }
+
+    boolean invocationIndexesReady() { return indexesReady(); }
+
     private static boolean validPrincipal(Principal principal,Scope scope) {
         return principal != null && principal.scopes().contains(scope)
                 && ID.matcher(principal.organizationId()).matches();
