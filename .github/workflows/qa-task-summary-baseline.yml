@@ -1,0 +1,20 @@
+name: QA only reproduce task summary integrity regression
+on:
+  push:
+    branches: [dot/qa-task-summary-baseline-dec31]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Baseline engine regression (expected red if product defect exists)
+        working-directory: backend
+        run: mvn -B -ntp -pl services/core -am -Dtest=WorkflowEngineTaskSummaryIntegrityTest -Dsurefire.failIfNoSpecifiedTests=false -Dsurefire.rerunFailingTestsCount=0 test
