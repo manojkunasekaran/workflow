@@ -42,11 +42,13 @@ final class MongoDurableGraphResolver {
     private static final Set<String> PARAMETER_KEYS = Set.of("_class","operation","inputData","expression");
     private static final Set<String> TRIGGER_KEYS = Set.of("_class","type","webhook","schedule","poll","mcp","form");
     private static final Set<String> POSITION_KEYS = Set.of("_class","x","y","displayName","studioDoneWire","studioChainOut");
+    private final MongoClient client;
     private final MongoDatabase db;
     private final MongoConverter converter;
     private final long queryTimeoutMs;
 
-    private MongoDurableGraphResolver(MongoDatabase db, MongoConverter converter, long queryTimeoutMs) {
+    private MongoDurableGraphResolver(MongoClient client, MongoDatabase db, MongoConverter converter, long queryTimeoutMs) {
+        this.client = client;
         this.db = db;
         this.converter = converter;
         this.queryTimeoutMs = queryTimeoutMs;
@@ -63,10 +65,15 @@ final class MongoDurableGraphResolver {
                 .withReadConcern(ReadConcern.MAJORITY);
         try {
             return MongoManualAdmissionAuthorization.versionIndexReady(db, timeout)
-                    ? Optional.of(new MongoDurableGraphResolver(db, converter, timeout)) : Optional.empty();
+                    ? Optional.of(new MongoDurableGraphResolver(client, db, converter, timeout)) : Optional.empty();
         } catch (RuntimeException invalidOrUnavailable) {
             return Optional.empty();
         }
+    }
+
+    /** Internal QA store must not accept a resolver from a different client/database. */
+    boolean isBoundTo(MongoClient client, String database) {
+        return this.client == client && db.getName().equals(database);
     }
 
     /**

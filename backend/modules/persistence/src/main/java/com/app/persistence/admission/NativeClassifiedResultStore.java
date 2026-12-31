@@ -38,6 +38,7 @@ final class NativeClassifiedResultStore {
     static final String STAGED = "NATIVE_CIPHERTEXT_STAGED";
     static final String TERMINAL = "NATIVE_PROOF_COMPLETED";
     private static final String KIND = "NATIVE_HASH_CIPHERTEXT_PROOF_V1";
+    private final MongoClient client;
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
     private final Clock clock;
@@ -45,6 +46,7 @@ final class NativeClassifiedResultStore {
 
     NativeClassifiedResultStore(MongoClient client, String database, Clock clock,
                                 AdmissionTransactionRunner.Limits limits, Duration maximumRetention) {
+        this.client = Objects.requireNonNull(client);
         this.db = client.getDatabase(database).withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.clock = Objects.requireNonNull(clock);
@@ -123,8 +125,8 @@ final class NativeClassifiedResultStore {
      * No recovery from a stored envelope alone or business terminal state.
      */
     boolean complete(Lease lease, Identity identity, NativeHashResult candidate, MongoDurableGraphResolver graph) {
-        if (!matches(lease, identity) || candidate == null || !identity.equals(candidate.identity()) || graph == null)
-            return false;
+        if (!matches(lease, identity) || candidate == null || !identity.equals(candidate.identity()) || graph == null
+                || !graph.isBoundTo(client, db.getName())) return false;
         Document ciphertext = encrypted(candidate);
         if (ciphertext == null) return false;
         return transaction((session, now) -> {

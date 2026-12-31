@@ -280,6 +280,7 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     }
                     var graphB = MongoDurableGraphResolver.openVerified(clientB, name,
                             new MongoTemplate(clientB, name).getConverter(), Duration.ofSeconds(5)).orElseThrow();
+                    assertFalse(checkpointA.complete(lease, identity, result, graphB)); // wrong client resolver
                     var executor = Executors.newFixedThreadPool(2);
                     try {
                         var barrier = new CountDownLatch(2);
