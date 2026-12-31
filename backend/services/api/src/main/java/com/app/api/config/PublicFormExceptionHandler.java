@@ -4,6 +4,7 @@ import com.app.api.controller.PublicFormController;
 import com.app.api.dto.ApiErrorResponse;
 import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.exception.RootAdmissionUnavailableException;
+import com.app.api.exception.PublicFormPayloadTooLargeException;
 import com.app.common.constant.ResponseStatus;
 import com.app.common.exception.AccessDeniedException;
 import com.app.common.exception.ResourceNotFoundException;
@@ -58,6 +59,11 @@ public class PublicFormExceptionHandler {
             MissingServletRequestParameterException.class, IllegalArgumentException.class})
     public ResponseEntity<ApiErrorResponse> malformed() {
         return fixed(HttpStatus.BAD_REQUEST, "BAD_REQUEST", "Unable to confirm the form request.");
+    }
+
+    @ExceptionHandler(PublicFormPayloadTooLargeException.class)
+    public ResponseEntity<ApiErrorResponse> payloadTooLarge() {
+        return fixed(HttpStatus.PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", "Form response is too large.");
     }
 
     @ExceptionHandler(RootAdmissionUnavailableException.class)
