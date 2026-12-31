@@ -93,7 +93,7 @@ public class ConnectorTestService {
         Map<String, Object> body = buildBody(action, inputs);
         HttpEntity<Object> requestEntity = new HttpEntity<>(body, headers);
 
-        log.info("Connector test call: connectorId={}, actionId={}, url={}", connectorId, request.getActionId(), url);
+        log.info("Connector test call started");
 
         long start = System.currentTimeMillis();
         try {
@@ -206,7 +206,7 @@ public class ConnectorTestService {
         // Test calls bypass input scripts because the user is expected
         // to provide pre-evaluated test inputs in the UI dialogue.
         if (action.getInputScript() != null && !action.getInputScript().isBlank()) {
-            log.info("Bypassing input script evaluation for test call (action={})", action.getActionId());
+            log.info("Bypassing input script evaluation for connector test call");
         }
         
         // Default behavior if no script

@@ -234,7 +234,7 @@ public class IntegrationInsightsOperationsService {
         int triggerFailures = 0;
 
         for (WorkflowExecution source : toRetry) {
-            IntegrationInsightsRetryItemResult item = retrySingleExecution(integrationId, source);
+            IntegrationInsightsRetryItemResult item = retrySingleExecution(source);
             results.add(item);
             if (item.isQueued()) {
                 queued++;
@@ -246,8 +246,7 @@ public class IntegrationInsightsOperationsService {
         boolean batchLimitApplied = eligible > batchLimit;
 
         log.info(
-                "Integration insights retry completed: integrationId={}, eligible={}, selected={}, queued={}, triggerFailures={}, batchLimitApplied={}",
-                integrationId,
+                "Integration insights retry completed: eligible={}, selected={}, queued={}, triggerFailures={}, batchLimitApplied={}",
                 eligible,
                 toRetry.size(),
                 queued,
@@ -266,9 +265,7 @@ public class IntegrationInsightsOperationsService {
                 .build();
     }
 
-    private IntegrationInsightsRetryItemResult retrySingleExecution(
-            String integrationId,
-            WorkflowExecution source) {
+    private IntegrationInsightsRetryItemResult retrySingleExecution(WorkflowExecution source) {
         String definitionId = source.getWorkflowDefinitionId();
         ExecutionType executionType = source.getExecutionType() != null
                 ? source.getExecutionType()
@@ -289,12 +286,7 @@ public class IntegrationInsightsOperationsService {
                             executionType,
                             TriggerType.MANUAL);
 
-            log.info(
-                    "Retried failed execution: integrationId={}, sourceExecutionId={}, newExecutionId={}, workflowDefinitionId={}",
-                    integrationId,
-                    source.getId(),
-                    newExecution.getId(),
-                    definitionId);
+            log.info("Integration insights retry queued");
 
             return IntegrationInsightsRetryItemResult.builder()
                     .sourceExecutionId(source.getId())
@@ -303,12 +295,7 @@ public class IntegrationInsightsOperationsService {
                     .queued(true)
                     .build();
         } catch (Exception ex) {
-            log.warn(
-                    "Failed to queue retry for execution: integrationId={}, sourceExecutionId={}, workflowDefinitionId={}, reason={}",
-                    integrationId,
-                    source.getId(),
-                    definitionId,
-                    ex.getMessage());
+            log.warn("Integration insights retry failed");
 
             return IntegrationInsightsRetryItemResult.builder()
                     .sourceExecutionId(source.getId())

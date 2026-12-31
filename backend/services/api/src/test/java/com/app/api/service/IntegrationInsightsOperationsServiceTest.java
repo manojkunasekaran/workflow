@@ -17,6 +17,11 @@ import com.app.persistence.entity.IntegrationEntity;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import org.slf4j.LoggerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -266,6 +271,53 @@ class IntegrationInsightsOperationsServiceTest {
         assertEquals(1, response.getQueuedCount());
         assertEquals(0, response.getTriggerFailureCount());
         assertEquals("exec-new", response.getResults().get(0).getNewExecutionId());
+    }
+
+    @Test
+    void retryBatchLogsOnlyOutcomeCountsWithoutIdentifiersOrExceptionText() {
+        String integrationId = "private-integration\r\nforged-entry";
+        String definitionId = "private-workflow\r\nforged-entry";
+        when(integrationRepository.findByIdAndOrganizationId(integrationId, ORG_ID)).thenReturn(Optional.of(new IntegrationEntity()));
+        WorkflowDefinition def = new WorkflowDefinition();
+        def.setId(definitionId);
+        when(workflowDefinitionRepository.findByIntegrationIdAndOrganizationId(integrationId, ORG_ID)).thenReturn(List.of(def));
+        when(workflowExecutionRepository.countByWorkflowDefinitionIdAndTargetTaskIdIsNullAndStatus(
+                eq(definitionId), eq(WorkflowExecutionStatus.FAILED))).thenReturn(2L);
+        WorkflowExecution sourceA = new WorkflowExecution();
+        sourceA.setId("private-source-a\r\nforged-entry");
+        sourceA.setWorkflowDefinitionId(definitionId);
+        WorkflowExecution sourceB = new WorkflowExecution();
+        sourceB.setId("private-source-b\r\nforged-entry");
+        sourceB.setWorkflowDefinitionId(definitionId);
+        when(workflowExecutionRepository.findByWorkflowDefinitionIdAndTargetTaskIdIsNullAndStatus(
+                eq(definitionId), eq(WorkflowExecutionStatus.FAILED), any(Pageable.class)))
+                .thenReturn(new PageImpl<>(List.of(sourceA, sourceB)));
+        WorkflowExecution queued = new WorkflowExecution();
+        queued.setId("private-queued\r\nforged-entry");
+        when(workflowExecutionService.triggerExecution(eq(definitionId), any(), eq(ExecutionType.ASYNC), any()))
+                .thenReturn(queued).thenThrow(new IllegalStateException("private-error\r\nforged-entry"));
+
+        Logger logger = (Logger) LoggerFactory.getLogger(IntegrationInsightsOperationsService.class);
+        Level previous = logger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.setLevel(Level.INFO);
+        logger.addAppender(appender);
+        try {
+            var response = service.retryFailedExecutions(integrationId, Optional.empty());
+            assertEquals(1, response.getQueuedCount());
+            assertEquals(1, response.getTriggerFailureCount());
+            assertEquals(queued.getId(), response.getResults().get(0).getNewExecutionId());
+            assertEquals(sourceB.getId(), response.getResults().get(1).getSourceExecutionId());
+            assertEquals(List.of("Integration insights retry queued", "Integration insights retry failed",
+                    "Integration insights retry completed: eligible=2, selected=2, queued=1, triggerFailures=1, batchLimitApplied=false"),
+                    appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList());
+            assertTrue(appender.list.stream().allMatch(event -> event.getThrowableProxy() == null));
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
     }
 
     @Test

@@ -12,6 +12,11 @@ import com.app.api.service.auth.CredentialLookup;
 import com.app.common.exception.ValidationException;
 import com.app.persistence.connector.ConnectorRegistry;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import org.slf4j.LoggerFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -120,6 +125,42 @@ class ConnectorTestServiceTest {
         assertThat(result.getResponse()).isEqualTo(Map.of("id", "123", "name", "John"));
         assertThat(result.getDurationMs()).isGreaterThanOrEqualTo(0);
         assertThat(result.getError()).isNull();
+    }
+
+    @Test
+    void testActionLogsFixedMessagesWithoutIdentifiersUrlOrInput() {
+        String connectorId = "private-connector\r\nforged-entry";
+        String actionId = "private-action\r\nforged-entry";
+        request.setActionId(actionId);
+        request.getInputs().put("userId", "private-path-token");
+        action.setActionId(actionId);
+        action.setMethod("POST");
+        action.setInputScript("private-script");
+        when(connectorRegistry.findById(connectorId, "platform-admin-org")).thenReturn(Optional.of(manifest));
+        when(connectorRegistry.findById(connectorId)).thenReturn(Optional.of(manifest));
+        when(credentialLookup.findUsable("cred-1", "platform-admin-org")).thenReturn(Optional.of(credential));
+        when(encryptionService.decryptMap(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(restTemplate.exchange(eq("https://93.184.216.34/users/private-path-token"), eq(HttpMethod.POST),
+                any(HttpEntity.class), eq(String.class))).thenReturn(new ResponseEntity<>("{}", HttpStatus.OK));
+
+        Logger logger = (Logger) LoggerFactory.getLogger(ConnectorTestService.class);
+        Level previous = logger.getLevel();
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.setLevel(Level.INFO);
+        logger.addAppender(appender);
+        try {
+            ConnectorTestResult result = testService.testAction(connectorId, request);
+            assertThat(result.isSuccess()).isTrue();
+            assertThat(result.getStatusCode()).isEqualTo(200);
+            assertThat(appender.list.stream().map(ILoggingEvent::getFormattedMessage).toList())
+                    .containsExactly("Bypassing input script evaluation for connector test call", "Connector test call started");
+            assertThat(appender.list).allMatch(event -> event.getThrowableProxy() == null);
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
+        }
     }
 
     @Test
