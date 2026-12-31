@@ -34,7 +34,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
         await expect(zoomOut).toBeFocused();
         await expect.poll(() => zoomOut.evaluate((el) => {
             const style = getComputedStyle(el);
-            return el.matches(':focus-visible') && style.boxShadow.includes('0px 0px 0px 4px') ? style.boxShadow : '';
+            const ring = style.boxShadow.match(/(rgb\([^)]+\)) 0px 0px 0px 4px/)?.[1];
+            return el.matches(':focus-visible') && ring && ring !== style.backgroundColor ? style.boxShadow : '';
         })).not.toBe('');
         expect(await zoomOut.evaluate(el => getComputedStyle(el).boxShadow)).not.toBe(unfocusedShadow);
         const viewport = page.locator('.react-flow__viewport').first();
