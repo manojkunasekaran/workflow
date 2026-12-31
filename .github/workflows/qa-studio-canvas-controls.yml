@@ -1,0 +1,37 @@
+name: QA studio canvas controls (never merge)
+on:
+  push:
+    branches: [dot/qa-studio-canvas-controls]
+permissions:
+  contents: read
+jobs:
+  canvas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      E2E_LIVE_BACKEND: "0"
+      VITE_API_URL: "/rest"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
+      - run: yarn test:unit:run
+      - run: yarn playwright install --with-deps chromium
+      - run: yarn playwright test --config playwright.canvas.config.ts --reporter=line --trace=retain-on-failure
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: canvas-synthetic-failure
+          path: frontend/test-results/
+          if-no-files-found: warn
+          retention-days: 7
