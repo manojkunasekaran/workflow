@@ -1,6 +1,7 @@
 package com.app.api.config;
 
 import com.app.api.dto.ApiErrorResponse;
+import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.exception.McpInboundException;
 import com.app.api.exception.WebhookInboundException;
 import com.app.common.constant.ResponseStatus;
@@ -10,6 +11,7 @@ import com.app.common.exception.UnauthorizedException;
 import com.app.common.exception.ValidationException;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -53,6 +55,20 @@ public class GlobalExceptionHandler {
         return name != null && PARAMETER_NAME.matcher(name).matches() ? name : null;
     }
 
+
+    @ExceptionHandler(ManualAdmissionUnavailableException.class)
+    public ResponseEntity<ApiErrorResponse> handleManualAdmissionUnavailable(ManualAdmissionUnavailableException ex) {
+        // Fixed, non-resource-specific response; never log request data or driver details.
+        ApiErrorResponse response = ApiErrorResponse.builder()
+                .status(ResponseStatus.FAILURE)
+                .errorCode("MANUAL_ADMISSION_UNAVAILABLE")
+                .error("Service Unavailable")
+                .message("Manual execution admission is unavailable.")
+                .build();
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .cacheControl(CacheControl.noStore())
+                .body(response);
+    }
 
     @ExceptionHandler(ResourceNotFoundException.class)
     public ResponseEntity<ApiErrorResponse> handleResourceNotFound(ResourceNotFoundException ex) {

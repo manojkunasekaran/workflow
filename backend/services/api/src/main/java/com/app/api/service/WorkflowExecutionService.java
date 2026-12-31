@@ -1,6 +1,7 @@
 package com.app.api.service;
 
 import com.app.api.dto.HumanTaskResponse;
+import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.util.PaginationUtils;
 import com.app.common.constant.ExecutionType;
@@ -73,6 +74,24 @@ public class WorkflowExecutionService {
     }
 
     /**
+     * Check before a caller-initiated legacy execution operation does any work.
+     * This is a cutover interlock, not a durable admission implementation.
+     * Missing/unknown-in-code mode cannot select the legacy path.
+     */
+    public void requireLegacyManualIngressAvailable() {
+        if (properties.getExecution().getManualAdmissionMode() != WorkflowApiProperties.ManualAdmissionMode.LEGACY) {
+            throw new ManualAdmissionUnavailableException();
+        }
+    }
+
+    private void guardLegacyManualSource(TriggerType triggeredBy) {
+        // A null source is persisted as MANUAL by createQueuedExecution.
+        if (triggeredBy == null || triggeredBy == TriggerType.MANUAL) {
+            requireLegacyManualIngressAvailable();
+        }
+    }
+
+    /**
      * Trigger a workflow execution.
      * Overload for backward compatibility — defaults triggeredBy to MANUAL.
      */
@@ -98,6 +117,7 @@ public class WorkflowExecutionService {
             ExecutionType executionType,
             TriggerType triggeredBy,
             Integer workflowVersion) {
+        guardLegacyManualSource(triggeredBy);
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
         assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
@@ -146,6 +166,9 @@ public class WorkflowExecutionService {
             ExecutionType executionType,
             TriggerType triggeredBy,
             Integer workflowVersion) {
+        // This overload derives the organization from the current caller.
+        // A supplied trigger label is not a way around the manual interlock.
+        requireLegacyManualIngressAvailable();
         String organizationId = organizationAccess.requireOrganizationId();
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
@@ -168,6 +191,7 @@ public class WorkflowExecutionService {
             Map<String, VariableValue> inputs,
             TriggerType triggeredBy,
             long timeoutSeconds) {
+        requireLegacyManualIngressAvailable();
         return triggerSyncExecutionWithTimeoutForOrganization(
                 definitionId, organizationAccess.requireOrganizationId(), inputs, triggeredBy, timeoutSeconds, null);
     }
@@ -179,6 +203,7 @@ public class WorkflowExecutionService {
             TriggerType triggeredBy,
             long timeoutSeconds,
             Integer workflowVersion) {
+        guardLegacyManualSource(triggeredBy);
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
         assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
@@ -205,6 +230,7 @@ public class WorkflowExecutionService {
     }
 
     public WorkflowExecution triggerTestExecution(String definitionId, String targetTaskId, Map<String, Object> cachedSampleData) {
+        requireLegacyManualIngressAvailable();
         WorkflowExecution execution = new WorkflowExecution();
         execution.setWorkflowId(definitionId);
         execution.setWorkflowDefinitionId(definitionId);
