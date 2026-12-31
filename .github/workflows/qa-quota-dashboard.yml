@@ -25,8 +25,9 @@ jobs:
         run: yarn eslint src/features/settings/components/quota
       - name: All frontend unit tests
         run: yarn test:unit:run
-      - name: Install Chromium
-        run: yarn playwright install --with-deps chromium
+      - name: Install Chromium on standard Ubuntu runner
+        timeout-minutes: 4
+        run: yarn playwright install chromium
       - name: Strict local mocked component browser
         run: yarn playwright test --config=playwright.quota-qa.config.ts
       - name: Verify all six actual browser tests ran, none skipped or retried
