@@ -106,6 +106,9 @@ jobs:
       - name: Strict lint (quota view contract)
         run: yarn eslint src/features/settings/components/quota/quotaUsage.ts src/features/settings/components/quota/__tests__/quotaUsage.test.ts --max-warnings 0
 
+      - name: Strict lint (credential scope)
+        run: yarn eslint src/features/settings/components/CredentialsList.tsx src/features/settings/components/__tests__/CredentialsList.test.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

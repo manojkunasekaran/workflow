@@ -1,4 +1,5 @@
-import { forwardRef, useEffect, useImperativeHandle, useState } from 'react';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import { useAuthStore } from '@/auth/authStore';
 import { credentialApi } from '@/api/credentialApi';
 import { connectorApi, type ConnectorManifest } from '@/api/connectorApi';
 import type { IntegrationCredential } from '@/types/api';
@@ -33,6 +34,20 @@ export interface CredentialsListProps {
 }
 
 export const CredentialsList = forwardRef<CredentialsListHandle, CredentialsListProps>(function CredentialsList(props, ref) {
+    const userId = useAuthStore((state) => state.me?.userId ?? null);
+    const organizationId = useAuthStore((state) => state.me?.activeOrganizationId ?? null);
+    // Scope changes synchronously discard rows, dialog state, and sensitive draft inputs.
+    return <ScopedCredentialsList key={JSON.stringify([userId, organizationId, props.connectorId ?? null])}
+        {...props} userId={userId} organizationId={organizationId} ref={ref} />;
+});
+
+type ScopedCredentialsListProps = CredentialsListProps & {
+    userId: string | null;
+    organizationId: string | null;
+};
+
+const ScopedCredentialsList = forwardRef<CredentialsListHandle, ScopedCredentialsListProps>(function ScopedCredentialsList(props, ref) {
+    const { connectorId, userId, organizationId } = props;
     const [credentials, setCredentials] = useState<IntegrationCredential[]>([]);
     const [connectors, setConnectors] = useState<Record<string, ConnectorManifest>>({});
     const [isLoading, setIsLoading] = useState(true);
@@ -42,69 +57,96 @@ export const CredentialsList = forwardRef<CredentialsListHandle, CredentialsList
     const [searchQuery, setSearchQuery] = useState('');
     const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
 
-    const loadCredentials = async () => {
-        setIsLoading(true);
-        setError(null);
+    const active = useRef(false);
+    const generation = useRef(0);
+    const isCurrentSession = useCallback(() => {
+        const me = useAuthStore.getState().me;
+        return active.current && (me?.userId ?? null) === userId
+            && (me?.activeOrganizationId ?? null) === organizationId;
+    }, [organizationId, userId]);
+
+    useLayoutEffect(() => {
+        active.current = true;
+        return () => {
+            active.current = false;
+            generation.current += 1;
+        };
+    }, []);
+
+    const requestCredentials = useCallback(async () => {
+        if (!isCurrentSession()) return;
+        const request = ++generation.current;
+        const isCurrent = () => isCurrentSession() && generation.current === request;
         try {
             const [credData, connData] = await Promise.all([
-                credentialApi.getAll(props.connectorId),
+                credentialApi.getAll(connectorId),
                 connectorApi.list()
             ]);
-            
-            const connMap = connData.reduce((acc, curr) => {
+            if (!isCurrent()) return;
+            const connMap = connData.reduce<Record<string, ConnectorManifest>>((acc, curr) => {
                 acc[curr.connectorId] = curr;
                 return acc;
-            }, {} as Record<string, ConnectorManifest>);
-            
+            }, {});
             setConnectors(connMap);
             setCredentials(credData);
-        } catch (err) {
-            console.error('Failed to load credentials', err);
+        } catch {
+            if (!isCurrent()) return;
             setCredentials([]);
-            setError("Unable to load credentials right now. Please try again.");
+            setConnectors({});
+            setError('Unable to load credentials right now. Please try again.');
         } finally {
-            setIsLoading(false);
+            if (isCurrent()) setIsLoading(false);
         }
-    };
+    }, [connectorId, isCurrentSession]);
 
     useEffect(() => {
-        loadCredentials();
-    }, [props.connectorId]);
+        void requestCredentials();
+    }, [requestCredentials]);
+
+    const loadCredentials = useCallback(async () => {
+        if (!isCurrentSession()) return;
+        setIsLoading(true);
+        setError(null);
+        await requestCredentials();
+    }, [isCurrentSession, requestCredentials]);
 
     const handleSave = async (cred: IntegrationCredential) => {
+        if (!isCurrentSession()) throw new Error('Credential context changed.');
         if (cred.id) {
             await credentialApi.update(cred.id, cred);
         } else {
             await credentialApi.create(cred);
         }
-        await loadCredentials();
+        if (isCurrentSession()) await loadCredentials();
     };
 
     const handleDelete = async (id?: string) => {
-        if (!id) return;
-        if (!confirm('Are you sure you want to delete this credential?')) return;
+        if (!id || !isCurrentSession()) return;
+        if (!confirm('Are you sure you want to delete this credential?') || !isCurrentSession()) return;
         try {
             await credentialApi.delete(id);
-            await loadCredentials();
-        } catch (error) {
-            console.error('Failed to delete credential', error);
+            if (isCurrentSession()) await loadCredentials();
+        } catch {
+            if (isCurrentSession()) setError('Unable to confirm credential deletion. Refresh before trying again.');
         }
     };
 
     const openEdit = (cred: IntegrationCredential) => {
+        if (!isCurrentSession()) return;
         setSelectedCred(cred);
         setIsDialogOpen(true);
     };
 
-    const openCreate = () => {
+    const openCreate = useCallback(() => {
+        if (!isCurrentSession()) return;
         setSelectedCred(undefined);
         setIsDialogOpen(true);
-    };
+    }, [isCurrentSession]);
 
     useImperativeHandle(ref, () => ({
         refresh: loadCredentials,
         openCreate,
-    }), [loadCredentials]);
+    }), [loadCredentials, openCreate]);
 
     const filteredCredentials = credentials.filter(c => c.name.toLowerCase().includes(searchQuery.toLowerCase()) || c.type.toLowerCase().includes(searchQuery.toLowerCase()));
     const isAppScoped = Boolean(props.connectorId);
@@ -149,7 +191,7 @@ export const CredentialsList = forwardRef<CredentialsListHandle, CredentialsList
                     </div>
                 )}
                     {isLoading ? (
-                        <LoaderState className="py-24" />
+                        <div role="status" aria-label="Loading credentials"><LoaderState className="py-24" /></div>
                     ) : filteredCredentials.length === 0 ? (
                         <EmptyState
                             icon={KeyRound}
@@ -209,10 +251,10 @@ export const CredentialsList = forwardRef<CredentialsListHandle, CredentialsList
                                                 {cred.updatedAt ? new Date(cred.updatedAt).toLocaleString() : 'N/A'}
                                             </TableCell>
                                             <TableCell className="text-right">
-                                                <Button variant="ghost" size="icon" onClick={() => openEdit(cred)}>
+                                                <Button variant="ghost" size="icon" aria-label={`Edit ${cred.name}`} onClick={() => openEdit(cred)}>
                                                     <Edit2 className="h-4 w-4" />
                                                 </Button>
-                                                <Button variant="ghost" size="icon" onClick={() => handleDelete(cred.id)}>
+                                                <Button variant="ghost" size="icon" aria-label={`Delete ${cred.name}`} onClick={() => handleDelete(cred.id)}>
                                                     <Trash2 className="h-4 w-4 text-destructive" />
                                                 </Button>
                                             </TableCell>
