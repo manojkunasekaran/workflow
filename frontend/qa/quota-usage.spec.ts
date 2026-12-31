@@ -5,6 +5,21 @@ const fixtureUrl = '/qa/quota-usage.html';
 const blockedRequests = new WeakMap<Page, string[]>();
 const pageErrors = new WeakMap<Page, string[]>();
 
+function contrast(rgbA: string, rgbB: string): number {
+    function luminance(rgb: string): number {
+        const channels = rgb.match(/\d+(?:\.\d+)?/g)?.slice(0, 3).map(Number) ?? [];
+        if (channels.length !== 3) throw new Error('Expected computed RGB color');
+        const linear = channels.map(value => {
+            const c = value / 255;
+            return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        });
+        return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+    }
+    const a = luminance(rgbA);
+    const b = luminance(rgbB);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
 test.beforeEach(async ({ page }) => {
     const blocked: string[] = [];
     const errors: string[] = [];
@@ -37,8 +52,12 @@ test('actual rendered snapshot has exact separate pools and no editable policy',
     const production = view.getByRole('region', { name: 'Production pool' });
     const daily = production.getByRole('region', { name: 'Daily' });
     await expect(daily.getByText('1,200')).toBeVisible();
-    await expect(daily.getByRole('meter')).toHaveAttribute('aria-valuenow', '100');
-    await expect(daily.getByRole('meter')).toHaveAttribute('aria-valuetext', '1,200 accepted of 1,000 cap; 0 remaining; Above cap');
+    const meter = daily.getByRole('meter', { name: 'Production daily quota utilization' });
+    await expect(meter).toHaveJSProperty('tagName', 'METER');
+    await expect(meter).toHaveJSProperty('value', 100);
+    await expect(meter).toHaveAttribute('aria-valuetext', '1,200 accepted of 1,000 cap; 0 remaining; Above cap');
+    await expect(view.getByRole('meter', { name: 'Test monthly quota utilization' })).toHaveCount(1);
+    await expect(production.getByText('Daily window has no remaining quota.')).toBeVisible();
     await expect(daily.getByText('2026-12-31T18:30:00Z')).toBeVisible();
     await expect(view.getByText('Asia/Kolkata')).toBeVisible();
     await expect(view.getByText('42', { exact: true })).toBeVisible();
@@ -65,6 +84,19 @@ for (const theme of ['light', 'dark']) {
         }));
         expect(overflow.body).toBeLessThanOrEqual(1);
         expect(overflow.dark).toBe(theme === 'dark');
+        const daily = view.getByRole('region', { name: 'Production pool' }).getByRole('region', { name: 'Daily' });
+        const used = daily.getByText('9,007,199,254,740,993', { exact: true });
+        const colors = await used.evaluate(el => {
+            const card = el.closest('section')!;
+            return { text: getComputedStyle(el).color, background: getComputedStyle(card).backgroundColor };
+        });
+        expect(contrast(colors.text, colors.background)).toBeGreaterThanOrEqual(4.5);
+        const meter = daily.getByRole('meter', { name: 'Production daily quota utilization' });
+        await expect(meter).toHaveJSProperty('tagName', 'METER');
+        const meterRect = await meter.boundingBox();
+        expect(meterRect?.height).toBeGreaterThan(0);
+        const refreshBeforeFocus = view.getByRole('button', { name: 'Refresh' });
+        const restingShadow = await refreshBeforeFocus.evaluate(el => getComputedStyle(el).boxShadow);
         const dropdown = page.getByRole('combobox', { name: 'Fixture scenario' });
         await dropdown.focus();
         await page.keyboard.press('Tab');
@@ -77,7 +109,17 @@ for (const theme of ['light', 'dark']) {
         }));
         expect(computed.focus).toBe(true);
         expect(computed.shadow).not.toBe('none');
+        expect(computed.shadow).not.toBe(restingShadow);
         expect(computed.height).toBeGreaterThanOrEqual(44);
+        const ringColors = await refresh.evaluate(el => {
+            const probe = document.createElement('span');
+            probe.style.color = 'hsl(var(--ring))';
+            el.appendChild(probe);
+            const ring = getComputedStyle(probe).color;
+            probe.remove();
+            return { ring, background: getComputedStyle(document.body).backgroundColor };
+        });
+        expect(contrast(ringColors.ring, ringColors.background)).toBeGreaterThanOrEqual(3);
         await page.keyboard.press('Enter');
         await expect(page.getByText('Fixture refresh count: 1')).toBeVisible();
     });
