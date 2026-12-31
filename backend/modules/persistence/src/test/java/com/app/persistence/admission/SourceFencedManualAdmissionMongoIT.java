@@ -340,7 +340,143 @@ class SourceFencedManualAdmissionMongoIT {
         }
     }
 
-    private static Outcome race(ExecutorService pool,SourceGuardCommandObserver observer,Callable<Outcome> read,Runnable write) throws Exception {
+    @Test
+    void guardedDraftNameEditMonotoneEpochAndImmutablePublication() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        int number = Integer.parseInt(port); assertTrue(number > 0 && number <= 65535);
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + number
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
+                + "&connectTimeoutMS=5000&socketTimeoutMS=10000");
+        var observer = new SourceGuardCommandObserver();
+        var settings = MongoClientSettings.builder().applyConnectionString(uri).addCommandListener(observer).build();
+        try (var clientA=MongoClients.create(settings); var clientB=MongoClients.create(uri)) {
+            var hello=clientA.getDatabase("admin").runCommand(new Document("hello",1));
+            assertEquals("wap-qa-rs",hello.getString("setName"));
+            assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
+            String name="wap_qa_draft_metadata_"+UUID.randomUUID().toString().replace("-","");
+            var db=clientA.getDatabase(name);
+            var template=new MongoTemplate(clientA,name);
+            var mapper=new WorkflowVersionSnapshotMapper();
+            String org=new ObjectId().toHexString(), workflow=UUID.randomUUID().toString();
+            var actor=user(SignInMethod.OAUTH,false);
+            var member=membership(actor,org,OrganizationRole.ORGANIZATION_ADMIN);
+            var def=definition(workflow,org,130);
+            def.setDraftVersion(132); def.setName("Synthetic original draft"); def.setHasUnpublishedChanges(false);
+            var verified=new VerifiedActor(actor.getId(),org);
+            var actorScope=ScopedSourceWriteFence.Scope.actor(actor.getId());
+            var orgScope=ScopedSourceWriteFence.Scope.organization(org);
+            byte[] key=new byte[32]; Arrays.fill(key,(byte)83);
+            var pool=Executors.newSingleThreadExecutor();
+            try {
+                template.insert(organization(org)); template.insert(actor); template.insert(member); template.insert(def);
+                var v=template.insert(snapshot(mapper,def,130,WorkflowVersionSnapshotType.PUBLISHED,actor));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).createIndex(memberKeys(),new IndexOptions().unique(true).name(MEMBER_INDEX));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).createIndex(versionKeys(),new IndexOptions().unique(true).name(VERSION_INDEX));
+                var admit=ManualAdmissionStore.openSourceFenced(clientA,name,CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).orElseThrow();
+                admit.createSchemaForVerifiedEmptyFixture();
+                db.getCollection(GUARDS).insertOne(new Document("_id",org).append("state","ACTIVE")
+                        .append("revision",1L).append("zone","UTC").append("daily",3L).append("monthly",3L)
+                        .append("testDaily",0L).append("testMonthly",0L).append("admissionSequence",0L));
+                db.createCollection(ScopedSourceWriteFence.COLLECTION);
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(fixtureRow(actorScope),fixtureRow(orgScope)));
+                db.createCollection(DraftMetadataEditStore.EPOCHS);
+                var a=DraftMetadataEditStore.openVerified(clientA,name,CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).orElseThrow();
+                var b=DraftMetadataEditStore.openVerified(clientB,name,CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).orElseThrow();
+                assertTrue(DraftMetadataEditStore.openVerified(clientA,"non-fixture",CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).isEmpty());
+                String actorRef=actor.getId().toHexString(), epochId=a.epochKey(org,workflow);
+                var epochs=db.getCollection(DraftMetadataEditStore.EPOCHS);
+                var defs=db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
+                var versions=db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
+                var original=defs.find(eq("_id",workflow)).first();
+                var immutable=versions.find(eq("_id",v.getId())).first();
+                var first=new DraftMetadataEditStore.Command(org,actorRef,workflow,132,10L,"First bounded candidate");
+                var second=new DraftMetadataEditStore.Command(org,actorRef,workflow,132,10L,"Winning bounded candidate");
+                assertEquals(DraftMetadataEditStore.Decision.UNAVAILABLE,a.edit(first).decision());
+                var ready=new Document("_id",epochId).append("organizationId",org).append("workflowId",workflow)
+                        .append("protocol",1).append("state","READY").append("draftVersion",132).append("editEpoch",10L);
+                epochs.insertOne(ready);
+                assertEquals(DraftMetadataEditStore.Decision.DENIED,a.edit(new DraftMetadataEditStore.Command("foreign-org",actorRef,workflow,132,10L,"Denied candidate")).decision());
+                assertEquals(DraftMetadataEditStore.Decision.DENIED,a.edit(new DraftMetadataEditStore.Command(org,new ObjectId().toHexString(),workflow,132,10L,"Denied candidate")).decision());
+                assertEquals(DraftMetadataEditStore.Decision.CONFLICT,a.edit(new DraftMetadataEditStore.Command(org,actorRef,workflow,132,9L,"Stale candidate")).decision());
+                assertEquals(DraftMetadataEditStore.Decision.CONFLICT,a.edit(new DraftMetadataEditStore.Command(org,actorRef,workflow,131,10L,"Stale draft candidate")).decision());
+                assertThrows(IllegalArgumentException.class,()->new DraftMetadataEditStore.Command(org,actorRef,workflow,132,10L,"raw\nname"));
+                assertEquals(original,defs.find(eq("_id",workflow)).first());
+                assertEquals(ready,epochs.find(eq("_id",epochId)).first());
+                assertEquals(0L,db.getCollection(JOURNAL).countDocuments());
+                // Two edits hold real snapshot contention. The old snapshot loses the source fence
+                // then retries and sees both draft revision and epoch have advanced.
+                var winner=new AtomicReference<DraftMetadataEditStore.Outcome>();
+                var loser=race(pool,observer,()->a.edit(first),()->winner.set(b.edit(second)));
+                assertEquals(DraftMetadataEditStore.Decision.ACCEPTED,winner.get().decision());
+                assertEquals(133,winner.get().draftVersion()); assertEquals(11L,winner.get().editEpoch());
+                assertEquals(DraftMetadataEditStore.Decision.CONFLICT,loser.decision()); assertNull(loser.draftVersion());
+                assertEquals(DraftMetadataEditStore.Decision.CONFLICT,a.edit(second).decision());
+                var saved=defs.find(eq("_id",workflow)).first();
+                assertEquals("Winning bounded candidate",saved.get("name"));
+                assertEquals(133,saved.getInteger("draftVersion"));
+                assertEquals("PUBLISHED",saved.get("status")); assertEquals(130,saved.getInteger("publishedVersion"));
+                assertEquals(Boolean.TRUE,saved.getBoolean("hasUnpublishedChanges"));
+                assertEquals(immutable,versions.find(eq("_id",v.getId())).first());
+                assertEquals(1L,versions.countDocuments());
+                var savedEpoch=epochs.find(eq("_id",epochId)).first();
+                assertEquals(133,savedEpoch.getInteger("draftVersion")); assertEquals(11L,savedEpoch.getLong("editEpoch"));
+                var savedActor=row(db,actorScope); var savedOrg=row(db,orgScope);
+                assertEquals(1L,savedActor.getLong("serialization")); assertEquals(2L,savedOrg.getLong("authorityRevision"));
+                var event=db.getCollection(JOURNAL).find().first();
+                assertEquals("DRAFT_NAME_EDIT_QA",event.get("action")); assertEquals(org,event.get("partitionScopeId"));
+                assertEquals(1L,db.getCollection(DELIVERY).countDocuments());
+                assertFalse(event.toJson().contains("Winning bounded candidate"));
+                assertFalse(event.toJson().contains("Synthetic original draft"));
+                assertFalse(event.toJson().contains("First bounded candidate"));
+                assertEquals(new Document("previousDraftVersion",132).append("draftVersion",133)
+                        .append("previousEditEpoch",10L).append("editEpoch",11L),event.get("metadata"));
+                // The real staged publication writer must not act on a previously approved draft revision.
+                var pub= DormantPublicationControlStore.openSourceFenced(clientB,name,CLOCK,LIMITS,key,verified,Duration.ofSeconds(5)).orElseThrow();
+                for(String collection:List.of(DormantPublicationControlStore.CONTROLS,DormantPublicationControlStore.AUTHORITIES,
+                        DormantPublicationControlStore.OPERATIONS,DormantPublicationControlStore.RECONCILIATION)) db.createCollection(collection);
+                db.getCollection(DormantPublicationControlStore.CONTROLS).insertOne(new Document("_id",pub.controlKey(org,workflow))
+                        .append("schemaVersion",1).append("organizationId",org).append("workflowId",workflow)
+                        .append("sourceMode","SOURCE_POINTER_QA").append("state","READY").append("revision",1L).append("generation",0L)
+                        .append("desiredState","PUBLISHED").append("desiredVersion",130).append("lastPublishedVersion",130)
+                        .append("expectedSourceStatus","PUBLISHED").append("expectedSourceVersion",130).append("expectedSourceDraftVersion",132)
+                        .append("approvedVersion",null).append("approvedSnapshotId",null).append("appliedBindingState","UNVERIFIED"));
+                db.getCollection(DormantPublicationControlStore.AUTHORITIES).insertOne(new Document("_id",pub.authorityKey(org,workflow,actorRef))
+                        .append("schemaVersion",1).append("organizationId",org).append("workflowId",workflow).append("actorRef",actorRef)
+                        .append("state","ACTIVE").append("revision",1L).append("fence",0L).append("canPublish",true));
+                var stalePublication=new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,1L,0L,
+                        DormantPublicationControlStore.Action.UNPUBLISH,null,"stale-pub");
+                assertEquals(DormantPublicationControlStore.Decision.DENIED,pub.transition(stalePublication).decision());
+                assertEquals(0L,db.getCollection(DormantPublicationControlStore.OPERATIONS).countDocuments());
+                assertEquals(0L,db.getCollection(DormantPublicationControlStore.RECONCILIATION).countDocuments());
+                // Actual last-write failure and unprivileged actor do not advance draft, epoch or source.
+                var next=new DraftMetadataEditStore.Command(org,actorRef,workflow,133,11L,"Rollback candidate");
+                db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document("sinkId","FAIL_QA_VALIDATOR")));
+                assertEquals(DraftMetadataEditStore.Decision.UNAVAILABLE,a.edit(next).decision());
+                db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document()));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).updateOne(eq("_id",member.getId()),set("role","MEMBER"));
+                assertEquals(DraftMetadataEditStore.Decision.DENIED,a.edit(next).decision());
+                assertEquals(saved,defs.find(eq("_id",workflow)).first());
+                assertEquals(savedEpoch,epochs.find(eq("_id",epochId)).first());
+                assertEquals(savedActor,row(db,actorScope)); assertEquals(savedOrg,row(db,orgScope));
+                assertEquals(1L,db.getCollection(JOURNAL).countDocuments()); assertEquals(1L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(0L,db.getCollection(ROOTS).countDocuments());
+                // An actual new manual admission still resolves the old immutable published pin;
+                // draft edit never promotes edited draft or creates new snapshot.
+                var accepted=admit.admit(new Command(org,actorRef,workflow,null,"after-draft-edit"));
+                assertEquals(ACCEPTED,accepted.decision()); assertEquals(130,accepted.version());
+                assertEquals(immutable,versions.find(eq("_id",v.getId())).first());
+                assertEquals(1,observer.writeConflicts.get());
+                System.out.println("PASS: actual scoped mapped draft metadata edit, forced server WriteConflict one winner, monotone version+epoch, stale/replay/admin denial, atomic last-write rollback, no draft content audit, immutable published admission pin retained");
+            } finally {
+                pool.shutdownNow(); assertTrue(pool.awaitTermination(5,TimeUnit.SECONDS)); db.drop();
+            }
+        }
+    }
+
+    private static <T> T race(ExecutorService pool,SourceGuardCommandObserver observer,Callable<T> read,Runnable write) throws Exception {
         var pause=new Pause();
         assertTrue(observer.next.compareAndSet(null,pause));
         int before=observer.writeConflicts.get();
