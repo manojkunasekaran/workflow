@@ -2,6 +2,7 @@ package com.app.api.job;
 
 import com.app.api.oauth.OAuthClientCredentials;
 import com.app.api.oauth.OAuthHttpForm;
+import com.app.api.oauth.OAuthRefreshDiagnostics;
 import com.app.api.service.ConnectorOAuthPlatformService;
 import com.app.common.connector.ConnectorManifest;
 import com.app.common.connector.OAuth2Config;
@@ -70,8 +71,7 @@ public class OAuthTokenRefreshJob {
             try {
                 refreshCredential(credential);
             } catch (org.springframework.web.client.HttpClientErrorException e) {
-                log.error("Failed to refresh OAuth2 token for credential '{}' (connector: {}): HTTP {}",
-                        credential.getId(), credential.getConnectorId(), e.getStatusCode());
+                log.error("Scheduled OAuth token refresh failed: {}", OAuthRefreshDiagnostics.describe(e));
                 if (e.getStatusCode().is4xxClientError()) {
                     credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.REVOKED);
                 } else {
@@ -79,8 +79,7 @@ public class OAuthTokenRefreshJob {
                 }
                 credentialRepository.save(credential);
             } catch (Exception e) {
-                log.error("Failed to refresh OAuth2 token for credential '{}' (connector: {}): {}",
-                        credential.getId(), credential.getConnectorId(), e.getMessage(), e);
+                log.error("Scheduled OAuth token refresh failed: {}", OAuthRefreshDiagnostics.describe(e));
                 credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.EXPIRED);
                 credentialRepository.save(credential);
             }
@@ -95,7 +94,7 @@ public class OAuthTokenRefreshJob {
         Map<String, String> plainCreds = encryptionService.decryptMap(encrypted);
 
         if (!plainCreds.containsKey("refresh_token")) {
-            log.debug("Credential '{}' has no refresh_token, skipping refresh.", credential.getId());
+            log.debug("OAuth token refresh skipped: NO_REFRESH_TOKEN");
             credential.setTokenExpiresAt(null);
             credentialRepository.save(credential);
             return;
@@ -107,10 +106,7 @@ public class OAuthTokenRefreshJob {
             manifestOpt = connectorRegistry.findById(credential.getConnectorId());
         }
         if (manifestOpt.isEmpty() || manifestOpt.get().getOauth2Config() == null) {
-            log.warn(
-                    "No OAuth2 manifest found for connector '{}', cannot refresh credential '{}'.",
-                    credential.getConnectorId(),
-                    credential.getId());
+            log.warn("OAuth token refresh skipped: NO_OAUTH_MANIFEST");
             return;
         }
 
@@ -136,10 +132,7 @@ public class OAuthTokenRefreshJob {
         Map<String, Object> tokenResponse = response.getBody();
 
         if (tokenResponse == null || !tokenResponse.containsKey("access_token")) {
-            log.error(
-                    "Token refresh for credential '{}' returned invalid response: {}",
-                    credential.getId(),
-                    tokenResponse);
+            log.error("Scheduled OAuth token refresh failed: NO_ACCESS_TOKEN");
             credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.EXPIRED);
             credentialRepository.save(credential);
             return;
@@ -154,9 +147,6 @@ public class OAuthTokenRefreshJob {
         }
 
         credentialRepository.save(credential);
-        log.info(
-                "Successfully refreshed OAuth2 token for credential '{}' (connector: {}).",
-                credential.getId(),
-                credential.getConnectorId());
+        log.info("Scheduled OAuth token refresh succeeded");
     }
 }
