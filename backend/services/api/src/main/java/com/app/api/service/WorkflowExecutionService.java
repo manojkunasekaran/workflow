@@ -1,6 +1,7 @@
 package com.app.api.service;
 
 import com.app.api.dto.HumanTaskResponse;
+import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.util.PaginationUtils;
 import com.app.common.constant.ExecutionType;
@@ -73,6 +74,24 @@ public class WorkflowExecutionService {
     }
 
     /**
+     * Check before a caller-initiated legacy execution operation does any work.
+     * This is a cutover interlock, not a durable admission implementation.
+     * Missing/unknown-in-code mode cannot select the legacy path.
+     */
+    public void requireLegacyManualIngressAvailable() {
+        if (properties.getExecution().getManualAdmissionMode() != WorkflowApiProperties.ManualAdmissionMode.LEGACY) {
+            throw new ManualAdmissionUnavailableException();
+        }
+    }
+
+    private void guardLegacyManualSource(TriggerType triggeredBy) {
+        // A null source is persisted as MANUAL by createQueuedExecution.
+        if (triggeredBy == null || triggeredBy == TriggerType.MANUAL) {
+            requireLegacyManualIngressAvailable();
+        }
+    }
+
+    /**
      * Trigger a workflow execution.
      * Overload for backward compatibility — defaults triggeredBy to MANUAL.
      */
@@ -98,6 +117,7 @@ public class WorkflowExecutionService {
             ExecutionType executionType,
             TriggerType triggeredBy,
             Integer workflowVersion) {
+        guardLegacyManualSource(triggeredBy);
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
         assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
@@ -112,21 +132,15 @@ public class WorkflowExecutionService {
         WorkflowExecution execution = executionRepository.findById(executionId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
 
-        WorkflowTaskExecution taskExecution = taskExecutionRepository.findById(taskExecutionId)
-                .orElseThrow(() -> new ResourceNotFoundException("WorkflowTaskExecution", taskExecutionId));
+        organizationAccess.assertSameOrganization(execution.getOrganizationId());
+        assertPaused(execution);
+        WorkflowTaskExecution taskExecution = requireCurrentTask(execution, executionId, taskExecutionId);
 
         if (!"FORM".equals(taskExecution.getTaskType())) {
             throw new ValidationException("Task is not a FORM");
         }
         if (!TaskExecutionStatus.COMPLETED.equals(taskExecution.getStatus())) {
             throw new ValidationException("Form step has not been submitted");
-        }
-        if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
-            throw new ValidationException(
-                    "Execution is not PAUSED, current: " + execution.getStatus());
-        }
-        if (!taskExecution.getTaskDefinitionId().equals(execution.getCurrentTaskId())) {
-            throw new ValidationException("Task does not match the execution's current task");
         }
 
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
@@ -152,6 +166,9 @@ public class WorkflowExecutionService {
             ExecutionType executionType,
             TriggerType triggeredBy,
             Integer workflowVersion) {
+        // This overload derives the organization from the current caller.
+        // A supplied trigger label is not a way around the manual interlock.
+        requireLegacyManualIngressAvailable();
         String organizationId = organizationAccess.requireOrganizationId();
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
@@ -174,6 +191,7 @@ public class WorkflowExecutionService {
             Map<String, VariableValue> inputs,
             TriggerType triggeredBy,
             long timeoutSeconds) {
+        requireLegacyManualIngressAvailable();
         return triggerSyncExecutionWithTimeoutForOrganization(
                 definitionId, organizationAccess.requireOrganizationId(), inputs, triggeredBy, timeoutSeconds, null);
     }
@@ -185,6 +203,7 @@ public class WorkflowExecutionService {
             TriggerType triggeredBy,
             long timeoutSeconds,
             Integer workflowVersion) {
+        guardLegacyManualSource(triggeredBy);
         var definition = definitionRepository.findByIdAndOrganizationId(definitionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", definitionId));
         assertVersionExistsIfPinned(organizationId, definitionId, workflowVersion);
@@ -211,6 +230,7 @@ public class WorkflowExecutionService {
     }
 
     public WorkflowExecution triggerTestExecution(String definitionId, String targetTaskId, Map<String, Object> cachedSampleData) {
+        requireLegacyManualIngressAvailable();
         WorkflowExecution execution = new WorkflowExecution();
         execution.setWorkflowId(definitionId);
         execution.setWorkflowDefinitionId(definitionId);
@@ -267,16 +287,12 @@ public class WorkflowExecutionService {
     }
 
     public WorkflowExecution getExecutionById(String id) {
-        WorkflowExecution execution = executionRepository.findById(id)
+        return executionRepository.findByIdAndOrganizationId(id, organizationAccess.requireOrganizationId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", id));
-        organizationAccess.assertSameOrganization(execution.getOrganizationId());
-        return execution;
     }
 
     public List<WorkflowTaskExecution> getTaskExecutions(String id) {
-        WorkflowExecution execution = executionRepository.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", id));
-        organizationAccess.assertSameOrganization(execution.getOrganizationId());
+        getExecutionById(id);
         return taskExecutionRepository.findAllByWorkflowExecutionId(id);
     }
 
@@ -285,6 +301,11 @@ public class WorkflowExecutionService {
         WorkflowExecution execution = executionRepository.findById(executionId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
         organizationAccess.assertSameOrganization(execution.getOrganizationId());
+
+        // Validate the root and current task before recording even a non-terminal
+        // response. The response service independently checks ownership/type/status.
+        assertPaused(execution);
+        requireCurrentTask(execution, executionId, taskExecutionId);
 
         WorkflowTaskExecution taskExecution = humanTaskResponseService.recordResponse(
                 executionId,
@@ -297,13 +318,9 @@ public class WorkflowExecutionService {
             return taskExecution;
         }
 
-        if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
-            throw new ValidationException(
-                    "Execution is not PAUSED, current: " + execution.getStatus());
-        }
-        if (!taskExecution.getTaskDefinitionId().equals(execution.getCurrentTaskId())) {
-            throw new ValidationException("Task does not match the execution's current task");
-        }
+        // The legacy response write and root transition remain separate; a
+        // generation-aware transactional continuation is needed for concurrent resumes.
+        assertCurrentTask(execution, executionId, taskExecutionId, taskExecution);
 
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setEndTime(null);
@@ -317,5 +334,32 @@ public class WorkflowExecutionService {
         return taskExecutionRepository.findById(taskExecutionId)
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "WorkflowTaskExecution", taskExecutionId));
+    }
+
+    private static void assertPaused(WorkflowExecution execution) {
+        if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
+            throw new ValidationException(
+                    "Execution is not PAUSED, current: " + execution.getStatus());
+        }
+    }
+
+    private WorkflowTaskExecution requireCurrentTask(
+            WorkflowExecution execution, String executionId, String taskExecutionId) {
+        WorkflowTaskExecution taskExecution = taskExecutionRepository.findById(taskExecutionId)
+                .orElseThrow(() -> new ResourceNotFoundException("WorkflowTaskExecution", taskExecutionId));
+        assertCurrentTask(execution, executionId, taskExecutionId, taskExecution);
+        return taskExecution;
+    }
+
+    private static void assertCurrentTask(WorkflowExecution execution, String executionId,
+                                          String taskExecutionId, WorkflowTaskExecution taskExecution) {
+        if (!executionId.equals(taskExecution.getWorkflowExecutionId())) {
+            // Hide a task belonging to any other root, including another organization.
+            throw new ResourceNotFoundException("WorkflowTaskExecution", taskExecutionId);
+        }
+        if (execution.getCurrentTaskId() == null
+                || !execution.getCurrentTaskId().equals(taskExecution.getTaskDefinitionId())) {
+            throw new ValidationException("Task does not match the execution's current task");
+        }
     }
 }

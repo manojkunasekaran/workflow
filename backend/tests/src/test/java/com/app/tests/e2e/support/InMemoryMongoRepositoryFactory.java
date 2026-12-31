@@ -1,6 +1,8 @@
 package com.app.tests.e2e.support;
 
 import com.app.common.entity.WorkflowAuditLog;
+import com.app.common.entity.WorkflowExecution;
+import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowAuditAction;
 import com.app.persistence.repository.WorkflowAuditLogRepositoryCustom;
@@ -187,6 +189,25 @@ public class InMemoryMongoRepositoryFactory {
                         (Instant) args[4],
                         (Instant) args[5],
                         (Pageable) args[6]);
+            }
+
+            // Mirror the explicit conditional MongoDB update used by engine claims.
+            if ("claimRunning".equals(name) && entityClass == WorkflowExecution.class) {
+                synchronized (store) {
+                    WorkflowExecutionStatus expected = (WorkflowExecutionStatus) args[1];
+                    WorkflowExecution execution = (WorkflowExecution) store.get(args[0]);
+                    if (execution == null || expected == null || execution.getStatus() != expected
+                            || !Set.of(WorkflowExecutionStatus.PENDING, WorkflowExecutionStatus.QUEUED,
+                                    WorkflowExecutionStatus.PAUSED).contains(expected)) {
+                        return 0L;
+                    }
+                    WorkflowExecution updated = (WorkflowExecution) deepCopy(execution);
+                    updated.setStatus(WorkflowExecutionStatus.RUNNING);
+                    updated.setEndTime(null);
+                    updated.setUpdatedAt(Instant.now());
+                    store.put(args[0], updated);
+                    return 1L;
+                }
             }
 
             // Standard CrudRepository / ListCrudRepository / PagingAndSortingRepository / MongoRepository methods

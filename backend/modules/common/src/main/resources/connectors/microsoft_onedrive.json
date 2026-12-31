@@ -362,7 +362,7 @@
                 {
                     "key": "type",
                     "label": "Link Type",
-                    "type": false,
+                    "type": "STRING",
                     "required": false,
                     "supportsExpression": true,
                     "defaultValue": "view"
@@ -370,7 +370,7 @@
                 {
                     "key": "scope",
                     "label": "Scope",
-                    "type": false,
+                    "type": "STRING",
                     "required": false,
                     "supportsExpression": true,
                     "defaultValue": "anonymous"

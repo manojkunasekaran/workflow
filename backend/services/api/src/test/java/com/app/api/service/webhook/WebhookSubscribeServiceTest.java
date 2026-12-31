@@ -1,6 +1,7 @@
 package com.app.api.service.webhook;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.service.poll.PollHttpExecutor;
 import com.app.api.service.poll.PollHttpResult;
 import com.app.common.constant.TriggerRegistrationStatus;
@@ -39,6 +40,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
@@ -278,6 +280,37 @@ class WebhookSubscribeServiceTest {
 
         org.junit.jupiter.api.Assertions.assertThrows(ValidationException.class, () -> service.getSubscribeLogs(
                 "def-1", PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "$where"))));
+    }
+
+    @Test
+    void failedSubscribeWritesOnlyClassifiedDiagnosticToRegistrationAndLifecycleLog() {
+        WorkflowDefinition definition = subscribeDefinition();
+        TriggerRegistration registration = registration("reg-failure", null, null);
+        PollHttpExecutor actual = new PollHttpExecutor(
+                org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
+                new ObjectMapper(), new WorkflowSecurityProperties());
+        // Synthetic malformed URI is denied by the outbound guard before any network access.
+        PollHttpResult failed = actual.execute(PollHttpConfig.builder()
+                .url("http://127.0.0.1:1/{synthetic-callback-secret}").method("GET").build(), "org-1");
+        assertFalse(failed.isSuccess());
+        assertEquals("Outbound destination is not allowed", failed.getError());
+
+        when(webhookUrlBuilder.buildCallbackUrl(any()))
+                .thenReturn(Optional.of("https://api.example.com/rest/webhook-events/synthetic-callback-secret"));
+        when(httpExecutor.execute(any(), any())).thenReturn(failed);
+        when(registrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(webhookLogRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.onSync(definition, registration);
+
+        assertNull(registration.getExternalSubscriptionId());
+        assertEquals("Outbound destination is not allowed", registration.getLastErrorMessage());
+        ArgumentCaptor<TriggerWebhookLog> logCaptor = ArgumentCaptor.forClass(TriggerWebhookLog.class);
+        verify(webhookLogRepository).save(logCaptor.capture());
+        TriggerWebhookLog log = logCaptor.getValue();
+        assertFalse(log.isSuccess());
+        assertEquals(TriggerWebhookEventType.SUBSCRIBE, log.getEventType());
+        assertEquals("Outbound destination is not allowed", log.getError());
     }
 
     private WorkflowDefinition subscribeDefinition() {

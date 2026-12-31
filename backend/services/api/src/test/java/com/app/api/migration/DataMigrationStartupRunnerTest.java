@@ -2,7 +2,9 @@ package com.app.api.migration;
 
 import com.app.api.service.TriggerActivationService;
 import com.app.api.service.form.FormRegistrationService;
+import com.app.common.constant.CollectionNames;
 import com.app.common.entity.Organization;
+import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowStatus;
@@ -10,6 +12,8 @@ import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.common.model.trigger.TriggerConfig;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookConfig;
+import com.app.persistence.config.PersistenceIndexConfiguration;
+import com.app.persistence.config.properties.WorkflowPersistenceProperties;
 import com.app.persistence.repository.AuthSessionRepository;
 import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.FormRegistrationRepository;
@@ -30,18 +34,35 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
+import org.mockito.InOrder;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.index.IndexDefinition;
+import org.springframework.data.mongodb.core.index.IndexField;
+import org.springframework.data.mongodb.core.index.IndexInfo;
+import org.springframework.data.mongodb.core.index.IndexOperations;
 
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -63,6 +84,9 @@ class DataMigrationStartupRunnerTest {
     @Mock private ConnectorManifestRepository connectorManifestRepository;
     @Mock private AuthSessionRepository authSessionRepository;
     @Mock private OAuthStateRepository oauthStateRepository;
+    @Mock private MongoTemplate mongoTemplate;
+    @Mock private IndexOperations versionIndexOps;
+    @Mock private IndexOperations secondaryIndexOps;
 
     private DataMigrationStartupRunner runner;
 
@@ -129,9 +153,15 @@ class DataMigrationStartupRunnerTest {
         when(workflowDefinitionRepository.findAll())
                 .thenReturn(List.of(activeLegacy, inactiveLegacy, ephemeralDraft));
         when(workflowDefinitionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
-        when(workflowVersionRepository.existsByOrganizationIdAndWorkflowDefinitionId("platform-admin-org", "wf-legacy-active"))
-                .thenReturn(false);
-        when(workflowVersionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        AtomicReference<WorkflowVersion> persistedVersion = new AtomicReference<>();
+        when(workflowVersionRepository.insert(any(WorkflowVersion.class))).thenAnswer(inv -> {
+            WorkflowVersion snapshot = inv.getArgument(0);
+            persistedVersion.set(snapshot);
+            return snapshot;
+        });
+        when(workflowVersionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                "platform-admin-org", "wf-legacy-active", 1))
+                .thenAnswer(inv -> Optional.ofNullable(persistedVersion.get()));
         when(triggerRegistrationRepository.findByWorkflowDefinitionId("wf-legacy-active"))
                 .thenReturn(Optional.empty());
 
@@ -149,16 +179,300 @@ class DataMigrationStartupRunnerTest {
         assertThat(inactiveLegacy.isHasUnpublishedChanges()).isTrue();
 
         ArgumentCaptor<WorkflowVersion> verCaptor = ArgumentCaptor.forClass(WorkflowVersion.class);
-        verify(workflowVersionRepository, times(1)).save(verCaptor.capture());
+        verify(workflowVersionRepository, times(1)).insert(verCaptor.capture());
         assertThat(verCaptor.getValue().getVersion()).isEqualTo(1);
         assertThat(verCaptor.getValue().getSnapshotType()).isEqualTo(WorkflowVersionSnapshotType.PUBLISHED);
         verify(triggerActivationService, times(1)).sync(any());
+        InOrder writes = inOrder(workflowVersionRepository, triggerActivationService, workflowDefinitionRepository);
+        writes.verify(workflowVersionRepository).insert(any(WorkflowVersion.class));
+        writes.verify(triggerActivationService).sync(any());
+        writes.verify(workflowDefinitionRepository).save(activeLegacy);
 
-        // Second migration pass must be completely idempotent (status != null skipped)
+        // Second migration pass validates the immutable pointer without additional writes.
         runner.runMigrations();
 
-        verify(workflowVersionRepository, times(1)).save(any());
+        verify(workflowVersionRepository, times(1)).insert(any(WorkflowVersion.class));
         verify(triggerActivationService, times(1)).sync(any());
         verify(workflowDefinitionRepository, never()).save(ephemeralDraft);
+    }
+
+    @Test
+    void snapshotInsertFailureLeavesLegacyUnpublishedAndRetrySucceeds() {
+        WorkflowDefinition legacy = activeLegacy("wf-insert-failure");
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.insert(any(WorkflowVersion.class)))
+                .thenThrow(new IllegalStateException("snapshot insert failed"))
+                .thenAnswer(inv -> inv.getArgument(0));
+        when(workflowDefinitionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("snapshot insert failed");
+
+        assertThat(legacy.getStatus()).isNull();
+        assertThat(legacy.getPublishedVersion()).isNull();
+        verify(workflowDefinitionRepository, never()).save(any());
+        verify(triggerActivationService, never()).sync(any());
+
+        runner.runMigrations();
+
+        assertThat(legacy.getStatus()).isEqualTo(WorkflowStatus.PUBLISHED);
+        assertThat(legacy.getPublishedVersion()).isEqualTo(1);
+
+        verify(workflowVersionRepository, times(2)).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository).save(legacy);
+        verify(triggerActivationService).sync(any());
+    }
+
+    @Test
+    void publicationPointerWriteFailureResumesOriginalSnapshotWithoutDuplicatingHistory() {
+        WorkflowDefinition legacy = activeLegacy("wf-pointer-failure");
+        AtomicReference<WorkflowVersion> persistedVersion = new AtomicReference<>();
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.findTopByOrganizationIdAndWorkflowDefinitionIdOrderByVersionDesc(
+                "platform-admin-org", legacy.getId()))
+                .thenAnswer(inv -> Optional.ofNullable(persistedVersion.get()));
+        when(workflowVersionRepository.insert(any(WorkflowVersion.class))).thenAnswer(inv -> {
+            WorkflowVersion snapshot = inv.getArgument(0);
+            persistedVersion.set(snapshot);
+            return snapshot;
+        });
+        when(triggerRegistrationRepository.findByWorkflowDefinitionId(legacy.getId()))
+                .thenReturn(Optional.empty(), Optional.of(TriggerRegistration.builder().build()));
+        when(workflowDefinitionRepository.save(legacy))
+                .thenAnswer(inv -> {
+                    // The attempted write fails: next findAll returns the stored legacy state.
+                    legacy.setStatus(null);
+                    legacy.setPublishedVersion(null);
+                    legacy.setDraftVersion(null);
+                    throw new IllegalStateException("definition write failed");
+                })
+                .thenAnswer(inv -> inv.getArgument(0));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("definition write failed");
+        assertThat(legacy.getPublishedVersion()).isNull();
+        String snapshotId = persistedVersion.get().getId();
+
+        runner.runMigrations();
+
+        assertThat(legacy.getStatus()).isEqualTo(WorkflowStatus.PUBLISHED);
+        assertThat(legacy.getPublishedVersion()).isEqualTo(1);
+        assertThat(persistedVersion.get().getId()).isEqualTo(snapshotId);
+        verify(workflowVersionRepository, times(1)).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository, times(2)).save(legacy);
+        verify(triggerActivationService, times(1)).sync(any());
+    }
+
+    @Test
+    void triggerRegistrationFailureResumesSnapshotAndRetriesRegistrationBeforePublication() {
+        WorkflowDefinition legacy = activeLegacy("wf-trigger-failure");
+        WorkflowVersion existing = migratedSnapshot(legacy);
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.findTopByOrganizationIdAndWorkflowDefinitionIdOrderByVersionDesc(
+                "platform-admin-org", legacy.getId())).thenReturn(Optional.of(existing));
+        doThrow(new IllegalStateException("trigger registration failed"))
+                .doNothing().when(triggerActivationService).sync(any());
+        when(workflowDefinitionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("trigger registration failed");
+        assertThat(legacy.getStatus()).isNull();
+        assertThat(legacy.getPublishedVersion()).isNull();
+        verify(workflowDefinitionRepository, never()).save(any());
+
+        runner.runMigrations();
+
+        assertThat(legacy.getStatus()).isEqualTo(WorkflowStatus.PUBLISHED);
+        assertThat(legacy.getPublishedVersion()).isEqualTo(1);
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
+        verify(triggerActivationService, times(2)).sync(any());
+    }
+
+    @Test
+    void existingPublishedVersionWithMissingSnapshotFailsClosedWithoutInventingHistory() {
+        WorkflowDefinition legacy = activeLegacy("wf-missing-snapshot");
+        legacy.setStatus(WorkflowStatus.PUBLISHED);
+        legacy.setPublishedVersion(1);
+        legacy.setDraftVersion(1);
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Published snapshot is absent or invalid");
+
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository, never()).save(any());
+        verify(triggerActivationService, never()).sync(any());
+    }
+
+    @Test
+    void nonPublishedSnapshotCannotSatisfyPublishedPointer() {
+        WorkflowDefinition workflow = activeLegacy("wf-invalid-snapshot-type");
+        workflow.setStatus(WorkflowStatus.PUBLISHED);
+        workflow.setPublishedVersion(1);
+        WorkflowVersion wrongType = migratedSnapshot(workflow);
+        wrongType.setSnapshotType(WorkflowVersionSnapshotType.PRE_RESTORE_BACKUP);
+
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(workflow));
+        when(workflowVersionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                "platform-admin-org", workflow.getId(), 1)).thenReturn(Optional.of(wrongType));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Published snapshot is absent or invalid");
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository, never()).save(any());
+    }
+
+    @Test
+    void validExistingPublishedVersionAndDraftArePreserved() {
+        WorkflowDefinition published = activeLegacy("wf-current-version");
+        published.setStatus(WorkflowStatus.PUBLISHED);
+        published.setPublishedVersion(3);
+        published.setDraftVersion(7);
+        published.setHasUnpublishedChanges(true);
+        WorkflowVersion version = WorkflowVersion.builder()
+                .id("snapshot-v3")
+                .organizationId("platform-admin-org")
+                .workflowDefinitionId(published.getId())
+                .version(3)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .name("Original published name")
+                .build();
+
+        WorkflowDefinition draft = activeLegacy("wf-current-draft");
+        draft.setStatus(WorkflowStatus.DRAFT);
+        draft.setDraftVersion(4);
+
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(published, draft));
+        when(workflowVersionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                "platform-admin-org", published.getId(), 3)).thenReturn(Optional.of(version));
+
+        runner.runMigrations();
+
+        assertThat(published.getDraftVersion()).isEqualTo(7);
+        assertThat(published.getPublishedVersion()).isEqualTo(3);
+        assertThat(published.isHasUnpublishedChanges()).isTrue();
+        assertThat(published.getName()).isEqualTo("Legacy webhook");
+        assertThat(draft.getStatus()).isEqualTo(WorkflowStatus.DRAFT);
+        assertThat(draft.getDraftVersion()).isEqualTo(4);
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository, never()).save(any());
+        verify(triggerActivationService, never()).sync(any());
+    }
+
+    @Test
+    void unknownVersionHistoryMustNotBeRepublishedOrOverwritten() {
+        WorkflowDefinition legacy = activeLegacy("wf-unknown-history");
+        WorkflowVersion existing = migratedSnapshot(legacy);
+        existing.setPublishedBy("user-id");
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.findTopByOrganizationIdAndWorkflowDefinitionIdOrderByVersionDesc(
+                "platform-admin-org", legacy.getId())).thenReturn(Optional.of(existing));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("unexpected version history");
+
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository, never()).save(any());
+        verify(triggerActivationService, never()).sync(any());
+    }
+
+    @Test
+    void modifiedLegacyDraftCannotBeSilentlyRepublishedOverMigrationSnapshot() {
+        WorkflowDefinition legacy = activeLegacy("wf-changed-legacy");
+        WorkflowVersion existing = migratedSnapshot(legacy);
+        legacy.setName("Changed since snapshot");
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.findTopByOrganizationIdAndWorkflowDefinitionIdOrderByVersionDesc(
+                "platform-admin-org", legacy.getId())).thenReturn(Optional.of(existing));
+
+        assertThatThrownBy(runner::runMigrations)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Legacy definition changed since the migration snapshot");
+
+        assertThat(legacy.getStatus()).isNull();
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
+        verify(workflowDefinitionRepository, never()).save(any());
+        verify(triggerActivationService, never()).sync(any());
+    }
+
+    @Test
+    void applicationReadyCreatesAndVerifiesRequiredIndexBeforeMigrationInserts() {
+        WorkflowDefinition legacy = activeLegacy("wf-index-order");
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(legacy));
+        when(workflowVersionRepository.insert(any(WorkflowVersion.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(workflowDefinitionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_AUDIT_LOGS)).thenReturn(secondaryIndexOps);
+        when(mongoTemplate.indexOps(CollectionNames.TRIGGER_MCP_LOGS)).thenReturn(secondaryIndexOps);
+        when(versionIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("organizationId", Sort.Direction.ASC),
+                IndexField.create("workflowDefinitionId", Sort.Direction.ASC),
+                IndexField.create("version", Sort.Direction.ASC)),
+                "org_workflow_version_unique", true, false, null)));
+
+        try (AnnotationConfigApplicationContext context = startupListenerContext()) {
+            publishReady(context);
+        }
+
+        InOrder order = inOrder(versionIndexOps, workflowVersionRepository);
+        order.verify(versionIndexOps).ensureIndex(any(IndexDefinition.class));
+        order.verify(versionIndexOps).getIndexInfo();
+        order.verify(workflowVersionRepository).insert(any(WorkflowVersion.class));
+        assertThat(legacy.getStatus()).isEqualTo(WorkflowStatus.PUBLISHED);
+    }
+
+    @Test
+    void applicationReadyIndexConflictPreventsMigration() {
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
+        when(versionIndexOps.ensureIndex(any(IndexDefinition.class)))
+                .thenThrow(new IllegalStateException("Required index conflict"));
+
+        try (AnnotationConfigApplicationContext context = startupListenerContext()) {
+            assertThatThrownBy(() -> publishReady(context))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Required index conflict");
+        }
+
+        verifyNoInteractions(workflowDefinitionRepository, workflowVersionRepository);
+    }
+
+    private AnnotationConfigApplicationContext startupListenerContext() {
+        AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext();
+        context.registerBean(MongoTemplate.class, () -> mongoTemplate);
+        context.register(WorkflowPersistenceProperties.class, PersistenceIndexConfiguration.class);
+        context.registerBean(DataMigrationStartupRunner.class, () -> runner);
+        context.refresh();
+        return context;
+    }
+
+    private void publishReady(AnnotationConfigApplicationContext context) {
+        context.publishEvent(new ApplicationReadyEvent(new SpringApplication(DataMigrationStartupRunner.class),
+                new String[0], context, Duration.ZERO));
+    }
+
+    private WorkflowDefinition activeLegacy(String id) {
+        return WorkflowDefinition.builder()
+                .id(id)
+                .organizationId("platform-admin-org")
+                .name("Legacy webhook")
+                .trigger(TriggerConfig.builder()
+                        .type(TriggerType.WEBHOOK)
+                        .webhook(WebhookConfig.builder().active(true).build())
+                        .build())
+                .build();
+    }
+
+    private WorkflowVersion migratedSnapshot(WorkflowDefinition definition) {
+        WorkflowVersion snapshot = new WorkflowVersionSnapshotMapper().toSnapshot(
+                definition, 1, WorkflowVersionSnapshotType.PUBLISHED,
+                null, null, "Migrated legacy workflow", null);
+        snapshot.setId("migration-snapshot");
+        return snapshot;
     }
 }

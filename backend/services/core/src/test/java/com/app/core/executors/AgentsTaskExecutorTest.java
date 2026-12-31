@@ -42,6 +42,9 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -97,6 +100,172 @@ class AgentsTaskExecutorTest {
         assertThatThrownBy(() -> executor.execute(task, new WorkflowExecution(), context()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid parameters");
+    }
+
+    @Test
+    void providerHttpClientNeverFollowsRedirects() throws Exception {
+        var field = AgentsTaskExecutor.class.getDeclaredField("httpClient");
+        field.setAccessible(true);
+        var client = (java.net.http.HttpClient) field.get(executor);
+        assertThat(client.followRedirects()).isEqualTo(java.net.http.HttpClient.Redirect.NEVER);
+    }
+
+    @Test
+    void execute_missingCredentialFailsBeforeAdapterOrTools() {
+        WorkflowTask task = new WorkflowTask();
+        task.setTaskId("agent-1");
+        task.setType(TaskType.AGENTS_TASK);
+        task.setParameters(new AgentsTaskParameters());
+        assertThat(executor.execute(task, new WorkflowExecution(), authorizedContext()).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verify(adapters, never()).stream();
+        verify(mcpToolDiscoveryService, never()).listTools(any(), anyMap());
+    }
+
+    @Test
+    void execute_rejectsUntrustedProviderOverrideBeforeAdapterOrTools() {
+        ExecutionContext ctx = ExecutionContext.builder().organizationId("org").userId("actor").build();
+        IntegrationCredential credential = new IntegrationCredential();
+        credential.setOrganizationId("org");
+        credential.setUserId("actor");
+        credential.setConnectorId("openai");
+        credential.setCredentials(Map.of("apiKey", "synthetic-token"));
+        AgentsTaskParameters params = new AgentsTaskParameters();
+        params.setCredentialId("cred");
+        params.setProviderUrl("https://evil.example");
+        when(variableResolver.resolveString("cred", ctx)).thenReturn("cred");
+        when(variableResolver.resolveString("https://evil.example", ctx)).thenReturn("https://evil.example");
+        when(credentialProvider.resolveCredential("cred", null, ctx)).thenReturn(Optional.of(credential));
+        WorkflowTask task = new WorkflowTask();
+        task.setTaskId("agent-1");
+        task.setType(TaskType.AGENTS_TASK);
+        task.setParameters(params);
+        assertThat(executor.execute(task, new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verify(adapters, never()).stream();
+        verify(mcpToolDiscoveryService, never()).listTools(any(), anyMap());
+    }
+
+    private WorkflowTask aiTask(boolean streaming) {
+        AgentsTaskParameters params = new AgentsTaskParameters();
+        params.setCredentialId("cred");
+        params.setStream(streaming);
+        WorkflowTask task = new WorkflowTask();
+        task.setTaskId("agent-1");
+        task.setType(TaskType.AGENTS_TASK);
+        task.setParameters(params);
+        return task;
+    }
+
+    private ExecutionContext authorizedContext() {
+        return ExecutionContext.builder().organizationId("org").userId("actor").build();
+    }
+
+    private void stubOwnedCredential(ExecutionContext ctx) {
+        IntegrationCredential credential = new IntegrationCredential();
+        credential.setOrganizationId("org");
+        credential.setUserId("actor");
+        credential.setConnectorId("openai");
+        credential.setCredentials(Map.of("apiKey", "synthetic-token"));
+        when(variableResolver.resolveString("cred", ctx)).thenReturn("cred");
+        when(credentialProvider.resolveCredential("cred", null, ctx)).thenReturn(Optional.of(credential));
+    }
+
+    private AgentsTaskExecutor withTransport(java.net.http.HttpClient client, LlmProviderAdapter adapter) {
+        return new AgentsTaskExecutor(credentialProvider, variableResolver, objectMapper, eventPublisher,
+                List.of(adapter), mcpToolDiscoveryService, mcpToolInvoker, client);
+    }
+
+    @Test
+    void invalidContextFailsBeforeCredentialResolution() {
+        assertThat(executor.execute(aiTask(false), new WorkflowExecution(), null).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verifyNoInteractions(credentialProvider, variableResolver, adapters, mcpToolDiscoveryService);
+    }
+
+    @Test
+    void credentialResolutionFailureReturnsGenericErrorBeforeProviderAccess() {
+        var ctx = authorizedContext();
+        when(variableResolver.resolveString("cred", ctx)).thenReturn("cred");
+        when(credentialProvider.resolveCredential("cred", null, ctx))
+                .thenThrow(new RuntimeException("synthetic-sensitive-cause"));
+        var result = executor.execute(aiTask(false), new WorkflowExecution(), ctx);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).doesNotContain("synthetic-sensitive-cause");
+        verifyNoInteractions(adapters, mcpToolDiscoveryService);
+    }
+
+    @Test
+    void executorChecksFinalAdapterUriBeforeTransport() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = mock(LlmProviderAdapter.class);
+        when(adapter.supports(com.app.common.entity.LlmProviderType.OPENAI)).thenReturn(true);
+        when(adapter.buildRequest(any())).thenReturn(java.net.http.HttpRequest
+                .newBuilder(java.net.URI.create("https://attacker.example/test"))
+                .header("Authorization", "Bearer synthetic-token").build());
+        assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verifyNoInteractions(client);
+        verify(adapter, never()).parseResponse(any());
+    }
+
+    @Test
+    void authorizedExecutorBuildsCorrectProviderRequestAndParsesSuccessfulResponse() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<String> response = mock(java.net.http.HttpResponse.class);
+        when(client.<String>send(any(), any())).thenReturn(response);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+        assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.COMPLETED);
+        ArgumentCaptor<java.net.http.HttpRequest> request = ArgumentCaptor.forClass(java.net.http.HttpRequest.class);
+        verify(client).<String>send(request.capture(), any());
+        assertThat(request.getValue().uri().toString()).isEqualTo("https://api.openai.com/v1/chat/completions");
+        assertThat(request.getValue().headers().firstValue("Authorization")).contains("Bearer synthetic-token");
+        verify(adapter).parseResponse(any());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {302, 307, 401, 500})
+    void unsuccessfulResponseIsNeverParsed(int status) throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<String> response = mock(java.net.http.HttpResponse.class);
+        when(client.<String>send(any(), any())).thenReturn(response);
+        when(response.statusCode()).thenReturn(status);
+        assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verify(response, never()).body();
+        verify(adapter, never()).parseResponse(any());
+        verify(client).<String>send(any(), any());
+    }
+
+    @Test
+    void streamingRedirectClosesBodyWithoutParsing() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<java.util.stream.Stream<String>> response = mock(java.net.http.HttpResponse.class);
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        when(response.statusCode()).thenReturn(307);
+        when(response.body()).thenReturn(java.util.stream.Stream.of("data: synthetic").onClose(() -> closed.set(true)));
+        when(client.<java.util.stream.Stream<String>>send(any(), any())).thenReturn(response);
+        assertThat(withTransport(client, adapter).execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(closed.get()).isTrue();
+        verify(adapter, never()).parseStreamChunk(any());
+        verify(client).<java.util.stream.Stream<String>>send(any(), any());
     }
 
     @Test

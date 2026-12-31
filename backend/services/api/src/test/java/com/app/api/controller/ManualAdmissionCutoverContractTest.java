@@ -1,0 +1,261 @@
+package com.app.api.controller;
+
+import com.app.api.config.GlobalExceptionHandler;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.context.AuthContext;
+import com.app.api.context.OrganizationContext;
+import com.app.api.dto.TestNodeRequest;
+import com.app.api.exception.ManualAdmissionUnavailableException;
+import com.app.api.service.*;
+import com.app.api.service.form.FormRegistrationService;
+import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.service.webhook.WebhookOpenModeGuard;
+import com.app.api.validation.WorkflowDefinitionValidator;
+import com.app.common.constant.ExecutionType;
+import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowExecution;
+import com.app.common.model.trigger.TriggerType;
+import com.app.messaging.dispatch.ExecutionMessageDispatcherRegistry;
+import com.app.persistence.repository.*;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.util.Optional;
+
+import static com.app.api.config.properties.WorkflowApiProperties.ManualAdmissionMode.DURABLE_REQUIRED;
+import static com.app.api.config.properties.WorkflowApiProperties.ManualAdmissionMode.LEGACY;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+/**
+ * Real MVC controllers, advice, and services with isolated repository/transport
+ * mocks. This standalone harness does not exercise the session/auth filters.
+ */
+class ManualAdmissionCutoverContractTest {
+
+    private final WorkflowApiProperties properties = new WorkflowApiProperties();
+    private final WorkflowExecutionRepository executions = mock(WorkflowExecutionRepository.class);
+    private final WorkflowDefinitionRepository definitions = mock(WorkflowDefinitionRepository.class);
+    private final WorkflowTaskExecutionRepository tasks = mock(WorkflowTaskExecutionRepository.class);
+    private final WorkflowVersionRepository versions = mock(WorkflowVersionRepository.class);
+    private final ExecutionMessageDispatcherRegistry dispatcher = mock(ExecutionMessageDispatcherRegistry.class);
+    private final ExecutionSyncWaiter waiter = mock(ExecutionSyncWaiter.class);
+    private final HumanTaskResponseService humanTasks = mock(HumanTaskResponseService.class);
+    private final OrganizationAccess organizations = mock(OrganizationAccess.class);
+    private final IntegrationRepository integrations = mock(IntegrationRepository.class);
+    private final IntegrationInsightsService insights = mock(IntegrationInsightsService.class);
+    private final WorkflowVersionSnapshotMapper snapshotMapper = mock(WorkflowVersionSnapshotMapper.class);
+    private final WorkflowDefinitionValidator validator = mock(WorkflowDefinitionValidator.class);
+    private final TriggerActivationService triggers = mock(TriggerActivationService.class);
+    private final FormRegistrationService forms = mock(FormRegistrationService.class);
+    private final WebhookOpenModeGuard webhookGuard = mock(WebhookOpenModeGuard.class);
+    private final WorkflowAuditService audit = mock(WorkflowAuditService.class);
+
+    private WorkflowExecutionService service;
+    private MockMvc mvc;
+
+    @BeforeEach
+    void setUp() {
+        service = new WorkflowExecutionService(executions, definitions, tasks, versions,
+                dispatcher, waiter, humanTasks, properties, organizations);
+        var workflowService = new WorkflowDefinitionService(definitions, versions, snapshotMapper,
+                validator, triggers, service, executions, organizations, forms, webhookGuard, audit);
+        var insightsOperations = new IntegrationInsightsOperationsService(integrations, definitions,
+                executions, insights, service, properties, organizations);
+        mvc = MockMvcBuilders.standaloneSetup(
+                        new WorkflowExecutionController(service, mock(ExecutionStreamService.class)),
+                        new WorkflowDefinitionController(workflowService, audit),
+                        new IntegrationController(mock(IntegrationService.class), insights, insightsOperations))
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+    }
+
+    @AfterEach
+    void clearSyntheticContext() {
+        AuthContext.clear();
+        OrganizationContext.clear();
+    }
+
+    @Test
+    void durableRequiredManualHttpFailsClosedBeforeLookupsOrDispatch() throws Exception {
+        properties.getExecution().setManualAdmissionMode(DURABLE_REQUIRED);
+
+        // No context at all: the denial does not depend on an actor, request
+        // idempotency key, or tenant-owned resource accidentally being found.
+        mvc.perform(post("/executions/wf-private")
+                        .header("Idempotency-Key", "synthetic-request-key")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.errorCode").value("MANUAL_ADMISSION_UNAVAILABLE"))
+                .andExpect(jsonPath("$.message").value("Manual execution admission is unavailable."))
+                .andExpect(content().string(not(containsString("wf-private"))))
+                .andExpect(content().string(not(containsString("synthetic-request-key"))));
+
+        // A synthetic context is not a verified OAuth session. It still cannot
+        // bypass the interlock and neither SYNC nor caller headers can select a fallback.
+        AuthContext.set(new ObjectId(), "synthetic-session", true);
+        OrganizationContext.setOrganizationId("org-a");
+        mvc.perform(post("/executions/wf-other")
+                        .param("executionType", "SYNC")
+                        .header("X-Organization-Id", "org-other")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{}")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.errorCode").value("MANUAL_ADMISSION_UNAVAILABLE"))
+                .andExpect(content().string(not(containsString("org-other"))));
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void testNodeAndManualRetryHttpRefuseBeforeTemporaryDraftOrBatchReads() throws Exception {
+        properties.getExecution().setManualAdmissionMode(DURABLE_REQUIRED);
+        mvc.perform(post("/workflows/test-node")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"targetTaskId\":\"task1\",\"draftDefinition\":{}}")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.errorCode").value("MANUAL_ADMISSION_UNAVAILABLE"));
+        mvc.perform(post("/integrations/int1/insights/retry-failed")
+                        .param("workflowDefinitionId", "wf1")
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.errorCode").value("MANUAL_ADMISSION_UNAVAILABLE"));
+        assertNoExecutionWork();
+        verifyNoInteractions(integrations, insights, snapshotMapper, validator, triggers,
+                forms, webhookGuard, audit);
+    }
+
+    @Test
+    void everyManualOrCallerScopedRootServiceOverloadRefuses() {
+        properties.getExecution().setManualAdmissionMode(DURABLE_REQUIRED);
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerExecution("wf", null, ExecutionType.ASYNC));
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerExecution("wf", null, ExecutionType.SYNC, TriggerType.MANUAL));
+        // A caller-scoped overload with an explicit background label still refuses.
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerExecution("wf", null, ExecutionType.ASYNC, TriggerType.WEBHOOK, 3));
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerExecutionForOrganization("wf", "org", null,
+                        ExecutionType.ASYNC, TriggerType.MANUAL));
+        // The existing null source becomes MANUAL; it must not bypass the gate.
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerExecutionForOrganization("wf", "org", null,
+                        ExecutionType.ASYNC, null, 3));
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerSyncExecutionWithTimeout("wf", null, TriggerType.WEBHOOK, 1L));
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerSyncExecutionWithTimeoutForOrganization("wf", "org", null,
+                        TriggerType.MANUAL, 1L, 3));
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerSyncExecutionWithTimeoutForOrganization("wf", "org", null,
+                        null, 1L, null));
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerTestExecution("wf", "task1", null));
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void nullModeFailsClosedWithoutFallback() {
+        properties.getExecution().setManualAdmissionMode(null);
+        assertThrows(ManualAdmissionUnavailableException.class,
+                () -> service.triggerExecution("wf", null, ExecutionType.ASYNC));
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void legacyDefaultPreservesExistingManualCreationPath() throws Exception {
+        assertThat(properties.getExecution().getManualAdmissionMode()).isEqualTo(LEGACY);
+        when(organizations.requireOrganizationId()).thenReturn("org-a");
+        when(definitions.findByIdAndOrganizationId("wf", "org-a"))
+                .thenReturn(Optional.of(WorkflowDefinition.builder().id("wf").organizationId("org-a").build()));
+        when(executions.save(any())).thenAnswer(invocation -> {
+            WorkflowExecution root = invocation.getArgument(0);
+            root.setId("exec-1");
+            return root;
+        });
+        mvc.perform(post("/executions/wf").accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.id").value("exec-1"));
+        verify(definitions).findByIdAndOrganizationId("wf", "org-a");
+        verify(executions).save(any(WorkflowExecution.class));
+        verify(dispatcher).dispatch(ExecutionType.ASYNC, "exec-1");
+        verifyNoInteractions(versions, waiter);
+    }
+
+    @Test
+    void durableRequiredReadAndExplicitBackgroundPathsAreNotChangedByManualGate() throws Exception {
+        properties.getExecution().setManualAdmissionMode(DURABLE_REQUIRED);
+        WorkflowExecution root = new WorkflowExecution();
+        root.setId("exec-read");
+        root.setOrganizationId("org-a");
+        // Combined QA includes #15 tenant-scoped execution reads.
+        when(organizations.requireOrganizationId()).thenReturn("org-a");
+        when(executions.findByIdAndOrganizationId("exec-read", "org-a")).thenReturn(Optional.of(root));
+        mvc.perform(get("/executions/exec-read").accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value("exec-read"));
+        verify(executions).findByIdAndOrganizationId("exec-read", "org-a");
+        verify(executions, never()).findById("exec-read");
+
+        when(definitions.findByIdAndOrganizationId("wf", "org-a"))
+                .thenReturn(Optional.of(WorkflowDefinition.builder().id("wf").organizationId("org-a").build()));
+        when(executions.save(any())).thenAnswer(invocation -> {
+            WorkflowExecution accepted = invocation.getArgument(0);
+            accepted.setId("background-1");
+            return accepted;
+        });
+        // This explicitly trusted organization background call is UNCHANGED.
+        // Its presence is why this setting is not a global quota enforcement switch.
+        var accepted = service.triggerExecutionForOrganization(
+                "wf", "org-a", null, ExecutionType.ASYNC, TriggerType.WEBHOOK);
+        assertThat(accepted.getId()).isEqualTo("background-1");
+        assertThat(accepted.getTriggeredBy()).isEqualTo(TriggerType.WEBHOOK);
+        verify(dispatcher).dispatch(ExecutionType.ASYNC, "background-1");
+    }
+
+    @Test
+    void unknownConfigFailsStartupRatherThanSelectingLegacy() {
+        ApplicationContextRunner runner = new ApplicationContextRunner().withUserConfiguration(Binding.class);
+        runner.run(context -> {
+            assertThat(context).hasNotFailed();
+            assertThat(context.getBean(WorkflowApiProperties.class).getExecution().getManualAdmissionMode())
+                    .isEqualTo(LEGACY);
+        });
+        runner.withPropertyValues("workflow.api.execution.manual-admission-mode=DURABLE_REQUIRED")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(WorkflowApiProperties.class).getExecution().getManualAdmissionMode())
+                            .isEqualTo(DURABLE_REQUIRED);
+                });
+        runner.withPropertyValues("workflow.api.execution.manual-admission-mode=DURABLE_ENABLED")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    private void assertNoExecutionWork() {
+        verifyNoInteractions(organizations, definitions, versions, executions, tasks, dispatcher, waiter, humanTasks);
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableConfigurationProperties(WorkflowApiProperties.class)
+    static class Binding {
+    }
+}

@@ -60,7 +60,8 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
         return path.startsWith("/actuator")
                 || path.startsWith("/forms/public")
                 || path.startsWith("/webhook-events")
-                || path.startsWith("/mcp")
+                || "/mcp".equals(path)
+                || path.startsWith("/mcp/")
                 || "/oauth/callback".equals(path);
     }
 

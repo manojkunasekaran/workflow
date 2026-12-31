@@ -24,6 +24,7 @@ public class ConnectorTaskExecutionData implements TaskExecutionData {
         return TaskType.CONNECTOR_TASK.name();
     }
 
+    /** Diagnostic projection only; the executor supplies the persisted workflow result separately. */
     @Override
     public Map<String, Object> toOutputMap() {
         Map<String, Object> output = new HashMap<>();

@@ -31,8 +31,11 @@ jobs:
           java-version: "21"
           cache: maven
 
-      - name: Build and test
+      - name: Build and test (including in-process backend E2E)
         working-directory: backend
+        env:
+          # Never target a deployed API from the ordinary CI test gate.
+          E2E_API_BASE_URL: ""
         run: mvn -B -ntp verify
 
   frontend:

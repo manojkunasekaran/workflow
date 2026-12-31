@@ -28,7 +28,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 
 import java.net.URI;
@@ -273,15 +273,16 @@ public class IntegrationCredentialService {
             } else {
                 credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
             }
-        } catch (HttpClientErrorException e) {
-            log.error("Failed to verify connection {}: HTTP {}", credential.getId(), e.getStatusCode());
+        } catch (HttpStatusCodeException e) {
+            // Upstream bodies, status text and exception causes may contain echoed credentials.
+            log.error("Credential verification failed: HTTP {}", e.getStatusCode().value());
             if (e.getStatusCode().is4xxClientError()) {
                 credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.REVOKED);
             } else {
                 credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
             }
         } catch (Exception e) {
-            log.error("Failed to verify connection {}", credential.getId(), e);
+            log.error("Credential verification failed: UNAVAILABLE");
             credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
         }
         
@@ -298,7 +299,7 @@ public class IntegrationCredentialService {
             credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ACTIVE);
             credential.setConnectedAs(tools.size() + " tools available");
         } catch (Exception e) {
-            log.error("Failed to verify MCP connection {}", credential.getId(), e);
+            log.error("MCP credential verification failed: UNAVAILABLE");
             credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
             credential.setConnectedAs(null);
         }

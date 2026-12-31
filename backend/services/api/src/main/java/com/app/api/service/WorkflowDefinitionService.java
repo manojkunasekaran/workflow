@@ -477,6 +477,8 @@ public class WorkflowDefinitionService {
     }
 
     public com.app.api.dto.TestNodeResponse testNode(com.app.api.dto.TestNodeRequest request) {
+        // Reject before storing even a temporary editable draft.
+        executionService.requireLegacyManualIngressAvailable();
         WorkflowDefinition draft = request.getDraftDefinition();
         draft.setId("draft_" + UUID.randomUUID());
         draft.setOrganizationId(organizationAccess.requireOrganizationId());

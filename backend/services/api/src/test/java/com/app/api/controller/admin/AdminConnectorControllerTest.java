@@ -90,9 +90,13 @@ public class AdminConnectorControllerTest {
     void testCreateConnector_ForcesSystemScope() throws Exception {
         ConnectorManifest newManifest = new ConnectorManifest();
         newManifest.setConnectorId("new-sys");
+        newManifest.setId("ten-id");
+        newManifest.setOrganizationId("foreign-org");
 
         when(connectorRegistry.save(any(ConnectorManifest.class))).thenAnswer(i -> {
             ConnectorManifest m = i.getArgument(0);
+            org.junit.jupiter.api.Assertions.assertNull(m.getId());
+            org.junit.jupiter.api.Assertions.assertNull(m.getOrganizationId());
             m.setId("new-id");
             return m;
         });
