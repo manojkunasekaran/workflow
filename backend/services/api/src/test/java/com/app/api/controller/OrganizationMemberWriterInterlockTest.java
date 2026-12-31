@@ -66,7 +66,7 @@ class OrganizationMemberWriterInterlockTest {
         verifyNoInteractions(members,users);
         OrganizationContext.setOrganizationId("org-a");
         when(members.findByOrganizationId("org-a")).thenReturn(List.of());
-        mvc.perform(get(path)).andExpect(status().isOk()).andExpect(content().json("[]"));
+        mvc.perform(get(path).accept(MediaType.APPLICATION_JSON)).andExpect(status().isOk()).andExpect(content().json("[]"));
         verify(members).findByOrganizationId("org-a");
         verifyNoMoreInteractions(members);
         verifyNoInteractions(users);
