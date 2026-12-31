@@ -111,7 +111,7 @@ public final class OrganizationQuotaPolicyStore {
     }
 
     /** Strict scalar BSON validation. An invalid or non-settled guard is unavailable, not unlimited. */
-    private static ExecutionQuotaPolicy effectivePolicy(Document guard, String org) {
+    static ExecutionQuotaPolicy effectivePolicy(Document guard, String org) {
         if (guard == null || !org.equals(guard.get("_id")) || !"ACTIVE".equals(guard.get("state"))
                 || (guard.containsKey("organizationId") && !org.equals(guard.get("organizationId")))
                 || guard.containsKey("stagedTransition") || guard.containsKey("pendingEntitlement")
