@@ -1,0 +1,42 @@
+name: QA OAuth refresh diagnostic privacy
+on:
+  push:
+    branches: [dot/qa-oauth-refresh-diagnostics-dec31]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exact diagnostic usage
+        run: |
+          git grep -n -F 'OAuthRefreshDiagnostics' -- '*.java'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Full backend verify (provider-free mocks)
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Assert actual producer Surefire reports
+        working-directory: backend
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          root = Path('services/api/target/surefire-reports')
+          expected = {'OAuthTokenRefreshJobTest': 7, 'CredentialAuthResolverTest': 6}
+          for name, minimum in expected.items():
+              files = list(root.glob(f'TEST-*{name}.xml'))
+              assert len(files) == 1, (name, files)
+              result = ET.parse(files[0]).getroot()
+              count = int(result.attrib['tests'])
+              assert count >= minimum, (name, count)
+              assert all(int(result.attrib.get(k, 0)) == 0 for k in ('errors','failures','skipped')), name
+              names = [x.get('name') for x in result.findall('testcase')]
+              assert len(names) == count, (name, names)
+              print(f'{name}: {count} passed (0 failures/errors/skips), {names}')
+          PY
