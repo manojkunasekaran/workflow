@@ -19,7 +19,23 @@ jobs:
       - name: Verify resolved candidate dependency and strict local TLS tests
         working-directory: backend
         run: |
-          mvn -B -ntp -pl modules/common -am dependency:tree -Dincludes=com.squareup.okhttp3:okhttp
+          mvn -B -ntp -pl modules/common -am dependency:tree
+          mvn -B -ntp -pl modules/common -am dependency:tree -Dscope=runtime -Dincludes=com.squareup.okhttp3:okhttp | tee /tmp/pinned-runtime-tree.txt
+          if grep -q 'com.squareup.okhttp3:okhttp:jar' /tmp/pinned-runtime-tree.txt; then exit 1; fi
+          artifact="$HOME/.m2/repository/com/squareup/okhttp3/okhttp/4.12.1"
+          sha256sum "$artifact/okhttp-4.12.1.jar" "$artifact/okhttp-4.12.1.pom"
+          grep -E 'okhttp-4.12.1.(jar|pom)>' "$artifact/_remote.repositories"
+          python3 - "$artifact/okhttp-4.12.1.pom" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          root=ET.parse(sys.argv[1]).getroot()
+          ns={"m":"http://maven.apache.org/POM/4.0.0"}
+          for path in ("m:groupId","m:artifactId","m:version","m:url","m:scm/m:url","m:scm/m:connection","m:scm/m:tag"):
+              print(path,root.findtext(path,namespaces=ns))
+          assert root.findtext("m:groupId",namespaces=ns)=="com.squareup.okhttp3"
+          assert root.findtext("m:artifactId",namespaces=ns)=="okhttp"
+          assert root.findtext("m:version",namespaces=ns)=="4.12.1"
+          PY
+          jar tf "$artifact/okhttp-4.12.1.jar" | grep -F 'okhttp3/internal/tls/CertificateBlocklist.class'
           mvn -B -ntp -pl modules/common -am test
           python3 - <<'PY'
           from pathlib import Path
