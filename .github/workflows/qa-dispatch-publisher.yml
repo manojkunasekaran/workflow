@@ -2,7 +2,7 @@ name: QA ONLY source graph Rabbit terminal chain
 
 on:
   push:
-    branches: [dot/qa-actual-source-graph-rabbit-terminal-dec31]
+    branches: [dot/qa-wait-wake-gate-dec31]
 
 permissions:
   contents: read
@@ -97,14 +97,14 @@ jobs:
           fi
           export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
           cd backend
-          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=ActualSourceGraphRabbitTerminalMongoIT,SourceAuthorityWorkerSlotsMongoIT,MongoDurableGraphResolverIT,FixtureTerminalMongoIT,DurableLinearGraphValidatorTest -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=ActualSourceGraphRabbitTerminalMongoIT,SourceAuthorityWorkerSlotsMongoIT,MongoDurableGraphResolverIT,FixtureTerminalMongoIT,DispatchOutboxStoreMongoIT,DurableLinearGraphValidatorTest -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
-          for name, count in [('ActualSourceGraphRabbitTerminalMongoIT','1'),('SourceAuthorityWorkerSlotsMongoIT','1'),('MongoDurableGraphResolverIT','1'),('FixtureTerminalMongoIT','1')]:
+          for name, count in [('ActualSourceGraphRabbitTerminalMongoIT','1'),('SourceAuthorityWorkerSlotsMongoIT','1'),('MongoDurableGraphResolverIT','1'),('FixtureTerminalMongoIT','1'),('DispatchOutboxStoreMongoIT','1')]:
               root=ET.parse('modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.'+name+'.xml').getroot()
               assert root.attrib['tests']==count
               assert all(root.attrib[k]=='0' for k in ('failures','errors','skipped'))
-          print('Verified actual source graph Rabbit terminal chain and three focused real Mongo ITs')
+          print('Verified actual source graph Rabbit terminal chain and four focused real Mongo ITs')
           PY
       - name: Bounded synthetic fixture logs on failure
         if: failure()

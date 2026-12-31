@@ -74,6 +74,11 @@ class MongoDurableGraphResolverIT {
                 var unsupported = definition(id,"org-a","alpha","beta");
                 unsupported.getTasks().getFirst().setType(TaskType.HTTP_TASK);
                 template.insert(snapshot(mapper,unsupported,4,WorkflowVersionSnapshotType.PUBLISHED));
+                var wait = definition(id,"org-a","alpha","beta");
+                wait.getTasks().getFirst().setType(TaskType.WAIT);
+                wait.getTasks().getFirst().setParameters(
+                        com.app.common.model.task.parameters.WaitTaskParameters.builder().duration(1000L).build());
+                template.insert(snapshot(mapper,wait,5,WorkflowVersionSnapshotType.PUBLISHED));
                 template.insert(snapshot(mapper,definition(id,"org-b","tenant-b-first","tenant-b-last"),
                         2,WorkflowVersionSnapshotType.PUBLISHED));
                 assertTrue(MongoDurableGraphResolver.openVerified(client,name,template.getConverter(),Duration.ofSeconds(5)).isEmpty());
@@ -103,6 +108,8 @@ class MongoDurableGraphResolverIT {
                 assertTrue(read(runner,resolver,new Pin("org-other",id,2)).isEmpty());
                 assertTrue(read(runner,resolver,new Pin("org-a",id,3)).isEmpty());
                 assertTrue(read(runner,resolver,new Pin("org-a",id,4)).isEmpty());
+                assertTrue(read(runner,resolver,new Pin("org-a",id,5)).isEmpty(),
+                        "Native deterministic WAIT is gated until generation transitions and resume are proven");
                 assertTrue(read(runner,resolver,new Pin("org-a",id,999)).isEmpty());
 
                 var v2Filter = eq("_id",v2.getId());

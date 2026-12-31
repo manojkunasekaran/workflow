@@ -152,6 +152,41 @@ class DispatchOutboxStoreMongoIT {
                 db.getCollection(OUTBOX).insertOne(row("malformed",clock.instant(),0L,0L).append("attempts",0));
                 assertTrue(b.claim(new Intent("org","malformed",0),"publisherB").isEmpty());
 
+                // Structurally valid wake intents are not authority: this generation-zero slice
+                // has no atomic WAIT transition or resume claim. Test actual persisted rows, not missing rows.
+                var wake = new Intent("org", root, 1);
+                Document pendingWake = row(root, clock.instant(), 0L, 0L)
+                        .append("_id",root + ":1").append("wakeGeneration",1L);
+                db.getCollection(OUTBOX).insertOne(pendingWake);
+                assertTrue(b.claim(wake,"publisherB").isEmpty(),"Unsupported later generation must not claim a due row");
+                assertEquals(pendingWake,db.getCollection(OUTBOX).find(eq("_id",root + ":1")).first());
+                var heldWake = new Intent("org",root,2);
+                Instant expiry = clock.instant().plusSeconds(30);
+                Document liveWake = row(root,clock.instant(),1L,1L)
+                        .append("_id",root + ":2").append("wakeGeneration",2L)
+                        .append("status","LEASED").append("publisherOwner","publisherB")
+                        .append("leaseUntil",Date.from(expiry));
+                db.getCollection(OUTBOX).insertOne(liveWake);
+                Lease fabricatedLaterLease = new Lease(heldWake,"publisherB",1L,1L,expiry);
+                assertFalse(b.holdsLease(fabricatedLaterLease));
+                var calls = new java.util.concurrent.atomic.AtomicInteger();
+                var publisher = new DispatchLeasePublisher(b,(envelope,wait) -> {
+                    calls.incrementAndGet();
+                    return com.app.common.model.dispatch.DispatchPublishPort.Result.ROUTED;
+                },clock);
+                assertEquals(DispatchLeasePublisher.Outcome.STALE,publisher.publish(fabricatedLaterLease,Duration.ofSeconds(1)));
+                assertEquals(0,calls.get());
+                assertFalse(b.markSent(fabricatedLaterLease,ConfirmEvidence.POSITIVE_ROUTED));
+                assertFalse(b.recordFailure(fabricatedLaterLease,FailureReason.AMBIGUOUS_CONFIRM));
+                assertEquals(liveWake,db.getCollection(OUTBOX).find(eq("_id",root + ":2")).first());
+                var exhaustedWake = new Intent("org",root,3);
+                Document exhaustedLater = row(root,clock.instant(),3L,3L)
+                        .append("_id",root + ":3").append("wakeGeneration",3L);
+                db.getCollection(OUTBOX).insertOne(exhaustedLater);
+                assertFalse(b.quarantineExhausted(exhaustedWake));
+                assertEquals(exhaustedLater,db.getCollection(OUTBOX).find(eq("_id",root + ":3")).first());
+                assertEquals(originalRoot,db.getCollection(ROOTS).find(eq("_id",root)).first());
+                System.out.println("PASS: persisted positive generation due/live/exhausted rows never gain ownership or send; root and rows unchanged");
                 System.out.println("PASS: two independent Mongo clients, one initial lease; exact expiry takeover fences stale owner; same-generation retry and terminal/quarantine; root unchanged");
             } finally {
                 db.drop();
