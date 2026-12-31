@@ -1,0 +1,48 @@
+name: QA trigger HTTP outbound containment
+on:
+  push:
+    branches: [dot/qa-trigger-egress-dec31]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Source call sites
+        run: |
+          git grep -n -F 'new PollHttpExecutor' -- '*.java'
+          git grep -n -F 'OutboundUrlGuard.requireAllowed' -- '*.java'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Full backend verify (synthetic loopback and deterministic DNS only)
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Assert actual Surefire reports
+        working-directory: backend
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          expected = {
+             'modules/common': {'OutboundUrlGuardTest': 11},
+             'services/api': {'PollHttpExecutorTest': 10, 'PollExecutionServiceTest': 6,
+                              'WebhookSubscribeServiceTest': 7, 'PollHttpRetryPolicyTest': 3}
+          }
+          for module, suites in expected.items():
+              root = Path(module) / 'target/surefire-reports'
+              for name, minimum in suites.items():
+                  files = list(root.glob(f'TEST-*{name}.xml'))
+                  assert len(files) == 1, (name, files)
+                  result = ET.parse(files[0]).getroot()
+                  count = int(result.attrib['tests'])
+                  assert count >= minimum, (name, count)
+                  assert all(int(result.attrib.get(k, 0)) == 0 for k in ('errors','failures','skipped')), name
+                  names = [x.get('name') for x in result.findall('testcase')]
+                  assert len(names) == count, (name, names)
+                  print(f'{name}: {count} passed (0 failures/errors/skips), {names}')
+          PY
