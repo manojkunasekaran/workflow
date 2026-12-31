@@ -136,7 +136,26 @@ class WorkerConcurrencySlotsMongoIT {
                 assertPristine(db, loser);
                 System.out.println("PASS: distinct admitted roots race at tenant cap one, duplicate and legacy deny, independent tenant succeeds, cap zero and lowered cap retain slots after expiry");
 
-                // Wrong BSON type or unfinished policy/inventory never grants a slot.
+                // The _id is the established org key, but an optional redundant org must agree.
+                for (Object invalidTenant : List.of("foreign", List.of("org-b"), List.of("org-b", "foreign"), 7)) {
+                    db.getCollection(GUARDS).updateOne(eq("_id", "org-b"), set("organizationId", invalidTenant));
+                    assertTrue(b.claimWithTenantConcurrencySlot(b2, "worker-b").isEmpty());
+                    assertPristine(db, b2);
+                    assertEquals(1L, guard(db, "org-b").getLong("concurrencyInUse"));
+                }
+                db.getCollection(GUARDS).updateOne(eq("_id", "org-b"), set("organizationId", null));
+                assertTrue(b.claimWithTenantConcurrencySlot(b2, "worker-b").isEmpty());
+                assertPristine(db, b2);
+                db.getCollection(GUARDS).updateOne(eq("_id", "org-b"), set("organizationId", "org-b"));
+
+                // Wrong BSON type, exhausted policy revision or unfinished inventory never grants a slot.
+                for (Object invalidRevision : List.of(1, List.of(1L), 0L, -1L, Long.MAX_VALUE)) {
+                    db.getCollection(GUARDS).updateOne(eq("_id", "org-b"), set("revision", invalidRevision));
+                    assertTrue(b.claimWithTenantConcurrencySlot(b2, "worker-b").isEmpty());
+                    assertPristine(db, b2);
+                    assertEquals(1L, guard(db, "org-b").getLong("concurrencyInUse"));
+                }
+                db.getCollection(GUARDS).updateOne(eq("_id", "org-b"), set("revision", 1L));
                 for (Object invalid : List.of(2, List.of(2L), -1L)) {
                     db.getCollection(GUARDS).updateOne(eq("_id", "org-b"), set("concurrencyCap", invalid));
                     assertTrue(b.claimWithTenantConcurrencySlot(b2, "worker-b").isEmpty());
@@ -183,7 +202,7 @@ class WorkerConcurrencySlotsMongoIT {
                 assertEquals(8L, db.getCollection(JOURNAL).countDocuments());
                 assertEquals(8L, db.getCollection(DELIVERY).countDocuments());
                 assertEquals(quotaBefore, db.getCollection(USAGE).find().sort(ascending("_id")).into(new java.util.ArrayList<>()));
-                System.out.println("PASS: malformed and conflicting inventory deny, real server audit rejection rolls guard/slot/root/delivery back, subsequent repaired attempt gets one slot with unchanged quota buckets");
+                System.out.println("PASS: malformed tenant/revision/cap and conflicting inventory deny, real server audit rejection rolls guard/slot/root/delivery back, subsequent repaired attempt gets one slot with unchanged quota buckets");
             } finally {
                 db.drop();
             }

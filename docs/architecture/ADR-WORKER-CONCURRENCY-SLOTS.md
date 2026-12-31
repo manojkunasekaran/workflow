@@ -21,9 +21,15 @@ pre-confirm LEASED intent are supported by the dormant worker design.
 ## Guard and inventory contract
 
 The existing organization-scoped `execution_policy_guards` row is the
-shared serialization document. In addition to the active exact scalar
-policy revision, and absence of staged policy/entitlement transitions,
-strict claims require these **scalar BSON** fields:
+shared serialization document. The established `_id` is the tenant
+identity; optional redundant `organizationId` must be the same scalar
+string if present (absence is valid legacy schema). Both staged and
+marker-free fixture guard queries reject inconsistent or malformed
+tenant identity and nonpositive, non-int64 or exhausted policy
+revisions (Long.MAX_VALUE), rather than proceeding with an unusable
+control revision. In addition to active state and absence of staged
+policy/entitlement transitions, strict claims require these **scalar BSON**
+fields:
 
 - `concurrencyState: "READY"` (set only by trusted migration/operations
   after authoritative inventory verification).
@@ -103,7 +109,7 @@ two admitted roots for one tenant's cap of one, exactly one durable
 HELD inventory/root/worker claim; duplicate, wrong tenant, legacy
 fallback and cap-zero denial; second tenant independent; cap lowered
 below existing occupancy retains inventory after worker expiry.
-Malformed scalar cap/unfinished inventory and conflicting slot rows
+Malformed tenant/revision/cap, unfinished inventory and conflicting slot rows
 deny without changing root or count. Real Mongo validator rejecting
 WORKER_CLAIM after provisional guard/slot/root writes proves full
 rollback including delivery outbox; subsequent valid claim succeeds.

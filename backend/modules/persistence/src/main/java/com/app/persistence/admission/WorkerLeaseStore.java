@@ -203,9 +203,16 @@ public final class WorkerLeaseStore {
         } catch (MongoException error) { throw new StoreUnavailable(); }
     }
 
+    private static Bson guardIdentity(String organizationId) {
+        // The established guard key is the org. A redundant tenant field must agree if present.
+        return and(eq("_id", organizationId),
+                or(exists("organizationId", false),
+                        and(scalar("organizationId", BsonType.STRING), eq("organizationId", organizationId))));
+    }
+
     private static Bson legacyFixtureGuard(String organizationId) {
-        return and(eq("_id", organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
-                scalar("revision", BsonType.INT64), gt("revision", 0L),
+        return and(guardIdentity(organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
+                scalar("revision", BsonType.INT64), gt("revision", 0L), lt("revision", Long.MAX_VALUE),
                 exists("stagedTransition", false), exists("pendingEntitlement", false),
                 and(CONCURRENCY_FIELDS.stream().map(field -> exists(field, false)).toList()),
                 or(exists("fixtureLegacyClaimSequence", false),
@@ -215,8 +222,8 @@ public final class WorkerLeaseStore {
     }
 
     private static Bson readyConcurrencyGuard(String organizationId) {
-        return and(eq("_id", organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
-                scalar("revision", BsonType.INT64), gt("revision", 0L),
+        return and(guardIdentity(organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
+                scalar("revision", BsonType.INT64), gt("revision", 0L), lt("revision", Long.MAX_VALUE),
                 exists("stagedTransition", false), exists("pendingEntitlement", false),
                 scalar("concurrencyState", BsonType.STRING), eq("concurrencyState", "READY"),
                 scalar("concurrencyEpoch", BsonType.INT64), gt("concurrencyEpoch", 0L),
