@@ -50,7 +50,7 @@ export function UseCaseInsightsSheet(props: UseCaseInsightsSheetProps) {
     const retryLocks = useRef(new Set<string>());
     const active = useRef(false);
     const [pendingScopes, setPendingScopes] = useState<ReadonlySet<string>>(() => new Set());
-    const [refreshVersions, setRefreshVersions] = useState<Record<string, number>>({});
+    const [refreshVersions, setRefreshVersions] = useState<ReadonlyMap<string, number>>(() => new Map());
     useLayoutEffect(() => {
         active.current = true;
         return () => { active.current = false; };
@@ -68,12 +68,16 @@ export function UseCaseInsightsSheet(props: UseCaseInsightsSheetProps) {
         // If the original session closed, any reopened view must fetch again
         // before enabling another retry against potentially outdated metrics.
         if (refreshReopenedSession) {
-            setRefreshVersions((previous) => ({ ...previous, [key]: (previous[key] ?? 0) + 1 }));
+            setRefreshVersions((previous) => {
+                const next = new Map(previous);
+                next.set(key, (previous.get(key) ?? 0) + 1);
+                return next;
+            });
         }
     };
 
     if (!props.open || !props.integrationId || !props.workflowDefinitionId) return null;
-    return <ScopedUseCaseInsightsSheet key={JSON.stringify([scope, refreshVersions[scope] ?? 0])} {...props}
+    return <ScopedUseCaseInsightsSheet key={JSON.stringify([scope, refreshVersions.get(scope) ?? 0])} {...props}
         userId={userId} organizationId={organizationId}
         retryPending={pendingScopes.has(scope)}
         acquireRetry={() => acquireRetry(scope)}

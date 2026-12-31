@@ -105,23 +105,23 @@ describe('use case insights identity and action lifecycle', () => {
         expect(screen.getByTestId('use-case-insights-retry-failed')).toBeDisabled();
     });
 
-    it('holds the retry lock across close and reopen and refreshes before another retry', async () => {
+    it.each(['first', '__proto__', 'constructor'])('holds the retry lock across close/reopen for scope %s and refreshes before another retry', async (workflowId) => {
         const pending = deferred<IntegrationInsightsRetryResponse>();
         const refreshed = deferred<UseCaseInsightsDetail>();
         const onRefresh = vi.fn();
         vi.mocked(integrationApi.getUseCaseInsights)
-            .mockResolvedValueOnce(detail('first', 'First view'))
-            .mockResolvedValueOnce(detail('first', 'Reopened view'))
+            .mockResolvedValueOnce(detail(workflowId, 'First view'))
+            .mockResolvedValueOnce(detail(workflowId, 'Reopened view'))
             .mockReturnValueOnce(refreshed.promise);
         vi.mocked(integrationApi.retryFailedExecutions).mockReturnValueOnce(pending.promise);
-        const view = render(sheet('first', true, onRefresh));
+        const view = render(sheet(workflowId, true, onRefresh));
         await screen.findByRole('heading', { name: 'First view' });
         fireEvent.click(screen.getByTestId('use-case-insights-retry-failed'));
         fireEvent.click(screen.getByTestId('confirm-retry'));
-        expect(integrationApi.retryFailedExecutions).toHaveBeenCalledWith('integration', 'first');
+        expect(integrationApi.retryFailedExecutions).toHaveBeenCalledWith('integration', workflowId);
         expect(screen.getByTestId('confirm-retry')).toBeDisabled();
-        view.rerender(sheet('first', false, onRefresh));
-        view.rerender(sheet('first', true, onRefresh));
+        view.rerender(sheet(workflowId, false, onRefresh));
+        view.rerender(sheet(workflowId, true, onRefresh));
         await screen.findByRole('heading', { name: 'Reopened view' });
         expect(screen.getByTestId('use-case-insights-retry-failed')).toBeDisabled();
         fireEvent.click(screen.getByTestId('use-case-insights-retry-failed'));
@@ -133,7 +133,7 @@ describe('use case insights identity and action lifecycle', () => {
         }));
         expect(screen.getByTestId('use-case-insights-retry-failed')).toBeDisabled();
         expect(screen.queryByText('Reopened view')).not.toBeInTheDocument();
-        await act(async () => refreshed.resolve({ ...detail('first', 'Fresh view'), failedRuns: 0 }));
+        await act(async () => refreshed.resolve({ ...detail(workflowId, 'Fresh view'), failedRuns: 0 }));
         expect(screen.getByRole('heading', { name: 'Fresh view' })).toBeInTheDocument();
         expect(screen.getByTestId('use-case-insights-retry-failed')).toBeDisabled();
         expect(integrationApi.getUseCaseInsights).toHaveBeenCalledTimes(3);
