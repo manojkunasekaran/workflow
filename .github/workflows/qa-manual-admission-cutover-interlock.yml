@@ -1,0 +1,35 @@
+name: QA manual admission cutover interlock
+on:
+  push:
+    branches: [dot/p0-manual-ingress-readiness-dec31]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Focused actual MVC and typed binding gate
+        working-directory: backend
+        run: mvn -B -ntp -pl services/api -am -Dtest=ManualAdmissionCutoverContractTest -Dsurefire.failIfNoSpecifiedTests=false -Dsurefire.rerunFailingTestsCount=0 test
+      - name: Full backend verification
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Assert exact manual contract test XML
+        working-directory: backend
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          report = ET.parse("services/api/target/surefire-reports/TEST-com.app.api.controller.ManualAdmissionCutoverContractTest.xml").getroot()
+          assert report.attrib["tests"] == "7"
+          assert all(report.attrib.get(key, "0") == "0" for key in ("failures", "errors", "skipped"))
+          print("Verified all seven real MVC/service/binding contract cases")
+          PY

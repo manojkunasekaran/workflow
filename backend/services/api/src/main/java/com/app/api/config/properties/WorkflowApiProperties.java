@@ -37,8 +37,24 @@ public class WorkflowApiProperties {
      */
     private final Execution execution = new Execution();
 
+    /**
+     * Cutover interlock for caller-initiated legacy execution ingress.
+     * No value enables durable admission in this version.
+     */
+    public enum ManualAdmissionMode {
+        LEGACY,
+        DURABLE_REQUIRED
+    }
+
     @Data
     public static class Execution {
+        /**
+         * LEGACY preserves the current manual path (not durable quota admission).
+         * DURABLE_REQUIRED refuses legacy manual creation until a complete,
+         * independently verified durable ingress is installed.
+         */
+        private ManualAdmissionMode manualAdmissionMode = ManualAdmissionMode.LEGACY;
+
         /**
          * Timeout in seconds for synchronous workflow executions.
          * Default is 300 seconds (5 minutes).
