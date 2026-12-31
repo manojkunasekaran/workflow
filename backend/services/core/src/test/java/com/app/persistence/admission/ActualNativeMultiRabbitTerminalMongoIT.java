@@ -213,13 +213,14 @@ class ActualNativeMultiRabbitTerminalMongoIT {
                     var source=readSnapshot(runner,graph,db,lease).orElseThrow();
                     Identity id0=identityFrom(source,lease,0),id1=identityFrom(source,lease,1);
                     assertEquals("alpha",id0.taskRef()); assertEquals("beta",id1.taskRef());
-                    var e0=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,id0,source),expiry);
-                    var e1=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,id1,source),expiry);
-                    assertFalse(checkpointA.prepare(lease,id1,graph,List.of(e0)));
+                    assertFalse(checkpointA.prepare(lease,id1,graph,List.of()));
                     assertTrue(checkpointA.prepare(lease,id0,graph,List.of()));
                     assertFalse(checkpointA.prepare(lease,id0,graph,List.of()));
+                    var e0=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,id0,source),expiry);
+                    assertFalse(checkpointA.prepare(lease,id1,graph,List.of(e0)));
+                    // A second seal is created while this exact occurrence remains prepared.
+                    var alternate0=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,id0,source),expiry);
                     int beforeKeyCalls=keys.calls;
-                    assertFalse(checkpointA.stage(lease,id0,graph,List.of(),e1));
                     assertTrue(checkpointA.stage(lease,id0,graph,List.of(),e0));
                     assertEquals(beforeKeyCalls,keys.calls);
                     assertEquals(1L,root(db,firstIntent).getLong("taskOccurrenceCursor"));
@@ -227,19 +228,23 @@ class ActualNativeMultiRabbitTerminalMongoIT {
                     assertFalse(terminal.complete(lease));
                     assertFalse(occurrences.commitResult(lease,new TaskOccurrenceStore.Occurrence(1,"beta")));
                     // A distinct authentic seal for the same identity cannot replace stage-zero evidence.
-                    var alternate0=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,id0,source),expiry);
                     assertFalse(checkpointA.prepare(lease,id1,graph,List.of(alternate0)));
                     assertTrue(checkpointA.prepare(lease,id1,graph,List.of(e0)));
+                    var e1=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,id1,source),expiry);
                     assertFalse(checkpointA.stage(lease,id1,graph,List.of(e0),e0));
                     assertFalse(checkpointA.stage(lease,id1,graph,List.of(alternate0),e1));
                     Document step1before=db.getCollection(OCCURRENCES).find(eq("_id",firstIntent.executionId()+":1")).first();
+                    Document step0before=db.getCollection(OCCURRENCES).find(eq("_id",firstIntent.executionId()+":0")).first();
+                    assertEquals(1L,step0before.getLong("nativeContinuationFence"));
                     db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document("status",new Document("$ne","PENDING"))));
                     try {
                         assertThrows(NativeMultiResultStore.StoreUnavailable.class,()->checkpointA.stage(lease,id1,graph,List.of(e0),e1));
                         assertEquals(step1before,db.getCollection(OCCURRENCES).find(eq("_id",firstIntent.executionId()+":1")).first());
+                        assertEquals(step0before,db.getCollection(OCCURRENCES).find(eq("_id",firstIntent.executionId()+":0")).first());
                         assertEquals(1L,root(db,firstIntent).getLong("taskOccurrenceCursor"));
                     } finally { db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document())); }
                     assertTrue(checkpointA.stage(lease,id1,graph,List.of(e0),e1));
+                    assertEquals(2L,db.getCollection(OCCURRENCES).find(eq("_id",firstIntent.executionId()+":0")).first().getLong("nativeContinuationFence"));
                     assertFalse(checkpointA.stage(lease,id1,graph,List.of(e0),e1));
                     assertEquals(2L,root(db,firstIntent).getLong("taskOccurrenceCursor"));
                     assertEquals("RUNNING",root(db,firstIntent).getString("status"));
@@ -278,12 +283,12 @@ class ActualNativeMultiRabbitTerminalMongoIT {
                     var graphB=MongoDurableGraphResolver.openVerified(clientB,name,new MongoTemplate(clientB,name).getConverter(),Duration.ofSeconds(5)).orElseThrow();
                     WorkflowVersion secondSource=readSnapshot(runner,graph,db,unknownLease).orElseThrow();
                     Identity u0=identityFrom(secondSource,unknownLease,0),u1=identityFrom(secondSource,unknownLease,1);
-                    var uE0=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,u0,secondSource),expiry);
-                    var uE1=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,u1,secondSource),expiry);
                     assertTrue(checkpointB.prepare(unknownLease,u0,graphB,List.of()));
+                    var uE0=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,u0,secondSource),expiry);
                     assertTrue(checkpointB.stage(unknownLease,u0,graphB,List.of(),uE0));
                     assertFalse(checkpointB.prepare(unknownLease,u1,graphB,List.of(e0)));
                     assertTrue(checkpointB.prepare(unknownLease,u1,graphB,List.of(uE0)));
+                    var uE1=new NativeMultiResultStore.Evidence(NativeCoreQaBridge.sealActualMappedTask(protection,u1,secondSource),expiry);
                     assertTrue(checkpointB.markUnknown(unknownLease,u1,graphB,List.of(uE0)));
                     assertFalse(checkpointB.stage(unknownLease,u1,graphB,List.of(uE0),uE1));
                     assertFalse(checkpointB.complete(unknownLease,graphB,List.of(uE0,uE1)));

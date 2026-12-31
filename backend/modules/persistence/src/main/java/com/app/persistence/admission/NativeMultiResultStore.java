@@ -82,6 +82,7 @@ final class NativeMultiResultStore {
             if (!lease.expiresAt().isAfter(written.toInstant()) || !fresh(evidence,written)) return false;
             Bson filter = and(eligible(lease,id,written), exists("pendingTaskOccurrenceId",false),
                     rootBindingFilter(id,v.binding()));
+            touchPrior(session,evidence,v.rows());
             var update = combine(set(PLAN,v.binding()),set("taskOccurrenceCursor",id.ordinal()),
                     set("pendingTaskOccurrenceId",attemptId(id)),set("updatedAt",written));
             if (collection(ROOTS).updateOne(session,filter,update).getModifiedCount()!=1) throw new StoreUnavailable();
@@ -115,6 +116,7 @@ final class NativeMultiResultStore {
                     || written.before(prepared.getDate("preparedAt")) || (stage && !Date.from(expiry).after(written))) return false;
             Bson filter=and(eligible(lease,id,written),eq(PLAN,v.binding()),
                     eq("taskOccurrenceCursor",id.ordinal()),exact("pendingTaskOccurrenceId",attemptId(id)));
+            touchPrior(session,prior,v.rows());
             Bson rootUpdate=stage?combine(set("taskOccurrenceCursor",id.ordinal()+1),unset("pendingTaskOccurrenceId"),set("updatedAt",written))
                     :combine(set("taskOccurrenceBlocked",true),set("updatedAt",written));
             if (collection(ROOTS).updateOne(session,filter,rootUpdate).getModifiedCount()!=1) throw new StoreUnavailable();
@@ -226,12 +228,31 @@ final class NativeMultiResultStore {
             var expected=new Identity(current.organizationId(),current.definitionId(),current.version(),current.snapshotId(),
                     current.rootExecutionId(),tasks.get(i),i,current.wakeGeneration(),current.fence());
             if(!id.equals(expected)||!identityMatches(row,root,lease,id)||!STAGED.equals(row.get("state"))
+                    ||(row.containsKey("nativeContinuationFence")&&(!(row.get("nativeContinuationFence") instanceof Long serial)
+                    || serial<0L || serial>2L*DurableLinearGraphValidator.MAX_STEPS))
                     ||!(row.get("preparedAt") instanceof Date prepared)||!(row.get("resolvedAt") instanceof Date resolved)
                     ||!(row.get("nativeCiphertextExpiresAt") instanceof Date expiry)||resolved.before(prepared)||resolved.after(now)
                     ||!expiry.after(now)||!expiry.equals(Date.from(entry.expiry()))||Duration.between(resolved.toInstant(),expiry.toInstant()).compareTo(maximumRetention)>0
                     ||encrypted(entry.artifact())==null||!encrypted(entry.artifact()).equals(row.get("nativeCiphertext")))return false;
         }
         return true;
+    }
+    /** Write-touch prior exact evidence so a concurrent destructive writer conflicts rather than
+     * allowing a continuation from a stale snapshot. Actual retention writers still require coordinated policy. */
+    private void touchPrior(ClientSession session,List<Evidence> evidence,List<Document> rows) {
+        for(int i=0;i<evidence.size();i++) {
+            Evidence entry=evidence.get(i); Identity id=entry.artifact().identity(); Document row=rows.get(i);
+            Object previous=row.get("nativeContinuationFence");
+            Bson fence;
+            if(!row.containsKey("nativeContinuationFence")) fence=exists("nativeContinuationFence",false);
+            else if(previous instanceof Long value && value>=0L && value<2L*DurableLinearGraphValidator.MAX_STEPS)
+                fence=and(scalar("nativeContinuationFence",BsonType.INT64),eq("nativeContinuationFence",value));
+            else throw new StoreUnavailable();
+            if(collection(OCCURRENCES).updateOne(session,and(eq("_id",attemptId(id)),exact("organizationId",id.organizationId()),
+                    exact("state",STAGED),eq("nativeCiphertext",encrypted(entry.artifact())),
+                    eq("nativeCiphertextExpiresAt",Date.from(entry.expiry())),fence),
+                    inc("nativeContinuationFence",1L)).getModifiedCount()!=1)throw new StoreUnavailable();
+        }
     }
     private static boolean preparedRow(Document row,Document root,Lease lease,Identity id,Date now){
         return identityMatches(row,root,lease,id)&&"PREPARED".equals(row.get("state"))
