@@ -31,6 +31,8 @@ import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 
 class GlobalExceptionHandlerTest {
@@ -98,11 +100,15 @@ class GlobalExceptionHandlerTest {
         try {
             var mvc = MockMvcBuilders.standaloneSetup(new DiagnosticTestController())
                     .setControllerAdvice(handler).build();
+            // Request JSON explicitly (same as axios), not an unspecified negotiated format.
             mvc.perform(post("/diagnostic").contentType(MediaType.APPLICATION_JSON)
+                            .accept(MediaType.APPLICATION_JSON)
                             .content("{\"token\": \"synthetic-credential\""))
                     .andExpect(status().isBadRequest())
+                    .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                     .andExpect(jsonPath("$.errorCode").value("BAD_REQUEST"))
-                    .andExpect(jsonPath("$.message").value("Malformed JSON request"));
+                    .andExpect(jsonPath("$.message").value("Malformed JSON request"))
+                    .andExpect(content().string(not(containsString("synthetic-credential"))));
 
             MethodParameter param = new MethodParameter(
                     GlobalExceptionHandlerTest.class.getDeclaredMethod("dummyTarget", String.class), 0);
