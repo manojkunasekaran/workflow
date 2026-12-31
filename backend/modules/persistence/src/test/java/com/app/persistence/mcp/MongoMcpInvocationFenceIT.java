@@ -233,7 +233,7 @@ class MongoMcpInvocationFenceIT {
                 seedAuthority(db,org);
                 db.getCollection(SUBJECTS).insertOne(new Document("_id",org+":"+subject).append("schemaVersion",1)
                         .append("organizationId",org).append("subjectId",subject).append("revision",3L)
-                        .append("enabled",true).append(INV_FENCE,0L).append("scopes",List.of("INVOKE")));
+                        .append("enabled",true).append(FENCE,0L).append(INV_FENCE,0L).append("scopes",List.of("INVOKE")));
                 db.getCollection(READY).insertOne(new Document("_id",org).append("schemaVersion",1)
                         .append("ready",true).append(FENCE_READY,true).append(INV_FENCE,0L));
                 db.getCollection(CollectionNames.ORGANIZATIONS).insertOne(new Document("_id",org));
