@@ -297,6 +297,21 @@ class NativeClassifiedResultMongoIT {
                 assertFalse(audit.toJson().contains(KNOWN)); assertFalse(audit.toJson().contains("ciphertext"));
                 assertFalse(audit.toJson().contains("fixture-key-v1")); assertFalse(audit.toJson().contains(operation.toString()));
                 assertNotNull(db.getCollection(DELIVERY).find(eq("_id", audit.get("_id"))).first());
+                // Even an authenticated envelope made by general crypto is not sufficient native evidence.
+                Document original = db.getCollection(OCCURRENCES).find(eq("_id", attempt)).first().get("nativeCiphertext", Document.class);
+                byte[] arbitrary = new byte[64]; Arrays.fill(arbitrary, (byte) 'X');
+                Envelope wrong = protection.seal(id.context(), arbitrary);
+                Arrays.fill(arbitrary, (byte) 0);
+                Document invalid = new Document(original).append("wrappedDataKey", new Binary(wrong.wrappedDataKey()))
+                        .append("nonce", new Binary(wrong.nonce())).append("ciphertext", new Binary(wrong.ciphertext()));
+                // Synthetic replacement mimics an inconsistent producer; access must deny
+                // authenticated plaintext not in the native lowercase SHA-256 hex format.
+                db.getCollection(OCCURRENCES).updateOne(eq("_id", attempt), combine(set("nativeCiphertext", invalid),
+                        inc("nativePayloadRevision", 1L)));
+                assertTrue(access.open("recovery-service", id, UUID.randomUUID()).isEmpty());
+                assertEquals(calls + 4, keys.calls);
+                db.getCollection(OCCURRENCES).updateOne(eq("_id", attempt), combine(set("nativeCiphertext", original),
+                        inc("nativePayloadRevision", 1L)));
                 // Actual coordinated authority changes; key and actor grant are distinct fields.
                 var writer = new AdmissionTransactionRunner(client, clock, limits);
                 var revoke = writer.run((session, now) -> {
@@ -325,9 +340,9 @@ class NativeClassifiedResultMongoIT {
                 assertInstanceOf(AdmissionTransactionRunner.Committed.class, restore);
                 clock.advance(Duration.ofSeconds(600));
                 assertTrue(access.open("recovery-service", id, UUID.randomUUID()).isEmpty());
-                assertEquals(calls + 1, keys.calls);
-                assertEquals(events + 1, db.getCollection(JOURNAL).countDocuments());
-                assertEquals(deliveries + 1, db.getCollection(DELIVERY).countDocuments());
+                assertEquals(calls + 4, keys.calls);
+                assertEquals(events + 2, db.getCollection(JOURNAL).countDocuments());
+                assertEquals(deliveries + 2, db.getCollection(DELIVERY).countDocuments());
                 System.out.println("PASS: actual classified access authorization, JCA after commit, duplicate and foreign/revoked/key-revoked/expired denial, audit rollback without key call");
             } finally { db.drop(); }
         }

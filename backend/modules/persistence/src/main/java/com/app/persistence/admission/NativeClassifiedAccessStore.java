@@ -75,7 +75,7 @@ final class NativeClassifiedAccessStore {
                     (action, context) -> action == ClassifiedPayloadProtection.Action.OPEN
                             && identity.context().equals(context), 64);
             plaintext = protection.open(identity.context(), allowed.envelope());
-            if (plaintext.length != 64 || !current(actor, identity, allowed)) return Optional.empty();
+            if (!nativeFormat(plaintext) || !current(actor, identity, allowed)) return Optional.empty();
             byte[] transferred = plaintext;
             plaintext = null;
             return Optional.of(transferred);
@@ -168,7 +168,7 @@ final class NativeClassifiedAccessStore {
         var metadata = new PayloadMetadata(id.context(), version, created.toInstant(), expires.toInstant(),
                 PayloadState.STORED, hold, payloadRevision);
         if (ClassifiedPayloadLifecycle.evaluate(intent, scope.grant(), metadata, scope.key(), retention, now)
-                != Decision.ELIGIBLE_FOR_FENCED_OPERATION) return null;
+                != ClassifiedPayloadLifecycle.Decision.ELIGIBLE_FOR_FENCED_OPERATION) return null;
         return new Snapshot(intent, envelope, expires.toInstant(), scope.grant().validUntil(), revision);
     }
 
@@ -181,6 +181,12 @@ final class NativeClassifiedAccessStore {
                 && Long.valueOf(id.ordinal()).equals(row.get("ordinal"))
                 && Long.valueOf(id.wakeGeneration()).equals(row.get("wakeGeneration"))
                 && Long.valueOf(id.fence()).equals(row.get("workerFence"));
+    }
+
+    private static boolean nativeFormat(byte[] bytes) {
+        if (bytes.length != 64) return false;
+        for (byte b : bytes) if (!(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f')) return false;
+        return true;
     }
 
     private static boolean same(Envelope a, Envelope b) {
