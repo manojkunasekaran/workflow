@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Connection, Edge, NodeChange } from '@xyflow/react';
-import { AlertTriangle, Loader2, RefreshCw, XCircle } from 'lucide-react';
+import { Loader2, RefreshCw, XCircle } from 'lucide-react';
 import { ExecutionHeader } from '@/features/executions/ExecutionHeader';
+import { UnavailableExecutionSnapshot } from '@/features/executions/UnavailableExecutionSnapshot';
 import {
     loadExecutionGraph,
     type ExecutionGraphData,
@@ -66,9 +67,9 @@ export function ExecutionView({
                 setError(null);
                 setData(graph);
                 resetCanvas(graph.nodes, graph.edges);
-            } catch (err) {
+                if (!graph.definition) setDialogState({ executionId: id, taskId: null, open: false });
+            } catch {
                 if (seq !== loadSeqRef.current) return;
-                console.error('Failed to load execution graph', err);
                 setError('Failed to load execution details');
                 setData(null);
             } finally {
@@ -97,10 +98,10 @@ export function ExecutionView({
                 setError(null);
                 setData(graph);
                 resetCanvas(graph.nodes, graph.edges);
+                if (!graph.definition) setDialogState({ executionId, taskId: null, open: false });
             })
-            .catch((err) => {
+            .catch(() => {
                 if (seq !== loadSeqRef.current) return;
-                console.error('Failed to load execution graph', err);
                 setError('Failed to load execution details');
                 setData(null);
             })
@@ -145,8 +146,8 @@ export function ExecutionView({
                     if (TERMINAL_STATUSES.has(payload.status) || payload.status === 'PAUSED') {
                         void refreshExecution();
                     }
-                } catch (err) {
-                    console.warn('Failed to parse execution SSE event', err);
+                } catch {
+                    // Ignore malformed stream messages without exposing their content.
                 }
             });
 
@@ -177,7 +178,7 @@ export function ExecutionView({
     }, [executionId, refreshExecution]);
 
     const executionNodeStatuses = useMemo(() => {
-        if (!data) return undefined;
+        if (!data?.definition) return undefined;
         const taskIds = data.definition.tasks.map((task) => task.taskId);
         return buildExecutionNodeStatusMap(data.taskExecutions, taskIds);
     }, [data]);
@@ -196,8 +197,9 @@ export function ExecutionView({
     if (isLoading || isSwitchingExecution) {
         return (
             <div className="flex h-full flex-col bg-background">
-                <div className="flex flex-1 items-center justify-center">
-                    <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+                <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 aria-hidden className="h-5 w-5 animate-spin" />
+                    Loading execution details
                 </div>
             </div>
         );
@@ -208,7 +210,8 @@ export function ExecutionView({
             <div data-testid="execution-error-view" className="flex h-full flex-col bg-background">
                 <div className="flex flex-1 flex-col items-center justify-center gap-4">
                     <XCircle className="h-12 w-12 text-destructive" />
-                    <p className="text-muted-foreground">{error ?? 'Execution not found'}</p>
+                    <p role="alert" className="text-muted-foreground">{error ?? 'Execution not found'}</p>
+                    <Button variant="outline" onClick={() => void refreshExecution()} disabled={isRefreshing}>Retry</Button>
                     {onBack ? (
                         <Button variant="outline" onClick={onBack}>
                             Back
@@ -227,7 +230,6 @@ export function ExecutionView({
                     definition={data.definition}
                     onRefresh={() => void refreshExecution()}
                     isRefreshing={isRefreshing}
-                    isVersionFallback={data.isVersionFallback}
                     onBack={onBack}
                     embedded={embedded}
                 />
@@ -239,68 +241,64 @@ export function ExecutionView({
                         onClick={() => void refreshExecution()}
                         disabled={isRefreshing}
                     >
-                        <RefreshCw className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
-                        Refresh
+                        <RefreshCw aria-hidden className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
+                        {data.definition ? 'Refresh' : 'Retry snapshot'}
                     </Button>
                 </div>
             )}
 
-            {data.isVersionFallback ? (
-                <div
-                    data-testid="execution-version-fallback-banner"
-                    role="status"
-                    className="flex flex-wrap items-center gap-2 border-b border-warning/30 bg-warning-muted/30 px-4 py-2 text-xs text-foreground sm:px-6"
-                >
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-warning" aria-hidden />
-                    <span>
-                        {`Pinned snapshot ${data.fallbackVersion != null ? `v${data.fallbackVersion}` : ''} could not be loaded. Displaying the current draft definition instead.`}
-                    </span>
-                </div>
-            ) : null}
-
-            <div data-testid="execution-canvas-container" className="relative min-h-0 min-w-0 flex-1">
-                <WorkflowCanvas
+            {!data.definition ? (
+                <UnavailableExecutionSnapshot
                     key={executionId}
-                    nodes={nodes}
-                    chainEdges={edges}
-                    readOnly
-                    enableTaskSelection
-                    executionNodeStatuses={executionNodeStatuses}
-                    onNodesChange={handleNodesChange}
-                    onChainEdgesChange={noop}
-                    onGraphConnect={noop as (c: Connection) => void}
-                    onRouteEdgeRemove={noop as (e: Edge) => void}
-                    onAddTaskClick={noop}
-                    onBranchAddClick={noop}
-                    onEdgeInsert={noop as (e: Edge) => void}
-                    onEdgeDelete={noop as (e: Edge) => void}
-                    onTaskSelect={(id) => {
-                        if (!id) {
-                            setDialogState({ executionId, taskId: null, open: false });
-                            return;
-                        }
-                        setDialogState({ executionId, taskId: id, open: true });
-                    }}
-                    onTaskDelete={noop}
-                    onTidyUp={noop}
-                />
-
-                <TaskExecutionDialog
-                    open={dialogOpen}
-                    taskId={selectedTaskId}
-                    definition={data.definition}
                     execution={data.execution}
                     taskExecutions={data.taskExecutions}
-                    onOpenChange={(open) =>
-                        setDialogState((prev) => ({
-                            executionId,
-                            taskId: prev.executionId === executionId ? prev.taskId : null,
-                            open,
-                        }))
-                    }
-                    onRefresh={() => void refreshExecution()}
+                    taskRecordsUnavailable={data.taskRecordsUnavailable}
                 />
-            </div>
+            ) : (
+                <div data-testid="execution-canvas-container" className="relative min-h-0 min-w-0 flex-1">
+                    <WorkflowCanvas
+                        key={executionId}
+                        nodes={nodes}
+                        chainEdges={edges}
+                        readOnly
+                        enableTaskSelection
+                        executionNodeStatuses={executionNodeStatuses}
+                        onNodesChange={handleNodesChange}
+                        onChainEdgesChange={noop}
+                        onGraphConnect={noop as (c: Connection) => void}
+                        onRouteEdgeRemove={noop as (e: Edge) => void}
+                        onAddTaskClick={noop}
+                        onBranchAddClick={noop}
+                        onEdgeInsert={noop as (e: Edge) => void}
+                        onEdgeDelete={noop as (e: Edge) => void}
+                        onTaskSelect={(id) => {
+                            if (!id) {
+                                setDialogState({ executionId, taskId: null, open: false });
+                                return;
+                            }
+                            setDialogState({ executionId, taskId: id, open: true });
+                        }}
+                        onTaskDelete={noop}
+                        onTidyUp={noop}
+                    />
+
+                    <TaskExecutionDialog
+                        open={dialogOpen}
+                        taskId={selectedTaskId}
+                        definition={data.definition}
+                        execution={data.execution}
+                        taskExecutions={data.taskExecutions}
+                        onOpenChange={(open) =>
+                            setDialogState((prev) => ({
+                                executionId,
+                                taskId: prev.executionId === executionId ? prev.taskId : null,
+                                open,
+                            }))
+                        }
+                        onRefresh={() => void refreshExecution()}
+                    />
+                </div>
+            )}
         </div>
     );
 }

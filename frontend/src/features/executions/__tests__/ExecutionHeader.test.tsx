@@ -9,7 +9,7 @@ import type { WorkflowDefinition } from '@/types/api';
 
 function renderHeader(
     executionOverrides: Partial<WorkflowExecution> = {},
-    isVersionFallback = false,
+    snapshotUnavailable = false,
 ) {
     const execution: WorkflowExecution = {
         id: 'exec-1',
@@ -21,7 +21,7 @@ function renderHeader(
         endTime: '2026-12-24T10:00:05Z',
         ...executionOverrides,
     };
-    const definition: WorkflowDefinition = {
+    const definition: WorkflowDefinition | null = snapshotUnavailable ? null : {
         id: 'wf-def-1',
         name: 'Payment Pipeline',
         tasks: [],
@@ -34,7 +34,6 @@ function renderHeader(
                     execution={execution}
                     definition={definition}
                     onRefresh={vi.fn()}
-                    isVersionFallback={isVersionFallback}
                 />
             </MemoryRouter>
         </TooltipProvider>,
@@ -55,12 +54,14 @@ describe('ExecutionHeader', () => {
         expect(link).toHaveAttribute('href', '/workflows/wf-def-1');
     });
 
-    it('[Negative] renders warning variant on version badge when isVersionFallback is true', () => {
+    it('[Negative] renders warning variant on version badge and retry action when pinned snapshot is unavailable', () => {
         renderHeader({ workflowVersion: 9 }, true);
 
         const versionBadge = screen.getByTestId('execution-workflow-version-badge');
         expect(versionBadge).toHaveTextContent('v9');
         expect(versionBadge.className).toContain('bg-warning-muted');
+        expect(screen.getByRole('button', { name: 'Retry snapshot' })).toBeInTheDocument();
+        expect(screen.queryByTestId('open-workflow-definition-link')).not.toBeInTheDocument();
     });
 
     it('[Edge] renders Draft badge and omits version badge when workflowVersion is null, falling back to workflowId link', () => {
