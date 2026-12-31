@@ -109,6 +109,9 @@ jobs:
       - name: Strict lint (credential scope)
         run: yarn eslint src/features/settings/components/CredentialsList.tsx src/features/settings/components/__tests__/CredentialsList.test.tsx --max-warnings 0
 
+      - name: Strict lint (AI proposal review)
+        run: yarn eslint src/features/workflow/components/ai-proposal --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 
