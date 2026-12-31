@@ -4,6 +4,8 @@ import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.service.auth.AuthSessionService;
+import com.app.api.service.auth.UserAuthService;
+import com.app.api.service.auth.OrganizationMembershipService;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.dto.OAuthAuthorizeRequest;
 import com.app.api.dto.OAuthAuthorizeResponse;
@@ -15,6 +17,9 @@ import com.app.api.service.IntegrationCredentialService;
 import com.app.common.connector.ConnectorManifest;
 import com.app.common.connector.ConnectorScope;
 import com.app.common.entity.AuthSession;
+import com.app.common.entity.UserAccount;
+import com.app.common.exception.AccessDeniedException;
+import com.app.common.exception.UnauthorizedException;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.OAuthState;
 import com.app.common.exception.ResourceNotFoundException;
@@ -73,6 +78,8 @@ public class ConnectorOAuthController {
     private final EncryptionService encryptionService;
     private final OrganizationAccess organizationAccess;
     private final AuthSessionService authSessionService;
+    private final UserAuthService userAuthService;
+    private final OrganizationMembershipService membershipService;
     private final WorkflowSecurityProperties securityProperties;
 
     /** Managed client only. Secrets never travel in the query string; bring-your-own clients use the POST variant. */
@@ -99,21 +106,27 @@ public class ConnectorOAuthController {
             @RequestParam String code, @RequestParam String state, HttpServletRequest request) {
         OAuthState oauthState = stateRepository.findById(state).orElse(null);
 
-        if (oauthState == null || oauthState.getExpiresAt().isBefore(Instant.now())) {
+        if (oauthState == null || oauthState.getExpiresAt() == null
+                || !oauthState.getExpiresAt().isAfter(Instant.now())) {
             log.warn("OAuth2 callback received with invalid or expired state");
-            stateRepository.deleteById(state);
             return buildErrorRedirect("State token is invalid or expired. Please try connecting again.");
         }
 
-        // State is single use: consume it before any further check.
-        stateRepository.deleteById(state);
-
         // Login CSRF defence: the browser completing the callback must hold a session of the user who started it.
         // The callback path is excluded from SessionOrganizationContextFilter, so the session is resolved here.
-        if (!isInitiatingUserSession(oauthState, request)) {
-            log.warn("OAuth2 callback rejected: session does not match the user who started connector {}",
-                    oauthState.getConnectorId());
+        if (!isAuthorizedInitiatingSession(oauthState, request)) {
+            log.warn("OAuth2 callback rejected: initiating session or tenant not authorized");
             return buildErrorRedirect("Connection could not be verified. Please start the connection again from this browser.");
+        }
+
+        // Consume exactly one still-unexpired, bound state after current authority checks.
+        // A rejected callback must not destroy another actor's pending state.
+        long consumed = stateRepository.deleteByIdAndInitiatingUserIdAndOrganizationIdAndConnectorIdAndExpiresAtAfter(
+                state, oauthState.getInitiatingUserId(), oauthState.getOrganizationId(),
+                oauthState.getConnectorId(), Instant.now());
+        if (consumed != 1L) {
+            log.warn("OAuth2 callback rejected: state unavailable");
+            return buildErrorRedirect("State token is invalid or expired. Please try connecting again.");
         }
 
         String orgId = oauthState.getOrganizationId();
@@ -155,10 +168,7 @@ public class ConnectorOAuthController {
             Map<String, Object> tokenResponse = response.getBody();
 
             if (tokenResponse == null || !tokenResponse.containsKey("access_token")) {
-                log.error(
-                        "OAuth2 token exchange failed for connector {}: invalid response body: {}",
-                        oauthState.getConnectorId(),
-                        tokenResponse);
+                log.error("OAuth2 token exchange failed: invalid provider response");
                 return buildErrorRedirect("Token exchange failed: provider returned an invalid response.");
             }
 
@@ -168,40 +178,53 @@ public class ConnectorOAuthController {
                 OrganizationContext.setOrganizationId(orgId);
                 credentialService.verifyConnection(savedCredentialId);
             } catch (Exception verifyEx) {
-                log.warn("OAuth credential saved but verify failed for {}: {}", savedCredentialId, verifyEx.getMessage());
+                log.warn("OAuth2 credential saved but verification failed");
             } finally {
                 OrganizationContext.clear();
             }
 
-            log.info(
-                    "OAuth2 credential saved successfully for connector: {}, credentialId: {}",
-                    oauthState.getConnectorId(),
-                    savedCredentialId);
+            log.info("OAuth2 credential saved successfully");
 
             String connectorLabel = URLEncoder.encode(manifest.getDisplayName(), StandardCharsets.UTF_8);
             return new RedirectView(getFrontendUrl() + "/oauth-callback?status=success&credentialId=" + savedCredentialId
                     + "&connector=" + connectorLabel);
 
         } catch (Exception e) {
-            log.error("OAuth2 token exchange failed for connector: {}", oauthState.getConnectorId(), e);
-            return buildErrorRedirect("Token exchange failed: " + e.getMessage());
+            // Provider/client exceptions can contain credentials, codes, response bodies or URLs.
+            log.error("OAuth2 token exchange failed");
+            return buildErrorRedirect("Token exchange failed. Please start the connection again.");
         }
     }
 
     /**
-     * True only when the request carries a valid session belonging to the user who started the flow.
-     * States created before this binding existed have no initiating user and fail closed.
+     * The filter-exempt callback independently checks the same current account mode and
+     * tenant access as a normal authenticated request, in addition to the state actor.
      */
-    private boolean isInitiatingUserSession(OAuthState oauthState, HttpServletRequest request) {
+    private boolean isAuthorizedInitiatingSession(OAuthState oauthState, HttpServletRequest request) {
         String initiatingUserId = oauthState.getInitiatingUserId();
-        if (initiatingUserId == null || initiatingUserId.isBlank()) {
+        String organizationId = oauthState.getOrganizationId();
+        if (!hasText(initiatingUserId) || !hasText(organizationId)) {
             return false;
         }
-        return authSessionService.readSessionTokenFromCookie(request)
+        AuthSession session = authSessionService.readSessionTokenFromCookie(request)
                 .flatMap(authSessionService::findValidSession)
-                .map(AuthSession::getUserId)
-                .map(userId -> initiatingUserId.equals(userId.toHexString()))
-                .orElse(false);
+                .orElse(null);
+        if (session == null || session.getUserId() == null
+                || !initiatingUserId.equals(session.getUserId().toHexString())
+                || !organizationId.equals(session.getActiveOrganizationId())) {
+            return false;
+        }
+        try {
+            // requireUser enforces the current configured account sign-in mode.
+            UserAccount account = userAuthService.requireUser(session.getUserId());
+            if (!session.getUserId().equals(account.getId())) {
+                return false;
+            }
+            membershipService.assertCanAccessOrganization(account.getId(), organizationId, account.isPlatformAdmin());
+            return organizationRepository.existsById(organizationId);
+        } catch (UnauthorizedException | AccessDeniedException denied) {
+            return false;
+        }
     }
 
     private String beginAuthorization(
@@ -274,7 +297,8 @@ public class ConnectorOAuthController {
                 .build(false)
                 .toUriString();
 
-        log.info("Initiating OAuth2 flow for connector: {}, state: {}", connectorId, state.getId());
+        // Authorization state is a one-time secret, never a diagnostic identifier.
+        log.info("Initiating OAuth2 flow");
         return authUrl;
     }
 
