@@ -38,16 +38,16 @@ class MongoMcpGrantLookupIT {
                 String token = "wap_mcp_v1_" + Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
                 String digest = McpServicePrincipalVerifier.digestForLookup(token).orElseThrow();
                 Instant now = Instant.parse("2026-12-30T12:00:00Z");
-                db.getCollection(TOKENS).insertOne(new Document("_id",digest).append("credentialId","cred")
+                db.getCollection(TOKENS).insertOne(new Document("_id",digest).append("schemaVersion",1).append("credentialId","cred")
                         .append("organizationId","org-a").append("credentialRevision",7L).append("revoked",false)
                         .append("notBefore",Date.from(now.minusSeconds(1))).append("expiresAt",Date.from(now.plusSeconds(60))));
-                db.getCollection(CREDENTIALS).insertOne(new Document("_id","cred").append("organizationId","org-a")
+                db.getCollection(CREDENTIALS).insertOne(new Document("_id","cred").append("schemaVersion",1).append("organizationId","org-a")
                         .append("subjectId","subject").append("revision",7L).append("policyRevision",4L)
                         .append("subjectRevision",3L).append("currentDigest",digest).append("enabled",true)
                         .append("scopes",List.of("DISCOVER","INVOKE")));
-                db.getCollection(ORGANIZATIONS).insertOne(new Document("_id","org-a").append("revision",4L)
+                db.getCollection(ORGANIZATIONS).insertOne(new Document("_id","org-a").append("schemaVersion",1).append("revision",4L)
                         .append("enabled",true).append("inboundEnabled",true).append("scopes",List.of("DISCOVER","INVOKE")));
-                db.getCollection(SUBJECTS).insertOne(new Document("_id","org-a:subject").append("organizationId","org-a")
+                db.getCollection(SUBJECTS).insertOne(new Document("_id","org-a:subject").append("schemaVersion",1).append("organizationId","org-a")
                         .append("subjectId","subject").append("revision",3L).append("enabled",true)
                         .append("scopes",List.of("DISCOVER")));
                 var lookup = new MongoMcpGrantLookup(client,db);
@@ -65,7 +65,17 @@ class MongoMcpGrantLookupIT {
                 assertEquals(1,tokens.countDocuments());
                 assertEquals(11000,assertThrows(MongoWriteException.class,
                         () -> tokens.insertOne(new Document("_id",digest))).getCode());
+                // All subsequent direct edits are synthetic fault injection, never permissible production writers.
                 tokens.updateOne(eq("_id",digest),set("revoked",false));
+                tokens.updateOne(eq("_id",digest),set("organizationId","org-b"));
+                assertTrue(verifier.verify(token,Scope.DISCOVER).isEmpty());
+                tokens.updateOne(eq("_id",digest),set("organizationId","org-a"));
+                tokens.updateOne(eq("_id",digest),set("credentialRevision",7)); // BSON Int32, not Int64
+                assertTrue(verifier.verify(token,Scope.DISCOVER).isEmpty());
+                tokens.updateOne(eq("_id",digest),set("credentialRevision",7L));
+                tokens.updateOne(eq("_id",digest),set("schemaVersion",2));
+                assertTrue(verifier.verify(token,Scope.DISCOVER).isEmpty());
+                tokens.updateOne(eq("_id",digest),set("schemaVersion",1));
                 var creds = db.getCollection(CREDENTIALS);
                 var orgs = db.getCollection(ORGANIZATIONS);
                 var subjects = db.getCollection(SUBJECTS);

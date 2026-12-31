@@ -87,7 +87,8 @@ public final class MongoMcpGrantLookup implements GrantLookup {
                 .collation(com.mongodb.client.model.Collation.builder().locale("simple").build())
                 .limit(2).maxTime(1500, TimeUnit.MILLISECONDS).into(new ArrayList<>());
         if (matches.isEmpty()) return null;
-        if (matches.size() != 1 || !key.equals(string(matches.getFirst(), "_id")))
+        if (matches.size() != 1 || !key.equals(string(matches.getFirst(), "_id"))
+                || !Integer.valueOf(1).equals(matches.getFirst().get("schemaVersion")))
             throw new IllegalStateException("Invalid MCP authority data");
         return matches.getFirst();
     }
