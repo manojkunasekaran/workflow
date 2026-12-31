@@ -476,6 +476,124 @@ class SourceFencedManualAdmissionMongoIT {
         }
     }
 
+    @Test
+    void actualMemberRevocationFencesStaleAdmissionAndAuditsExactlyOnce() throws Exception {
+        assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
+        String port=System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        int number=Integer.parseInt(port); assertTrue(number>0 && number<=65535);
+        var uri=new ConnectionString("mongodb://127.0.0.1:"+number
+                +"/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                +"&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
+                +"&connectTimeoutMS=5000&socketTimeoutMS=10000");
+        var observer=new SourceGuardCommandObserver();
+        var settings=MongoClientSettings.builder().applyConnectionString(uri).addCommandListener(observer).build();
+        try(var clientA=MongoClients.create(settings);var clientB=MongoClients.create(uri)){
+            var hello=clientA.getDatabase("admin").runCommand(new Document("hello",1));
+            assertEquals("wap-qa-rs",hello.getString("setName")); assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
+            String name="wap_qa_member_revoke_"+UUID.randomUUID().toString().replace("-","");
+            var db=clientA.getDatabase(name); var template=new MongoTemplate(clientA,name);
+            var mapper=new WorkflowVersionSnapshotMapper();
+            String org=new ObjectId().toHexString(),foreign=new ObjectId().toHexString(),workflow=UUID.randomUUID().toString();
+            var admin=user(SignInMethod.OAUTH,false); var target=user(SignInMethod.OAUTH,false);
+            var otherAdmin=user(SignInMethod.OAUTH,false); var platform=user(SignInMethod.OAUTH,true);
+            var foreignUser=user(SignInMethod.OAUTH,false);
+            var adminMember=membership(admin,org,OrganizationRole.ORGANIZATION_ADMIN);
+            var targetMember=membership(target,org,OrganizationRole.MEMBER);
+            var otherAdminMember=membership(otherAdmin,org,OrganizationRole.ORGANIZATION_ADMIN);
+            var platformMember=membership(platform,org,OrganizationRole.MEMBER);
+            var foreignMember=membership(foreignUser,foreign,OrganizationRole.MEMBER);
+            var def=definition(workflow,org,130);
+            var adminScope=ScopedSourceWriteFence.Scope.actor(admin.getId());
+            var targetScope=ScopedSourceWriteFence.Scope.actor(target.getId());
+            var orgScope=ScopedSourceWriteFence.Scope.organization(org);
+            byte[] key=new byte[32]; Arrays.fill(key,(byte)83);
+            var pool=Executors.newSingleThreadExecutor();
+            try{
+                template.insert(organization(org)); template.insert(organization(foreign));
+                for(var account:List.of(admin,target,otherAdmin,platform,foreignUser)) template.insert(account);
+                for(var member:List.of(adminMember,targetMember,otherAdminMember,platformMember,foreignMember)) template.insert(member);
+                template.insert(def); var snapshot=template.insert(snapshot(mapper,def,130,WorkflowVersionSnapshotType.PUBLISHED,target));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).createIndex(memberKeys(),new IndexOptions().unique(true).name(MEMBER_INDEX));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).createIndex(versionKeys(),new IndexOptions().unique(true).name(VERSION_INDEX));
+                var admit=ManualAdmissionStore.openSourceFenced(clientA,name,CLOCK,LIMITS,key,new VerifiedActor(target.getId(),org),Duration.ofSeconds(5)).orElseThrow();
+                admit.createSchemaForVerifiedEmptyFixture();
+                db.getCollection(GUARDS).insertOne(new Document("_id",org).append("state","ACTIVE")
+                        .append("revision",1L).append("zone","UTC").append("daily",3L).append("monthly",3L)
+                        .append("testDaily",0L).append("testMonthly",0L).append("admissionSequence",0L));
+                db.createCollection(ScopedSourceWriteFence.COLLECTION);
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(fixtureRow(adminScope),fixtureRow(targetScope),fixtureRow(orgScope)));
+                db.createCollection(MemberRevocationStore.GRANTS); db.createCollection(MemberRevocationStore.OPERATIONS);
+                var writer=MemberRevocationStore.openVerified(clientB,name,CLOCK,LIMITS,key,new VerifiedActor(admin.getId(),org),Duration.ofSeconds(5)).orElseThrow();
+                assertTrue(MemberRevocationStore.openVerified(clientB,"non-fixture",CLOCK,LIMITS,key,new VerifiedActor(admin.getId(),org),Duration.ofSeconds(5)).isEmpty());
+                String adminRef=admin.getId().toHexString(),targetRef=target.getId().toHexString();
+                var cmd=new MemberRevocationStore.Command(org,adminRef,target.getId(),targetMember.getId(),1L,"opaque-member-request-qa");
+                var grants=db.getCollection(MemberRevocationStore.GRANTS);
+                String grantId=writer.grantKey(org,adminRef);
+                var grant=new Document("_id",grantId).append("organizationId",org).append("actorRef",adminRef)
+                        .append("state","ACTIVE").append("revision",1L).append("fence",0L).append("canRevokeMember",true);
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(cmd).decision());
+                grants.insertOne(grant);
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(new MemberRevocationStore.Command(org,adminRef,admin.getId(),adminMember.getId(),1L,"self")).decision());
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(new MemberRevocationStore.Command(org,adminRef,otherAdmin.getId(),otherAdminMember.getId(),1L,"admin")).decision());
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(new MemberRevocationStore.Command(org,adminRef,platform.getId(),platformMember.getId(),1L,"platform")).decision());
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(new MemberRevocationStore.Command(org,adminRef,foreignUser.getId(),foreignMember.getId(),1L,"foreign")).decision());
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(new MemberRevocationStore.Command(org,adminRef,target.getId(),targetMember.getId(),2L,"stale-grant")).decision());
+                var members=db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS);
+                var targetOriginal=members.find(eq("_id",targetMember.getId())).first();
+                var targetAccount=db.getCollection(CollectionNames.USER_ACCOUNTS).find(eq("_id",target.getId())).first();
+                var immutable=db.getCollection(CollectionNames.WORKFLOW_VERSIONS).find(eq("_id",snapshot.getId())).first();
+                assertEquals(5L,members.countDocuments());
+                assertEquals(0L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(grant,grants.find(eq("_id",grantId)).first());
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).deleteOne(eq("_id",targetScope.guardId()));
+                assertEquals(MemberRevocationStore.Decision.UNAVAILABLE,writer.revoke(cmd).decision());
+                assertEquals(targetOriginal,members.find(eq("_id",targetMember.getId())).first());
+                db.getCollection(ScopedSourceWriteFence.COLLECTION).insertOne(fixtureRow(targetScope));
+                var existing=new Command(org,targetRef,workflow,null,"before-revoke");
+                assertEquals(ACCEPTED,admit.admit(existing).decision());
+                var beforeAdmin=row(db,adminScope); var beforeTarget=row(db,targetScope); var beforeOrg=row(db,orgScope);
+                // Server validation on final delivery rejects all prior member, guard, ledger and audit writes.
+                db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document("sinkId","FAIL_QA_VALIDATOR")));
+                assertEquals(MemberRevocationStore.Decision.UNAVAILABLE,writer.revoke(cmd).decision());
+                assertEquals(targetOriginal,members.find(eq("_id",targetMember.getId())).first());
+                assertEquals(beforeAdmin,row(db,adminScope)); assertEquals(beforeTarget,row(db,targetScope)); assertEquals(beforeOrg,row(db,orgScope));
+                assertEquals(grant,grants.find(eq("_id",grantId)).first());
+                assertEquals(0L,db.getCollection(MemberRevocationStore.OPERATIONS).countDocuments());
+                assertEquals(1L,db.getCollection(JOURNAL).countDocuments()); assertEquals(1L,db.getCollection(DELIVERY).countDocuments());
+                db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document()));
+                var revoked=new AtomicReference<MemberRevocationStore.Outcome>();
+                var denied=race(pool,observer,()->admit.admit(new Command(org,targetRef,workflow,null,"before-revoke-race")),
+                        ()->revoked.set(writer.revoke(cmd)));
+                assertEquals(MemberRevocationStore.Decision.ACCEPTED,revoked.get().decision());
+                assertEquals(DENIED,denied.decision()); assertNull(denied.rootId());
+                assertEquals(DENIED,admit.admit(existing).decision());
+                assertNull(members.find(eq("_id",targetMember.getId())).first());
+                assertEquals(4L,members.countDocuments());
+                assertEquals(targetAccount,db.getCollection(CollectionNames.USER_ACCOUNTS).find(eq("_id",target.getId())).first());
+                assertEquals(immutable,db.getCollection(CollectionNames.WORKFLOW_VERSIONS).find(eq("_id",snapshot.getId())).first());
+                assertEquals(1L,db.getCollection(ROOTS).countDocuments()); // committed work remains; not cancellation
+                for(Document usage:db.getCollection(USAGE).find()) assertEquals(1L,usage.getLong("count"));
+                var replay=writer.revoke(cmd);
+                assertEquals(MemberRevocationStore.Decision.REPLAYED,replay.decision()); assertEquals(revoked.get().eventId(),replay.eventId());
+                assertEquals(MemberRevocationStore.Decision.CONFLICT,writer.revoke(new MemberRevocationStore.Command(org,adminRef,target.getId(),new ObjectId(),1L,cmd.idempotencyKey())).decision());
+                assertEquals(1L,db.getCollection(MemberRevocationStore.OPERATIONS).countDocuments());
+                assertEquals(2L,db.getCollection(JOURNAL).countDocuments()); assertEquals(2L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(2L,grants.find(eq("_id",grantId)).first().getLong("fence"));
+                var audit=db.getCollection(JOURNAL).find(eq("_id",revoked.get().eventId())).first();
+                assertEquals("MEMBER_REVOKE_QA",audit.get("action"));
+                assertEquals(new Document("previousRole","MEMBER").append("targetUserRef",targetRef),audit.get("metadata"));
+                assertFalse(audit.toJson().contains(cmd.idempotencyKey()));
+                // Exact scoped replay reauthorization after grant revocation.
+                grants.updateOne(eq("_id",grantId),set("state","REVOKED"));
+                assertEquals(MemberRevocationStore.Decision.DENIED,writer.revoke(cmd).decision());
+                assertEquals(2L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(1,observer.writeConflicts.get());
+                System.out.println("PASS: actual non-admin mapped member removal, source actor/target/org guards, stale admission real WriteConflict then denial, no recharge, scoped replay and audit rollback; admin/self/platform/foreign denied, committed work and accounts unchanged");
+            }finally{pool.shutdownNow();assertTrue(pool.awaitTermination(5,TimeUnit.SECONDS));db.drop();}
+        }
+    }
+
     private static <T> T race(ExecutorService pool,SourceGuardCommandObserver observer,Callable<T> read,Runnable write) throws Exception {
         var pause=new Pause();
         assertTrue(observer.next.compareAndSet(null,pause));
