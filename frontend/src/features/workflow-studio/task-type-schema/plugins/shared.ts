@@ -15,7 +15,13 @@ export const TRANSFORM_OPERATIONS = [
     'XML_TO_JSON',
     'STRING_REPLACE',
     'CALCULATE_HASH',
-].map((op) => ({ label: op.replace(/_/g, ' '), value: op }));
+].map((op) => ({
+    label: op.replace(/_/g, ' '),
+    value: op,
+    ...(op === 'CALCULATE_HASH' ? {
+        description: 'SHA-256 is the default. MD5 is a legacy checksum only; do not use it for passwords, signatures, authentication, or security-sensitive integrity checks.',
+    } : {}),
+}));
 
 export const JOIN_FAILURE_STRATEGIES = [
     {

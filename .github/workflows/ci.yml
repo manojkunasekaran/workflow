@@ -118,6 +118,9 @@ jobs:
       - name: Strict lint (use case insights scope)
         run: yarn eslint src/features/integrations/components/UseCaseInsightsSheet.tsx src/features/integrations/components/__tests__/UseCaseInsightsSheet.test.tsx --max-warnings 0
 
+      - name: Strict lint (legacy checksum guidance)
+        run: yarn eslint src/features/workflow-studio/task-type-schema/plugins/shared.ts src/features/workflow-studio/task-config/__tests__/DataTransformChecksumGuidance.test.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 
