@@ -152,7 +152,7 @@ final class TenantExecutionAnalytics {
                             }
                         }
                         case "OUTCOME_UNKNOWN" -> unknown++;
-                        case "RESULT_COMMITTED" -> fixtureResults++;
+                        case "RESULT_COMMITTED" -> otherResults++;
                         default -> { return Optional.empty(); }
                     }
                 }
@@ -162,7 +162,7 @@ final class TenantExecutionAnalytics {
             if(page.size()<bounds.pageSize()) break;
         }
         return Optional.of(new Snapshot(q.startUtc(),q.endUtc(),now,accepted,queued,running,nativeQa,fixtureQa,cancelled,
-                attempts,prepared,encrypted,unknown,fixtureResults));
+                attempts,prepared,encrypted,unknown,otherResults));
     }
 
     static Document windowKeys(){return new Document("organizationId",1).append("acceptedAt",1).append("_id",1);}
