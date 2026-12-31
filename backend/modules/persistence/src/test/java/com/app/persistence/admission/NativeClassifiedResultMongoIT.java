@@ -4,6 +4,7 @@ import com.app.common.util.DataTransformUtils;
 import com.app.crypto.payload.ClassifiedPayloadProtection;
 import com.app.crypto.payload.ClassifiedPayloadProtection.*;
 import com.app.crypto.payload.NativeHashResult;
+import com.app.crypto.payload.ClassifiedPayloadLifecycle;
 import com.app.crypto.payload.NativeHashResult.Identity;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.ClientSession;
@@ -208,6 +209,126 @@ class NativeClassifiedResultMongoIT {
                 assertEquals(3L, db.getCollection(ADMISSIONS).countDocuments());
                 for (Document bucket : db.getCollection(USAGE).find()) assertEquals(1L, bucket.getLong("count"));
                 System.out.println("PASS: actual native utility + JCA ciphertext persisted with fenced cursor and metadata-only audit; rollback, replay, foreign/stale/unknown denied; no business terminal or real KMS");
+            } finally { db.drop(); }
+        }
+    }
+
+    @Test void auditedClassifiedOpenRequiresCurrentExactAuthorityAndDurableEvidence() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + port
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000&socketTimeoutMS=10000");
+        try (var client = MongoClients.create(uri); var reader = MongoClients.create(uri)) {
+            var hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"), hello.getList("hosts", String.class));
+            String name = "wap_qa_native_access_" + UUID.randomUUID().toString().replace("-", "");
+            var db = client.getDatabase(name); var readDb = reader.getDatabase(name);
+            var clock = new MutableClock(Instant.parse("2026-12-30T12:00:00Z"));
+            var limits = new AdmissionTransactionRunner.Limits(10, 3, Duration.ofSeconds(20));
+            var admissions = admissions(client, name, clock, limits);
+            var workers = new WorkerLeaseStore(client, name, clock, limits, Duration.ofSeconds(5));
+            var a = new NativeClassifiedResultStore(client, name, clock, limits, Duration.ofHours(1));
+            FixtureKeyProvider keys = new FixtureKeyProvider();
+            var protection = new ClassifiedPayloadProtection(keys, (action, ctx) -> action == Action.SEAL, 128);
+            byte[] stableKey = new byte[32]; Arrays.fill(stableKey, (byte) 91);
+            try {
+                admissions.createSchemaForVerifiedEmptyFixture();
+                new TaskOccurrenceStore(client, name, clock, limits, 8).createSchemaForVerifiedEmptyFixture();
+                db.createCollection(CONCURRENCY_SLOTS);
+                insertGuard(db, "org-a");
+                var publisher = new DispatchOutboxStore(db, clock,
+                        new Limits(3, Duration.ofSeconds(2), Duration.ofSeconds(1), Duration.ofSeconds(4)));
+                Intent first = admitAndDispatch(admissions, publisher, "org-a", "read");
+                var lease = workers.claimWithTenantConcurrencySlot(first, "worker-a").orElseThrow();
+                var id = identity(first); var expiry = clock.instant().plusSeconds(600);
+                assertTrue(a.prepare(lease, id)); assertTrue(a.stage(lease, id, candidate(protection, id), expiry));
+                String attempt = first.executionId() + ":0";
+                db.getCollection(GUARDS).updateOne(eq("_id", "org-a"), combine(set("classifiedAccessRevision", 1L),
+                        set("classifiedAccessSequence", 0L)));
+                db.getCollection(OCCURRENCES).updateOne(eq("_id", attempt), combine(set("nativePayloadRevision", 1L),
+                        set("nativeAccessSequence", 0L), set("nativeLegalHold", false)));
+                db.createCollection("qa_native_view_grants");
+                db.getCollection("qa_native_view_grants").insertOne(new Document("_id", "recovery-service")
+                        .append("org", "org-a").append("resource", id.context().resourceId())
+                        .append("authorityRevision", 1L).append("keyRevision", 1L)
+                        .append("keyState", "CURRENT").append("revoked", false));
+                NativeClassifiedAccessStore.Authorization auth = (session, actor, requested, key) -> {
+                    Document grant = readDb.getCollection("qa_native_view_grants").find(session, eq("_id", actor)).first();
+                    if (grant == null || !requested.organizationId().equals(grant.get("org"))
+                            || !requested.context().resourceId().equals(grant.get("resource"))
+                            || !"fixture-key-v1".equals(key)) return null;
+                    return new NativeClassifiedAccessStore.Authority(
+                            new ClassifiedPayloadLifecycle.Grant(actor, requested.context(),
+                                    ClassifiedPayloadLifecycle.Operation.OPEN, expiry, grant.getLong("authorityRevision"),
+                                    grant.getBoolean("revoked")),
+                            new ClassifiedPayloadLifecycle.KeyMetadata(requested.organizationId(), Purpose.WORKFLOW_RECOVERY,
+                                    key, ClassifiedPayloadLifecycle.KeyState.valueOf(grant.getString("keyState")), grant.getLong("keyRevision")));
+                };
+                var access = new NativeClassifiedAccessStore(reader, name, clock, limits, stableKey,
+                        new ClassifiedPayloadLifecycle.RetentionLimits(Duration.ofHours(1), Duration.ofMinutes(5)), auth, keys);
+                long events = db.getCollection(JOURNAL).countDocuments(), deliveries = db.getCollection(DELIVERY).countDocuments();
+                int calls = keys.calls;
+                assertTrue(access.open("foreign", id, UUID.randomUUID()).isEmpty());
+                assertTrue(access.open("recovery-service", new Identity("org-b", "definition", 2, "snapshot",
+                        first.executionId(), "task", 0, 0, 1), UUID.randomUUID()).isEmpty());
+                for (String coll : List.of(JOURNAL, DELIVERY)) {
+                    db.runCommand(new Document("collMod", coll).append("validator", new Document("blocked", true)));
+                    assertTrue(access.open("recovery-service", id, UUID.randomUUID()).isEmpty());
+                    assertEquals(calls, keys.calls);
+                    assertEquals(events, db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(deliveries, db.getCollection(DELIVERY).countDocuments());
+                    assertEquals(0L, db.getCollection(GUARDS).find(eq("_id", "org-a")).first().getLong("classifiedAccessSequence"));
+                    assertEquals(0L, db.getCollection(OCCURRENCES).find(eq("_id", attempt)).first().getLong("nativeAccessSequence"));
+                    db.runCommand(new Document("collMod", coll).append("validator", new Document()));
+                }
+                UUID operation = UUID.randomUUID();
+                byte[] result = access.open("recovery-service", id, operation).orElseThrow();
+                try { assertEquals(KNOWN, new String(result, StandardCharsets.US_ASCII)); }
+                finally { Arrays.fill(result, (byte) 0); }
+                assertEquals(calls + 1, keys.calls);
+                assertTrue(access.open("recovery-service", id, operation).isEmpty());
+                assertEquals(calls + 1, keys.calls);
+                var audit = db.getCollection(JOURNAL).find(eq("action", "CLASSIFIED_PAYLOAD_ACCESS_AUTHORIZED")).first();
+                assertNotNull(audit); assertEquals("ACCEPTED", audit.getString("outcome"));
+                assertFalse(audit.toJson().contains(KNOWN)); assertFalse(audit.toJson().contains("ciphertext"));
+                assertFalse(audit.toJson().contains("fixture-key-v1")); assertFalse(audit.toJson().contains(operation.toString()));
+                assertNotNull(db.getCollection(DELIVERY).find(eq("_id", audit.get("_id"))).first());
+                // Actual coordinated authority changes; key and actor grant are distinct fields.
+                var writer = new AdmissionTransactionRunner(client, clock, limits);
+                var revoke = writer.run((session, now) -> {
+                    db.getCollection("qa_native_view_grants").updateOne(session, eq("_id", "recovery-service"),
+                            combine(set("revoked", true), set("authorityRevision", 2L)));
+                    db.getCollection(GUARDS).updateOne(session, eq("_id", "org-a"), set("classifiedAccessRevision", 2L));
+                    return true;
+                });
+                assertInstanceOf(AdmissionTransactionRunner.Committed.class, revoke);
+                assertTrue(access.open("recovery-service", id, UUID.randomUUID()).isEmpty());
+                var keyRevoke = writer.run((session, now) -> {
+                    db.getCollection("qa_native_view_grants").updateOne(session, eq("_id", "recovery-service"),
+                            combine(set("revoked", false), set("authorityRevision", 3L), set("keyRevision", 2L), set("keyState", "REVOKED")));
+                    db.getCollection(GUARDS).updateOne(session, eq("_id", "org-a"), set("classifiedAccessRevision", 3L));
+                    return true;
+                });
+                assertInstanceOf(AdmissionTransactionRunner.Committed.class, keyRevoke);
+                assertTrue(access.open("recovery-service", id, UUID.randomUUID()).isEmpty());
+                // Restore key eligibility only in synthetic fixture, then expire data.
+                var restore = writer.run((session, now) -> {
+                    db.getCollection("qa_native_view_grants").updateOne(session, eq("_id", "recovery-service"),
+                            combine(set("authorityRevision", 4L), set("keyRevision", 3L), set("keyState", "DECRYPT_ONLY")));
+                    db.getCollection(GUARDS).updateOne(session, eq("_id", "org-a"), set("classifiedAccessRevision", 4L));
+                    return true;
+                });
+                assertInstanceOf(AdmissionTransactionRunner.Committed.class, restore);
+                clock.advance(Duration.ofSeconds(600));
+                assertTrue(access.open("recovery-service", id, UUID.randomUUID()).isEmpty());
+                assertEquals(calls + 1, keys.calls);
+                assertEquals(events + 1, db.getCollection(JOURNAL).countDocuments());
+                assertEquals(deliveries + 1, db.getCollection(DELIVERY).countDocuments());
+                System.out.println("PASS: actual classified access authorization, JCA after commit, duplicate and foreign/revoked/key-revoked/expired denial, audit rollback without key call");
             } finally { db.drop(); }
         }
     }
