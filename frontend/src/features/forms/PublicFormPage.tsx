@@ -69,6 +69,10 @@ function PublicFormSession({ slug, testMode }: { slug: string; testMode: boolean
                 sessionToken: view.sessionToken,
             });
             if (active.current) setView(res.next);
+        } catch (e) {
+            // A current submission still reports failure through FormRenderer;
+            // an obsolete session must not publish its diagnostic.
+            if (active.current) throw e;
         } finally {
             submitting.current = false;
         }

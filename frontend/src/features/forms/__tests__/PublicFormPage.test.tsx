@@ -18,8 +18,9 @@ vi.mock('../lib/publicFormRedirect', async importOriginal => ({
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
-    const promise = new Promise<T>(callback => { resolve = callback; });
-    return { promise, resolve };
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((success, failure) => { resolve = success; reject = failure; });
+    return { promise, resolve, reject };
 }
 
 function landing(title: string, sessionToken: string): FormPublicView {
@@ -109,6 +110,54 @@ describe('Public form identity and completion lifecycle', () => {
         await act(async () => submit.resolve({ next: complete('/old-submit') }));
         expect(navigateToPublicFormCompletion).not.toHaveBeenCalled();
         expect(screen.getByRole('heading', { name: 'Second ready' })).toBeInTheDocument();
+    });
+
+    it('ignores a rejected load from a superseded route', async () => {
+        const first = deferred<FormPublicView>();
+        vi.mocked(fetchPublicForm)
+            .mockReturnValueOnce(first.promise)
+            .mockResolvedValueOnce(landing('Second ready', 'second-token'));
+        render(app());
+        await waitFor(() => expect(fetchPublicForm).toHaveBeenCalledWith('first', false));
+        fireEvent.click(screen.getByText('Second form'));
+        await screen.findByRole('heading', { name: 'Second ready' });
+        await act(async () => first.reject(new Error('Old request failed')));
+        expect(screen.queryByText('Old request failed')).not.toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Second ready' })).toBeInTheDocument();
+    });
+
+    it('ignores a rejected submission from a superseded route', async () => {
+        const submit = deferred<FormSubmitResponse>();
+        vi.mocked(fetchPublicForm)
+            .mockResolvedValueOnce(landing('First ready', 'first-token'))
+            .mockResolvedValueOnce(landing('Second ready', 'second-token'));
+        vi.mocked(submitPublicForm).mockReturnValueOnce(submit.promise);
+        render(app());
+        await screen.findByRole('heading', { name: 'First ready' });
+        fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+        await waitFor(() => expect(submitPublicForm).toHaveBeenCalledTimes(1));
+        fireEvent.click(screen.getByText('Second form'));
+        await screen.findByRole('heading', { name: 'Second ready' });
+        await act(async () => submit.reject(new Error('Old submit failed')));
+        expect(screen.queryByText('Old submit failed')).not.toBeInTheDocument();
+        expect(navigateToPublicFormCompletion).not.toHaveBeenCalled();
+    });
+
+    it('blocks duplicate interaction while submitting and reports current failure for retry', async () => {
+        const submit = deferred<FormSubmitResponse>();
+        vi.mocked(fetchPublicForm).mockResolvedValue(landing('Current ready', 'current-token'));
+        vi.mocked(submitPublicForm).mockReturnValueOnce(submit.promise);
+        render(app());
+        await screen.findByRole('heading', { name: 'Current ready' });
+        fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+        const pending = screen.getByRole('button', { name: 'Submitting…' });
+        expect(pending).toBeDisabled();
+        fireEvent.click(pending);
+        expect(submitPublicForm).toHaveBeenCalledTimes(1);
+        await act(async () => submit.reject(new Error('Try again later')));
+        expect(screen.getByText('Try again later')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Continue' })).toBeEnabled();
+        expect(navigateToPublicFormCompletion).not.toHaveBeenCalled();
     });
 
     it('navigates once after a current submission commits COMPLETE', async () => {
