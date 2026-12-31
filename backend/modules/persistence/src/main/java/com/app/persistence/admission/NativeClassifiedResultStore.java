@@ -124,8 +124,8 @@ final class NativeClassifiedResultStore {
      * in-process artifact identity and exact envelope equality are mandatory, not mere BSON shape.
      * No recovery from a stored envelope alone or business terminal state.
      */
-    boolean complete(Lease lease, Identity identity, NativeHashResult candidate, MongoDurableGraphResolver graph) {
-        if (!matches(lease, identity) || candidate == null || !identity.equals(candidate.identity()) || graph == null
+    boolean complete(Lease lease, Identity identity, NativeHashResult candidate, Instant expectedExpiry, MongoDurableGraphResolver graph) {
+        if (!matches(lease, identity) || candidate == null || !identity.equals(candidate.identity()) || expectedExpiry == null || graph == null
                 || !graph.isBoundTo(client, db.getName())) return false;
         Document ciphertext = encrypted(candidate);
         if (ciphertext == null) return false;
@@ -163,6 +163,7 @@ final class NativeClassifiedResultStore {
                     || row.containsKey("fixtureResultClassification") || row.containsKey("nativeTerminalAt")
                     || !(row.get("preparedAt") instanceof Date prepared) || !(row.get("resolvedAt") instanceof Date resolved)
                     || !(row.get("nativeCiphertextExpiresAt") instanceof Date expiry)
+                    || !expiry.equals(Date.from(expectedExpiry))
                     || resolved.before(prepared) || resolved.after(evaluated) || !expiry.after(evaluated)
                     || Duration.between(resolved.toInstant(), expiry.toInstant()).compareTo(maximumRetention) > 0)
                 return false;

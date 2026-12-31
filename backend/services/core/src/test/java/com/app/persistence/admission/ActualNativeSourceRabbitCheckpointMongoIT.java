@@ -235,7 +235,7 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     assertFalse(checkpointA.stage(unknownLease, secondIdentity, secondResult, expiry));
                     assertFalse(checkpointB.prepare(unknownLease, secondIdentity));
                     assertFalse(terminal.complete(unknownLease));
-                    assertFalse(checkpointA.complete(unknownLease, secondIdentity, secondResult, graph));
+                    assertFalse(checkpointA.complete(unknownLease, secondIdentity, secondResult, expiry, graph));
                     assertEquals(Boolean.TRUE, root(db, secondIntent).getBoolean("taskOccurrenceBlocked"));
                     assertEquals(0L, root(db, secondIntent).getLong("taskOccurrenceCursor"));
                     Document unknown = db.getCollection(OCCURRENCES).find(eq("_id", secondIntent.executionId() + ":0")).first();
@@ -244,19 +244,21 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     assertEquals(1L, guard(db, orgB).getLong("concurrencyInUse"));
                     // Exact candidate and immutable plan are required; a different seal for the same identity is not proof.
                     var differentSeal = NativeCoreQaBridge.sealActualMappedTask(protection, identity, source);
-                    assertFalse(checkpointA.complete(lease, identity, differentSeal, graph));
-                    assertFalse(checkpointA.complete(forged, identity, result, graph));
+                    assertFalse(checkpointA.complete(lease, identity, differentSeal, expiry, graph));
+                    assertFalse(checkpointA.complete(forged, identity, result, expiry, graph));
                     var stale = new WorkerLeaseStore.Lease(lease.intent(), lease.owner(), lease.fence() + 1, lease.expiresAt());
-                    assertFalse(checkpointA.complete(stale, identity, result, graph));
+                    assertFalse(checkpointA.complete(stale, identity, result, expiry, graph));
                     var occurrence = db.getCollection(OCCURRENCES);
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("fixtureBooleanResult", true));
-                    assertFalse(checkpointA.complete(lease, identity, result, graph));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.unset("fixtureBooleanResult"));
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertextExpiresAt", Date.from(CLOCK.instant())));
-                    assertFalse(checkpointA.complete(lease, identity, result, graph));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertextExpiresAt", Date.from(expiry.plusSeconds(1))));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertextExpiresAt", Date.from(expiry)));
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertext.ciphertext", new Binary(new byte[80])));
-                    assertFalse(checkpointA.complete(lease, identity, result, graph));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertext", encrypted));
                     // Real validator failures roll back occurrence/root, slot, guard and audit in full.
                     Document beforeRoot = root(db, firstIntent), beforeGuard = guard(db, orgA);
@@ -269,7 +271,7 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                                         : new Document("status", new Document("$ne", "PENDING"))));
                         try {
                             assertThrows(NativeClassifiedResultStore.StoreUnavailable.class,
-                                    () -> checkpointA.complete(lease, identity, result, graph));
+                                    () -> checkpointA.complete(lease, identity, result, expiry, graph));
                             assertEquals(beforeRoot, root(db, firstIntent));
                             assertEquals(beforeGuard, guard(db, orgA));
                             assertEquals(beforeOccurrence, occurrence.find(eq("_id", firstOccurrence)).first());
@@ -280,15 +282,15 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     }
                     var graphB = MongoDurableGraphResolver.openVerified(clientB, name,
                             new MongoTemplate(clientB, name).getConverter(), Duration.ofSeconds(5)).orElseThrow();
-                    assertFalse(checkpointA.complete(lease, identity, result, graphB)); // wrong client resolver
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graphB)); // wrong client resolver
                     var executor = Executors.newFixedThreadPool(2);
                     try {
                         var barrier = new CountDownLatch(2);
-                        var one = executor.submit(() -> { barrier.countDown(); assertTrue(barrier.await(5, TimeUnit.SECONDS)); return checkpointA.complete(lease, identity, result, graph); });
-                        var two = executor.submit(() -> { barrier.countDown(); assertTrue(barrier.await(5, TimeUnit.SECONDS)); return checkpointB.complete(lease, identity, result, graphB); });
+                        var one = executor.submit(() -> { barrier.countDown(); assertTrue(barrier.await(5, TimeUnit.SECONDS)); return checkpointA.complete(lease, identity, result, expiry, graph); });
+                        var two = executor.submit(() -> { barrier.countDown(); assertTrue(barrier.await(5, TimeUnit.SECONDS)); return checkpointB.complete(lease, identity, result, expiry, graphB); });
                         assertNotEquals(one.get(30, TimeUnit.SECONDS), two.get(30, TimeUnit.SECONDS));
                     } finally { executor.shutdownNow(); }
-                    assertFalse(checkpointA.complete(lease, identity, result, graph));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
                     assertEquals(NativeClassifiedResultStore.TERMINAL, root(db, firstIntent).getString("status"));
                     assertEquals(0L, guard(db, orgA).getLong("concurrencyInUse"));
                     assertEquals("RELEASED", db.getCollection(CONCURRENCY_SLOTS).find(eq("_id", firstIntent.executionId())).first().getString("status"));
