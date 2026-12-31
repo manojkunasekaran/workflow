@@ -81,6 +81,20 @@ class SummaryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(data, self.root)
 
+    def test_numeric_source_line_only_on_safe_paths(self):
+        findings = [self.finding("java/test", "backend/A.java"),
+                    self.finding("java/test", "backend/B.java"),
+                    self.finding("java/test", "file:///etc/private/token")]
+        for finding, line in zip(findings, (73, "secret-line", 5)):
+            finding["locations"][0]["physicalLocation"]["region"] = {"startLine": line, "snippet": {"text": "secret-snippet"}}
+        summary = summarize(self.payload(findings), self.root)
+        output = "\n".join(render(summary))
+        self.assertIn("backend/A.java:73", output)
+        self.assertIn("backend/B.java", output)
+        self.assertNotIn("secret-line", output)
+        self.assertNotIn("secret-snippet", output)
+        self.assertNotIn("/etc/private", output)
+
     def test_rows_bounded_totals_complete(self):
         results = [self.finding("java/test", f"backend/{i}.java") for i in range(130)]
         output = "\n".join(render(summarize(self.payload(results), self.root)))

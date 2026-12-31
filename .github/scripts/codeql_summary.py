@@ -72,6 +72,19 @@ def safe_path(result, root):
         return "(no-repo-location)"
 
 
+def safe_location(result, root):
+    path = safe_path(result, root)
+    if path == "(no-repo-location)":
+        return path
+    locations = result.get("locations", [])
+    region = locations[0].get("physicalLocation", {}).get("region", {}) if locations else {}
+    line = region.get("startLine")
+    # Only a bounded numeric source coordinate. Never render snippets or messages.
+    if type(line) is int and 1 <= line <= 10_000_000:
+        return f"{path}:{line}"
+    return path
+
+
 def summarize(sarif, root):
     if sarif.get("version") != "2.1.0" or not isinstance(sarif.get("runs"), list) or not sarif["runs"]:
         raise ValueError("Expected SARIF 2.1.0 with runs")
@@ -93,7 +106,7 @@ def summarize(sarif, root):
             if result.get("suppressions"):
                 suppressed += 1
             severity_counts[band] += 1
-            row_counts[(band, rule, level, safe_path(result, root))] += 1
+            row_counts[(band, rule, level, safe_location(result, root))] += 1
     return total, suppressed, severity_counts, row_counts
 
 
@@ -101,7 +114,7 @@ def render(summary):
     total, suppressed, counts, rows = summary
     yield f"CodeQL SARIF result records: {total} (including {suppressed} with suppression metadata)"
     yield "Security severity bands: " + ", ".join(f"{band}={counts[band]}" for band in SEVERITIES)
-    yield "Rows: count | security band | scanner rule | SARIF level | repo-relative primary file"
+    yield "Rows: count | security band | scanner rule | SARIF level | repo-relative primary file and line"
     order = {severity: i for i, severity in enumerate(SEVERITIES)}
     ranked = sorted(rows.items(), key=lambda item: (order[item[0][0]], -item[1], item[0]))
     for (band, rule, level, path), count in ranked[:MAX_ROWS]:
