@@ -70,8 +70,8 @@ describe('loadExecutionGraph (H-039 & F13)', () => {
 
         expect(workflowApi.getVersion).not.toHaveBeenCalled();
         expect(workflowApi.getById).toHaveBeenCalledWith('wf-1');
-        expect(result.isVersionFallback).toBe(false);
-        expect(result.fallbackVersion).toBeNull();
+        expect(result.definition?.name).toBe('Draft Flow');
+        expect(result.taskRecordsUnavailable).toBe(false);
         expect(result.nodes[0].draggable).toBe(false);
     });
 
@@ -104,52 +104,76 @@ describe('loadExecutionGraph (H-039 & F13)', () => {
         expect(definitionToFlow).toHaveBeenCalledWith(
             expect.objectContaining({ name: 'Pinned Flow v2', publishedVersion: 2 }),
         );
-        expect(result.isVersionFallback).toBe(false);
+        expect(result.definition?.name).toBe('Pinned Flow v2');
     });
 
-    it('[Negative] falls back to draft getById with isVersionFallback=true when pinned version returns 404', async () => {
-        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    it.each(['missing', 'wrong workflow', 'wrong version', 'backup', 'malformed tasks'] as const)(
+        '[Negative] retains run facts without requesting draft or rendering graph (%s)',
+        async (scenario) => {
+            const execution = {
+                id: 'exec-missing-ver', workflowId: 'wf-1', workflowVersion: 99,
+                status: 'FAILED', startTime: '2026-12-24T10:00:00Z',
+            };
+            vi.mocked(executionApi.getById).mockResolvedValue(execution);
+            vi.mocked(executionApi.getTaskExecutions).mockResolvedValue([{
+                id: 'te-1', workflowExecutionId: execution.id, workflowDefinitionId: 'wf-1',
+                taskDefinitionId: 'step-1', taskType: 'HTTP_TASK', status: 'FAILED',
+                startTime: '2026-12-24T10:00:00Z',
+            }]);
+            if (scenario === 'missing') {
+                vi.mocked(workflowApi.getVersion).mockRejectedValue(new Error('Synthetic private error'));
+            } else {
+                vi.mocked(workflowApi.getVersion).mockResolvedValue({
+                    id: 'ver-99', name: 'Untrusted snapshot',
+                    workflowDefinitionId: scenario === 'wrong workflow' ? 'other' : 'wf-1',
+                    version: scenario === 'wrong version' ? 98 : 99,
+                    snapshotType: scenario === 'backup' ? 'PRE_RESTORE_BACKUP' : 'PUBLISHED',
+                    taskCount: 1, publishedAt: '2026-12-24T09:00:00Z',
+                    tasks: scenario === 'malformed tasks' ? (null as never) : [],
+                });
+            }
+
+            const result = await loadExecutionGraph(execution.id);
+
+            expect(workflowApi.getVersion).toHaveBeenCalledWith('wf-1', 99);
+            expect(workflowApi.getById).not.toHaveBeenCalled();
+            expect(versionDetailToDefinition).not.toHaveBeenCalled();
+            expect(definitionToFlow).not.toHaveBeenCalled();
+            expect(result.definition).toBeNull();
+            expect(result.execution).toEqual(execution);
+            expect(result.taskExecutions[0].id).toBe('te-1');
+            expect(result.taskRecordsUnavailable).toBe(false);
+            expect(result.nodes).toEqual([]);
+            expect(result.edges).toEqual([]);
+        },
+    );
+
+    it('[Negative] keeps run facts when both pinned snapshot and independent task read fail', async () => {
         vi.mocked(executionApi.getById).mockResolvedValue({
-            id: 'exec-missing-ver',
-            workflowId: 'wf-1',
-            workflowVersion: 99,
-            status: 'COMPLETED',
-            startTime: '2026-12-24T10:00:00Z',
+            id: 'exec-broken', workflowId: 'wf-deleted', workflowVersion: 1,
+            status: 'FAILED', startTime: '2026-12-24T10:00:00Z',
         });
-        vi.mocked(executionApi.getTaskExecutions).mockResolvedValue([]);
-        vi.mocked(workflowApi.getVersion).mockRejectedValue(new Error('Version snapshot not found'));
-        vi.mocked(workflowApi.getById).mockResolvedValue({
-            id: 'wf-1',
-            name: 'Current Draft Fallback',
-            tasks: [],
-        });
-
-        const result = await loadExecutionGraph('exec-missing-ver');
-
-        expect(workflowApi.getVersion).toHaveBeenCalledWith('wf-1', 99);
-        expect(workflowApi.getById).toHaveBeenCalledWith('wf-1');
-        expect(result.isVersionFallback).toBe(true);
-        expect(result.fallbackVersion).toBe(99);
-        expect(result.versionFallbackReason).toContain('Version snapshot not found');
-        expect(result.definition.name).toBe('Current Draft Fallback');
-        expect(warnSpy).toHaveBeenCalled();
-        warnSpy.mockRestore();
-    });
-
-    it('[Edge] rejects when both pinned getVersion and fallback getById fail', async () => {
-        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        vi.mocked(executionApi.getById).mockResolvedValue({
-            id: 'exec-broken',
-            workflowId: 'wf-deleted',
-            workflowVersion: 1,
-            status: 'FAILED',
-            startTime: '2026-12-24T10:00:00Z',
-        });
-        vi.mocked(executionApi.getTaskExecutions).mockResolvedValue([]);
+        vi.mocked(executionApi.getTaskExecutions).mockRejectedValue(new Error('503 tasks'));
         vi.mocked(workflowApi.getVersion).mockRejectedValue(new Error('404 version'));
-        vi.mocked(workflowApi.getById).mockRejectedValue(new Error('404 workflow'));
+        const result = await loadExecutionGraph('exec-broken');
+        expect(result.definition).toBeNull();
+        expect(result.taskRecordsUnavailable).toBe(true);
+        expect(result.taskExecutions).toEqual([]);
+        expect(workflowApi.getById).not.toHaveBeenCalled();
+    });
 
-        await expect(loadExecutionGraph('exec-broken')).rejects.toThrow('404 workflow');
-        warnSpy.mockRestore();
+    it('[Negative] never renders graph status when independent task read fails with a valid pin', async () => {
+        vi.mocked(executionApi.getById).mockResolvedValue({
+            id: 'exec-broken', workflowId: 'wf-1', workflowVersion: 1,
+            status: 'FAILED', startTime: '2026-12-24T10:00:00Z',
+        });
+        vi.mocked(executionApi.getTaskExecutions).mockRejectedValue(new Error('503 tasks'));
+        vi.mocked(workflowApi.getVersion).mockResolvedValue({
+            id: 'ver-1', workflowDefinitionId: 'wf-1', version: 1,
+            snapshotType: 'PUBLISHED', name: 'Valid published', taskCount: 0,
+            publishedAt: '2026-12-24T09:00:00Z', tasks: [],
+        });
+        await expect(loadExecutionGraph('exec-broken')).rejects.toThrow('Execution task records unavailable');
+        expect(definitionToFlow).not.toHaveBeenCalled();
     });
 });

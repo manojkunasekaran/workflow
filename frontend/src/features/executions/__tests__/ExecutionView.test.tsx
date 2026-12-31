@@ -1,6 +1,6 @@
 // Should read the rules before creating/updating the test files
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { ExecutionView } from '../ExecutionView';
@@ -66,9 +66,7 @@ function makeGraph(overrides: Partial<ExecutionGraphData> = {}): ExecutionGraphD
         },
         nodes: [],
         edges: [],
-        isVersionFallback: false,
-        fallbackVersion: null,
-        versionFallbackReason: null,
+        taskRecordsUnavailable: false,
         ...overrides,
     };
 }
@@ -105,8 +103,8 @@ describe('ExecutionView', () => {
         expect(screen.queryByTestId('execution-version-fallback-banner')).not.toBeInTheDocument();
     });
 
-    it('[Negative] renders execution-version-fallback-banner when isVersionFallback is true', async () => {
-        vi.mocked(loadExecutionGraph).mockResolvedValue(
+    it('[Negative] shows recorded facts only and retry restores exact graph after snapshot availability', async () => {
+        vi.mocked(loadExecutionGraph).mockResolvedValueOnce(
             makeGraph({
                 execution: {
                     id: 'exec-fb',
@@ -115,11 +113,15 @@ describe('ExecutionView', () => {
                     status: 'COMPLETED',
                     startTime: '2026-12-24T10:00:00Z',
                 },
-                isVersionFallback: true,
-                fallbackVersion: 7,
-                versionFallbackReason: 'Not found',
+                definition: null,
+                taskExecutions: [
+                    { id: 'attempt-1', workflowExecutionId: 'exec-fb', workflowDefinitionId: 'wf-1', taskDefinitionId: 'step-1', taskType: 'HTTP_TASK', status: 'FAILED', startTime: '2026-12-24T10:00:00Z', errorMessage: 'private-error', executionData: { private: 'payload-secret' } },
+                    { id: 'foreign-attempt', workflowExecutionId: 'other-run', workflowDefinitionId: 'wf-1', taskDefinitionId: 'foreign-step', taskType: 'HTTP_TASK', status: 'FAILED', startTime: '2026-12-24T10:00:00Z' },
+                ],
             }),
-        );
+        ).mockResolvedValue(makeGraph({
+            execution: { id: 'exec-fb', workflowId: 'wf-1', workflowVersion: 7, status: 'COMPLETED', startTime: '2026-12-24T10:00:00Z' },
+        }));
 
         render(
             <TooltipProvider>
@@ -135,6 +137,15 @@ describe('ExecutionView', () => {
 
         expect(screen.getByTestId('execution-version-fallback-banner')).toHaveTextContent('v7');
         expect(screen.getByTestId('execution-workflow-version-badge')).toHaveTextContent('v7');
+        expect(screen.getByText('attempt-1')).toBeInTheDocument();
+        expect(screen.getByText('step-1')).toBeInTheDocument();
+        expect(screen.queryByText('foreign-attempt')).not.toBeInTheDocument();
+        expect(screen.queryByText(/private-error|payload-secret/)).not.toBeInTheDocument();
+        expect(screen.queryByTestId('execution-canvas-container')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('open-workflow-definition-link')).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Retry snapshot' }));
+        await waitFor(() => expect(screen.getByTestId('execution-canvas-container')).toBeInTheDocument());
+        expect(screen.queryByTestId('execution-version-fallback-banner')).not.toBeInTheDocument();
     });
 
     it('[Edge] discards stale out-of-order response when executionId changes rapidly', async () => {

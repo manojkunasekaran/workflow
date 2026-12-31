@@ -1,0 +1,41 @@
+name: Historical execution integrity QA (do not merge)
+on:
+  push:
+    branches: [dot/qa-history-detail-integrity-dec31]
+permissions:
+  contents: read
+concurrency:
+  group: history-detail-qa-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  historical-detail-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      E2E_LIVE_BACKEND: "0"
+      VITE_API_URL: "/rest"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
+      - run: yarn test:unit:run
+      - run: yarn playwright install --with-deps chromium
+      - name: Synthetic historical detail and prior versioned execution cases
+        run: yarn playwright test --config playwright.historical-detail.config.ts historical-execution-detail.spec.ts versioned-executions.spec.ts --reporter=line --trace=retain-on-failure
+      - name: Previously expected draft fallback is now denied
+        run: yarn playwright test --config playwright.historical-detail.config.ts e2e-versioning-executions.spec.ts --grep 'shows unavailable state without draft graph' --reporter=line --trace=retain-on-failure
+      - name: Browser failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-detail-browser-failure
+          path: frontend/test-results/
+          retention-days: 7

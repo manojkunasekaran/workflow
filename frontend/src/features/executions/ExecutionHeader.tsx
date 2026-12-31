@@ -17,10 +17,9 @@ import { cn } from '@/lib/utils';
 
 interface ExecutionHeaderProps {
     execution: WorkflowExecution;
-    definition: WorkflowDefinition;
+    definition: WorkflowDefinition | null;
     onRefresh: () => void;
     isRefreshing?: boolean;
-    isVersionFallback?: boolean;
     onBack?: () => void;
     embedded?: boolean;
 }
@@ -30,10 +29,10 @@ export function ExecutionHeader({
     definition,
     onRefresh,
     isRefreshing = false,
-    isVersionFallback = false,
     onBack,
     embedded = false,
 }: ExecutionHeaderProps) {
+    const snapshotUnavailable = definition === null;
     const duration = formatExecutionDuration(execution.startTime, execution.endTime);
     const isRunning = ['RUNNING', 'QUEUED'].includes(execution.status.toUpperCase());
     const workflowDefId = execution.workflowDefinitionId || execution.workflowId;
@@ -73,7 +72,7 @@ export function ExecutionHeader({
                                         <TooltipTrigger asChild>
                                             <StatusBadge
                                                 data-testid="execution-workflow-version-badge"
-                                                variant={isVersionFallback ? 'warning' : 'info'}
+                                                variant={snapshotUnavailable ? 'warning' : 'info'}
                                                 size="md"
                                                 className="shrink-0 cursor-help font-mono normal-case tabular-nums"
                                             >
@@ -81,8 +80,8 @@ export function ExecutionHeader({
                                             </StatusBadge>
                                         </TooltipTrigger>
                                         <TooltipContent side="bottom">
-                                            {isVersionFallback
-                                                ? `Pinned version v${execution.workflowVersion} snapshot unavailable; showing current draft.`
+                                            {snapshotUnavailable
+                                                ? `Pinned version v${execution.workflowVersion} snapshot unavailable; graph not shown.`
                                                 : `Executed against pinned workflow version v${execution.workflowVersion}.`}
                                         </TooltipContent>
                                     </Tooltip>
@@ -134,24 +133,27 @@ export function ExecutionHeader({
                         data-testid="execution-header-refresh-btn"
                         onClick={onRefresh}
                         disabled={isRefreshing}
+                        className="min-h-11 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                     >
-                        <RefreshCw className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
-                        Refresh
+                        <RefreshCw aria-hidden className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
+                        {snapshotUnavailable ? 'Retry snapshot' : 'Refresh'}
                     </Button>
 
-                    <TooltipProvider>
-                        <Tooltip>
-                            <TooltipTrigger asChild>
-                                <Button variant="outline" size="sm" asChild>
-                                    <Link data-testid="open-workflow-definition-link" to={`/workflows/${workflowDefId}`}>
-                                        <ExternalLink className="h-4 w-4" />
-                                        <span className="max-w-[140px] truncate">{definition.name}</span>
-                                    </Link>
-                                </Button>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom">Open workflow</TooltipContent>
-                        </Tooltip>
-                    </TooltipProvider>
+                    {definition && (
+                        <TooltipProvider>
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                    <Button variant="outline" size="sm" asChild>
+                                        <Link data-testid="open-workflow-definition-link" to={`/workflows/${workflowDefId}`}>
+                                            <ExternalLink className="h-4 w-4" />
+                                            <span className="max-w-[140px] truncate">{definition.name}</span>
+                                        </Link>
+                                    </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom">Open current workflow</TooltipContent>
+                            </Tooltip>
+                        </TooltipProvider>
+                    )}
                 </div>
             }
         />
