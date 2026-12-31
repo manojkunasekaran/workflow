@@ -1,6 +1,12 @@
 package com.app.persistence.admission;
 
 import com.app.persistence.mcp.MongoMcpInvocationFence;
+import com.app.common.constant.CollectionNames;
+import com.mongodb.client.model.Collation;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import static com.mongodb.client.model.Projections.include;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
@@ -69,6 +75,7 @@ public final class McpAdmissionStore {
         var source=new AtomicRootAdmissionWrites.McpService(proof,request.toolName());
         String org=source.organizationId(), credential=source.actorRef(), subject=proof.principal().subjectId();
         int pin=Math.toIntExact(proof.pin());
+        if (!hasExplicitEmptyInputSnapshot(session,source,pin)) return rollback(unavailable());
         // Identity deliberately excludes workflow/pin: same key after tool remap or republish is a
         // conflict, never a new execution. Fingerprint binds exact immutable source and empty input.
         String identity=hmac.digest("mcp-empty-admission-v1",org,credential,subject,request.toolName(),request.idempotencyKey());
@@ -94,6 +101,34 @@ public final class McpAdmissionStore {
             return rollback(new Result(status,null,null));
         }
         return new AdmissionTransactionRunner.Commit<>(new Result(Status.ACCEPTED,written.rootId(),written.version()));
+    }
+
+    /**
+     * Actual mapped MCP tool input schema derives from WorkflowVersion.inputs. An absent/null,
+     * malformed or nonempty list (even optional parameters) is not the exact empty contract.
+     * Only asynchronous EXECUTION_ID response is supported; no task-output wait or schema fallback.
+     * Limit to the already-fenced immutable tenant/workflow/pin. Query filters out nonempty raw
+     * input fields before projection; no input values are loaded, logged or persisted.
+     */
+    private boolean hasExplicitEmptyInputSnapshot(ClientSession session,AtomicRootAdmissionWrites.McpService source,int pin) {
+        var rows=db.getCollection(CollectionNames.WORKFLOW_VERSIONS).find(session,and(
+                eq("organizationId",source.organizationId()),eq("workflowDefinitionId",source.workflowId()),
+                eq("version",pin),eq("snapshotType","PUBLISHED"),size("inputs",0),
+                eq("trigger.type","MCP"),eq("trigger.mcp.active",true),eq("trigger.mcp.toolName",source.toolName()),
+                eq("trigger.mcp.responseMode","EXECUTION_ID"),exists("trigger.mcp.inputSchema",false)))
+                .projection(include("organizationId","workflowDefinitionId","version","snapshotType","inputs",
+                        "trigger.type","trigger.mcp.active","trigger.mcp.toolName","trigger.mcp.responseMode","trigger.mcp.responseTaskId"))
+                .collation(Collation.builder().locale("simple").build()).hintString("org_workflow_version_unique")
+                .limit(2).maxTime(1500,TimeUnit.MILLISECONDS).into(new ArrayList<>());
+        if (rows.size()!=1) return false;
+        Document row=rows.getFirst();
+        return source.organizationId().equals(row.get("organizationId"))
+                && source.workflowId().equals(row.get("workflowDefinitionId")) && Integer.valueOf(pin).equals(row.get("version"))
+                && "PUBLISHED".equals(row.get("snapshotType")) && row.get("inputs") instanceof List<?> inputs && inputs.isEmpty()
+                && row.get("trigger") instanceof Document trigger && "MCP".equals(trigger.get("type"))
+                && trigger.get("mcp") instanceof Document mcp && Boolean.TRUE.equals(mcp.get("active"))
+                && source.toolName().equals(mcp.get("toolName")) && "EXECUTION_ID".equals(mcp.get("responseMode"))
+                && mcp.get("responseTaskId")==null;
     }
 
     private Result replay(ClientSession session,Document existing,AtomicRootAdmissionWrites.McpService source,

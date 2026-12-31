@@ -10,6 +10,7 @@ import com.app.common.model.mcp.McpServicePrincipalVerifier.Scope;
 import com.app.common.model.mcp.McpTenantDiscovery;
 import com.app.common.model.mcp.McpTenantInvocation;
 import com.app.common.model.trigger.*;
+import com.app.common.model.variable.VariableType;
 import com.mongodb.*;
 import com.mongodb.client.*;
 import com.mongodb.client.model.Collation;
@@ -337,21 +338,47 @@ class MongoMcpInvocationFenceIT {
                 assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
                 db.runCommand(new Document("collMod",JOURNAL).append("validator",new Document()));
 
-                // Coherent fixture republish changes the current exact pin. Old key conflicts; no new charge.
-                var versions=db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
-                Document next=new Document(versions.find(eq("workflowDefinitionId",workflow)).first());
-                next.put("_id",UUID.randomUUID().toString()); next.put("version",3);
-                try (ClientSession publish=tx(client)) {
-                    versions.insertOne(publish,next);
-                    db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).updateOne(publish,eq("_id",workflow),set("publishedVersion",3));
-                    db.getCollection(ACTIVE).updateOne(publish,eq("workflowDefinitionId",workflow),set("pinnedVersion",3));
-                    publish.commitTransaction();
-                }
+                // Newly published actual mapped required-input snapshot is a valid catalog tool,
+                // but cannot be invoked by this empty-input coordinator. No raw parameter is loaded.
+                var required=new WorkflowDefinition.WorkflowInput();
+                required.setName("syntheticRequired"); required.setType(VariableType.STRING); required.setRequired(true);
+                MongoTemplate template=new MongoTemplate(client,db.getName());
+                var newVersion=WorkflowVersion.builder().id(UUID.randomUUID().toString()).organizationId(org)
+                        .workflowDefinitionId(workflow).version(3).snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                        .inputs(List.of(required)).trigger(TriggerConfig.builder().type(TriggerType.MCP)
+                                .mcp(McpTriggerConfig.builder().toolName("shared").active(true).build()).build()).build();
+                Document requiredBson=new Document();
+                template.getConverter().write(newVersion,requiredBson);
+                republish(client,db,workflow,3,requiredBson);
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+                // No empty contract may be inferred from missing inputs or a task-output response.
+                Document missing=new Document(requiredBson); missing.put("_id",UUID.randomUUID().toString());
+                missing.put("version",4); missing.remove("inputs");
+                republish(client,db,workflow,4,missing);
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+                newVersion.setId(UUID.randomUUID().toString()); newVersion.setVersion(5);
+                newVersion.setInputs(List.of());
+                newVersion.getTrigger().getMcp().setResponseMode(McpResponseMode.TASK_OUTPUT);
+                Document taskOutput=new Document(); template.getConverter().write(newVersion,taskOutput);
+                republish(client,db,workflow,5,taskOutput);
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+                // Coherent fixture republish returns to exact empty EXECUTION_ID contract. Old key
+                // conflicts instead of running new pin; fresh key can accept only the new pin.
+                newVersion.setId(UUID.randomUUID().toString()); newVersion.setVersion(6);
+                newVersion.getTrigger().getMcp().setResponseMode(McpResponseMode.EXECUTION_ID);
+                Document next=new Document(); template.getConverter().write(newVersion,next);
+                republish(client,db,workflow,6,next);
                 var conflict=mcp.admit(request);
                 assertEquals(McpAdmissionStore.Status.CONFLICT,conflict.status()); assertNull(conflict.rootId());
                 assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
                 var second=mcp.admit(new McpAdmissionStore.Request(issued.token(),"shared","second"));
-                assertEquals(McpAdmissionStore.Status.ACCEPTED,second.status()); assertEquals(3,second.version());
+                assertEquals(McpAdmissionStore.Status.ACCEPTED,second.status()); assertEquals(6,second.version());
                 assertNotEquals(accepted.rootId(),second.rootId());
                 assertMcpAdmissionState(db,org,subject,digest,workflow,2L,3L);
                 assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(new Admin(org,"admin",5),"revoke-service","cred-service",1)).decision());
@@ -359,8 +386,17 @@ class MongoMcpInvocationFenceIT {
                 assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
                         new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
                 assertMcpAdmissionState(db,org,subject,digest,workflow,2L,4L);
-                System.out.println("PASS: same-session scoped MCP new roots, exact once quota/journal/dispatch, rollback on fresh authorized replay/cap/republish conflict/late validator, revoked replay denied");
+                System.out.println("PASS: same-session scoped MCP new roots, exact once quota/journal/dispatch, rollback on replay/cap/required or absent inputs/TASK_OUTPUT/republish conflict/late validator, revoked replay denied");
             } finally { db.drop(); }
+        }
+    }
+
+    private static void republish(MongoClient client,MongoDatabase db,String workflow,int pin,Document snapshot) {
+        try (ClientSession publish=tx(client)) {
+            db.getCollection(CollectionNames.WORKFLOW_VERSIONS).insertOne(publish,snapshot);
+            db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).updateOne(publish,eq("_id",workflow),set("publishedVersion",pin));
+            db.getCollection(ACTIVE).updateOne(publish,eq("workflowDefinitionId",workflow),set("pinnedVersion",pin));
+            publish.commitTransaction();
         }
     }
 
@@ -412,7 +448,7 @@ class MongoMcpInvocationFenceIT {
         template.insert(WorkflowDefinition.builder().id(wf).organizationId(org).status(WorkflowStatus.PUBLISHED)
                 .publishedVersion(pin).trigger(TriggerConfig.builder().type(TriggerType.MANUAL).build()).build());
         template.insert(WorkflowVersion.builder().id(UUID.randomUUID().toString()).organizationId(org)
-                .workflowDefinitionId(wf).version(pin).snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .workflowDefinitionId(wf).version(pin).snapshotType(WorkflowVersionSnapshotType.PUBLISHED).inputs(List.of())
                 .trigger(TriggerConfig.builder().type(TriggerType.MCP).mcp(McpTriggerConfig.builder().toolName(tool)
                         .active(true).description("synthetic-private-description").build()).build()).build());
         return wf;
