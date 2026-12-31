@@ -1,0 +1,32 @@
+name: QA MCP tenant discovery contract
+on:
+  push:
+    branches: [dot/p0-mcp-tenant-discovery]
+    paths:
+      - '.github/workflows/qa-mcp-tenant-discovery.yml'
+      - 'backend/modules/common/**'
+permissions:
+  contents: read
+jobs:
+  common-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Test common and exact discovery cases
+        run: |
+          cd backend
+          timeout --kill-after=10s 240s mvn -B -pl modules/common -am test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root=ET.parse('modules/common/target/surefire-reports/TEST-com.app.common.model.mcp.McpTenantDiscoveryTest.xml').getroot()
+          assert root.attrib['tests']=='6'
+          assert all(root.attrib[k]=='0' for k in ('failures','errors','skipped'))
+          print('Verified all six exact tenant discovery tests passed')
+          PY
