@@ -264,6 +264,16 @@ class SourceFencedManualAdmissionMongoIT {
                 controls.updateOne(eq("_id",controlId),combine(set("approvedVersion",132),set("approvedSnapshotId",UUID.randomUUID().toString())));
                 var missing = new DormantPublicationControlStore.Command(org,actorRef,workflow,1L,1L,0L,
                         DormantPublicationControlStore.Action.PUBLISH_APPROVED,132,"missing");
+                // QA diagnostic: same private transaction body in throwaway caller-owned session, so a hidden
+                // runner failure surfaces as a fixture stack trace. No state writes survive this aborted session.
+                try (var diagnostic = begin(clientB)) {
+                    var direct = DormantPublicationControlStore.class.getDeclaredMethod("execute", ClientSession.class,
+                            Instant.class, DormantPublicationControlStore.Command.class, String.class, String.class);
+                    direct.setAccessible(true);
+                    var observed = (DormantPublicationControlStore.Outcome) direct.invoke(publisher,diagnostic,CLOCK.instant(),missing,"fixture-diagnostic","fixture-diagnostic");
+                    assertEquals(DormantPublicationControlStore.Decision.DENIED,observed.decision(),"Direct fixture body");
+                    diagnostic.abortTransaction();
+                }
                 assertEquals(DormantPublicationControlStore.Decision.DENIED,publisher.transition(missing).decision());
                 controls.replaceOne(eq("_id",controlId), control);
                 defs.updateOne(eq("_id",workflow),set("draftVersion",132));
