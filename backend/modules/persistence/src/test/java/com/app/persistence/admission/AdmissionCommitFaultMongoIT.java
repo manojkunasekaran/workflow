@@ -73,8 +73,9 @@ class AdmissionCommitFaultMongoIT {
                 assertEquals(Decision.ACCEPTED,accepted.decision());
                 assertEquals(2,faults.get(),"two actual server-injected labelled failures expected");
                 assertEquals(3,commits.size(),"two failed commit commands plus successful same transaction");
-                assertEquals(1,commits.stream().distinct().count(),"same logical session and transaction number");
+                System.out.println("QA diagnostic: resolver calls="+resolves.get()+"; commit lsid distinct="+commits.stream().map(x->x.get("lsid")).distinct().count()+"; txnNumber distinct="+commits.stream().map(x->x.get("txnNumber")).distinct().count()+"; txnNumber present="+commits.stream().filter(x->x.get("txnNumber")!=null).count()+"; lsid present="+commits.stream().filter(x->x.get("lsid")!=null).count());
                 assertEquals(1,resolves.get(),"admission body did not replay");
+                assertEquals(1,commits.stream().distinct().count(),"same logical session and transaction number");
                 assertCounts(db,accepted.rootId());
                 Outcome replay=store.admit(command);
                 assertEquals(Decision.REPLAYED,replay.decision());
