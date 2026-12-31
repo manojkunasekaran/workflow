@@ -16,6 +16,10 @@ import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
 import com.app.persistence.admission.AdmissionTransactionRunner;
 import com.app.persistence.admission.McpAdmissionStore;
+import com.app.persistence.admission.McpCatalogAccessStore;
+import com.mongodb.event.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.boot.web.embedded.tomcat.TomcatServletWebServerFactory;
@@ -92,30 +96,53 @@ class QaScopedMcpTransportMongoIT {
                     db.getCollection(name).updateMany(new Document(),set(INV_FENCE,0L));
                 byte[] fixtureKey=new byte[32];Arrays.fill(fixtureKey,(byte)53);
                 var verifier=new McpServicePrincipalVerifier(new MongoMcpGrantLookup(client,db),CLOCK);
-                var catalog=new MongoMcpTenantCatalog(client,db);
-                var discovery=new McpTenantDiscovery(verifier,catalog::findEmptyInputPage);
+                var discovery=new McpCatalogAccessStore(client,db.getName(),CLOCK,
+                        new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(5)),fixtureKey);
                 var store=new McpAdmissionStore(client,db.getName(),CLOCK,new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(5)),fixtureKey);
                 var factory=new TomcatServletWebServerFactory(0);
                 factory.setAddress(InetAddress.getByAddress(new byte[]{127,0,0,1}));
                 var server=factory.getWebServer(context->context.addServlet("qaSdk",new QaScopedMcpServlet(verifier,discovery,store)).addMapping(QaScopedMcpServlet.ENDPOINT));
                 try(var http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build()){
                     server.start();String base="http://127.0.0.1:"+server.getPort()+QaScopedMcpServlet.ENDPOINT;
-                    assertNames(post(http,base,a.token(),LIST,null),Set.of("only-a","shared"));
-                    assertNames(post(http,base,b.token(),LIST,null),Set.of("only-b","shared"));
-                    assertUnauthorized(post(http,base,null,LIST,null));
-                    assertUnauthorized(post(http,base,"invalid",LIST,null));
+                    String op="synthetic_catalog_op_01";
+                    // Actual journal and delivery schema failures roll back fence writes and disclose nothing.
+                    db.runCommand(new Document("collMod",JOURNAL).append("validator",new Document("action",new Document("$ne","MCP_CATALOG_ACCESS_AUTHORIZED")))
+                            .append("validationLevel","strict").append("validationAction","error"));
+                    assertDenied(post(http,base,a.token(),LIST,op));
+                    db.runCommand(new Document("collMod",JOURNAL).append("validator",new Document()));
+                    db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document("sinkId","DENY_TEST"))
+                            .append("validationLevel","strict").append("validationAction","error"));
+                    assertDenied(post(http,base,a.token(),LIST,op));
+                    db.runCommand(new Document("collMod",DELIVERY).append("validator",new Document()));
+                    assertEquals(3L,db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(3L,db.getCollection(DELIVERY).countDocuments());
+                    assertEquals(0L,db.getCollection(CREDENTIALS).find(eq("_id","cred-a")).first().getLong(INV_FENCE));
+                    assertEquals(0L,db.getCollection(READY).find(eq("_id","org-a")).first().getLong(INV_FENCE));
+                    assertNames(post(http,base,a.token(),LIST,op),Set.of("only-a","shared"));
+                    assertDenied(post(http,base,a.token(),LIST,op)); // duplicate cannot renew catalog data
+                    assertNames(post(http,base,b.token(),LIST,op),Set.of("only-b","shared")); // same caller op separate tenant
+                    assertUnauthorized(post(http,base,a.token(),LIST,null));
+                    assertEquals(2L,db.getCollection(JOURNAL).countDocuments(eq("action","MCP_CATALOG_ACCESS_AUTHORIZED")));
+                    for(Document event:db.getCollection(JOURNAL).find(eq("action","MCP_CATALOG_ACCESS_AUTHORIZED"))) {
+                        String raw=event.toJson();assertFalse(raw.contains(op));assertFalse(raw.contains("shared"));
+                        assertFalse(raw.contains("only-a"));assertFalse(raw.contains("only-b"));
+                        assertFalse(raw.contains(a.token()));assertFalse(raw.contains(b.token()));
+                        assertEquals(1L,db.getCollection(DELIVERY).countDocuments(eq("eventId",event.get("eventId"))));
+                    }
+                    assertUnauthorized(post(http,base,null,LIST,"synthetic_catalog_op_02"));
+                    assertUnauthorized(post(http,base,"invalid",LIST,"synthetic_catalog_op_02"));
                     String forged="wap_mcp_v1_"+Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
-                    assertUnauthorized(post(http,base,forged,LIST,null));
+                    assertUnauthorized(post(http,base,forged,LIST,"synthetic_catalog_op_02"));
                     assertUnauthorized(post(http,base,a.token(),call("shared","{\"unexpected\":\"synthetic\"}"),KEY));
                     assertUnauthorized(post(http,base,a.token(),call("shared","{}"),null));
                     assertUnauthorized(post(http,base,discover.token(),call("shared","{}"),KEY));
-                    assertUnauthorized(post(http,base,a.token(),LIST.replace("\"id\":1","\"id\":1,\"id\":2"),null));
-                    assertUnauthorized(send(http,base,a.token(),LIST,null,"X-Organization-Id","org-b"));
-                    assertUnauthorized(send(http,base,a.token(),LIST,null,"Authorization","Bearer "+b.token()));
+                    assertUnauthorized(post(http,base,a.token(),LIST.replace("\"id\":1","\"id\":1,\"id\":2"),"synthetic_catalog_op_02"));
+                    assertUnauthorized(send(http,base,a.token(),LIST,"synthetic_catalog_op_02","X-Organization-Id","org-b"));
+                    assertUnauthorized(send(http,base,a.token(),LIST,"synthetic_catalog_op_02","Authorization","Bearer "+b.token()));
                     assertDenied(post(http,base,a.token(),call("only-b","{}"),KEY));
                     assertEquals(0L,db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).countDocuments());
                     assertEquals(0L,db.getCollection("execution_usage_buckets").countDocuments());
-                    assertEquals(3L,db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(5L,db.getCollection(JOURNAL).countDocuments());
                     String rootA=root(post(http,base,a.token(),call("shared","{}"),KEY));
                     assertEquals(rootA,root(post(http,base,a.token(),call("shared","{}"),KEY)));
                     String rootB=root(post(http,base,b.token(),call("shared","{}"),KEY));
@@ -129,24 +156,73 @@ class QaScopedMcpTransportMongoIT {
                     assertEquals(2L,db.getCollection("execution_dispatch_outbox").countDocuments());
                     assertEquals(2L,db.getCollection("execution_admissions").countDocuments());
                     assertEquals(4L,db.getCollection("execution_usage_buckets").countDocuments());
-                    assertEquals(5L,db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(7L,db.getCollection(JOURNAL).countDocuments());
                     assertDenied(post(http,base,a.token(),call("shared","{}"),"synthetic_key_0002"));
                     // Alter one test-only immutable snapshot to simulate unsupported mapped catalog
                     // metadata, not a production publication. No false empty schema should be emitted.
                     db.getCollection(CollectionNames.WORKFLOW_VERSIONS).updateOne(eq("workflowDefinitionId",onlyB),set("trigger.mcp.responseMode","TASK_OUTPUT"));
-                    assertDenied(post(http,base,b.token(),LIST,null));
-                    assertNames(post(http,base,a.token(),LIST,null),Set.of("only-a","shared"));
+                    assertDenied(post(http,base,b.token(),LIST,"synthetic_catalog_op_03"));
+                    assertNames(post(http,base,a.token(),LIST,"synthetic_catalog_op_03"),Set.of("only-a","shared"));
+                    // Expired clock cannot authorize any catalog release or create event.
+                    var expired=new McpCatalogAccessStore(client,db.getName(),Clock.offset(CLOCK,Duration.ofHours(2)),
+                            new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(5)),fixtureKey);
+                    assertTrue(expired.discover(new McpCatalogAccessStore.Request(a.token(),null,"synthetic_expired_op",20)).isEmpty());
+                    assertEquals(8L,db.getCollection(JOURNAL).countDocuments());
+                    // Hold a real stale discovery snapshot, then revoke via actual issuer on independent client.
+                    assertRevokeRace(number,db,issuer,adminA,discover.token(),fixtureKey);
+                    assertEquals(9L,db.getCollection(JOURNAL).countDocuments());
                     assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(adminA,"revoke-a","cred-a",1)).decision());
-                    assertUnauthorized(post(http,base,a.token(),LIST,null));
+                    assertUnauthorized(post(http,base,a.token(),LIST,"synthetic_catalog_op_04"));
                     assertUnauthorized(post(http,base,a.token(),call("shared","{}"),KEY));
                     assertEquals(2L,db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).countDocuments());
-                    assertEquals(6L,db.getCollection(JOURNAL).countDocuments());
-                    assertEquals(6L,db.getCollection(DELIVERY).countDocuments());
-                    System.out.println("PASS: actual SDK stateless servlet, two scoped same-name catalogs and roots, replay uncharged, malformed/foreign/revoked/unsupported denied, no execution");
+                    assertEquals(10L,db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(10L,db.getCollection(DELIVERY).countDocuments());
+                    System.out.println("PASS: audited SDK discovery, scoped single-use operation, journal/delivery rollback, actual revoke conflict, no duplicate disclosure; roots still queued");
                 } finally {server.stop();}
             } finally {db.drop();}
         }
     }
+    private static void assertRevokeRace(int port,MongoDatabase db,MongoMcpCredentialStore issuer,Admin admin,
+                                         String token,byte[] key) throws Exception {
+        AtomicInteger conflicts=new AtomicInteger(), firstRequest=new AtomicInteger(-1);
+        AtomicBoolean armed=new AtomicBoolean(true);
+        CountDownLatch snapshot=new CountDownLatch(1), release=new CountDownLatch(1);
+        var settings=MongoClientSettings.builder().applyConnectionString(new ConnectionString("mongodb://127.0.0.1:"+port
+                +"/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                +"&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000"))
+                .addCommandListener(new CommandListener(){
+                    @Override public void commandStarted(CommandStartedEvent event){
+                        // Inspect only command-name and transactional start flag, not filter/token.
+                        if("find".equals(event.getCommandName()) && event.getCommand().containsKey("startTransaction")
+                                && armed.compareAndSet(true,false)) firstRequest.set(event.getRequestId());
+                    }
+                    @Override public void commandSucceeded(CommandSucceededEvent event){
+                        if(event.getRequestId()==firstRequest.get()){
+                            snapshot.countDown();
+                            try {if(!release.await(8,TimeUnit.SECONDS))throw new AssertionError("fixture gate timeout");}
+                            catch(InterruptedException interrupted){Thread.currentThread().interrupt();throw new AssertionError("fixture interrupted");}
+                        }
+                    }
+                    @Override public void commandFailed(CommandFailedEvent event){
+                        if("update".equals(event.getCommandName())&&event.getThrowable() instanceof MongoException ex&&ex.getCode()==112)
+                            conflicts.incrementAndGet();
+                    }
+                }).build();
+        try(MongoClient separate=MongoClients.create(settings);var workers=Executors.newSingleThreadExecutor()){
+            var access=new McpCatalogAccessStore(separate,db.getName(),CLOCK,
+                    new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(8)),key);
+            var future=workers.submit(()->access.discover(new McpCatalogAccessStore.Request(token,null,"synthetic_race_op_01",20)));
+            try{
+                assertTrue(snapshot.await(8,TimeUnit.SECONDS));
+                assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(admin,"revoke-read","cred-read",1)).decision());
+            }finally{release.countDown();}
+            assertTrue(future.get(8,TimeUnit.SECONDS).isEmpty());
+            assertEquals(1,conflicts.get(),"actual stale transaction must conflict on a real mutable authority row");
+            assertEquals(0L,db.getCollection(CREDENTIALS).find(eq("_id","cred-read")).first().getLong(INV_FENCE));
+            assertEquals(3L,db.getCollection(JOURNAL).countDocuments(eq("action","MCP_CATALOG_ACCESS_AUTHORIZED")));
+        }
+    }
+
     private static String call(String tool,String args){
         return "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\""+tool+"\",\"arguments\":"+args+"}}";
     }

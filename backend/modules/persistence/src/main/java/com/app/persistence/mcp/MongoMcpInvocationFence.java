@@ -115,7 +115,7 @@ public final class MongoMcpInvocationFence {
         }
     }
 
-    private void touch(ClientSession session,String collection,Bson validatedTuple) {
+    void touch(ClientSession session,String collection,Bson validatedTuple) {
         List<Document> matches = db.getCollection(collection).find(session,validatedTuple)
                 .projection(include("_id",FENCE,FENCE_READY)).collation(BINARY)
                 .limit(2).maxTime(QUERY_MS,TimeUnit.MILLISECONDS).into(new ArrayList<>());

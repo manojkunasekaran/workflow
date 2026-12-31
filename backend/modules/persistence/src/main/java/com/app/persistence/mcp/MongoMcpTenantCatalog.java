@@ -85,6 +85,13 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
         return resolve(session,org,and(eq(ORG,org),eq(NAME,toolName)),null,2);
     }
 
+    CatalogSnapshot findEmptyInputPageInTransaction(ClientSession session,Principal principal,String afterName,int limit) {
+        if (session==null || !session.hasActiveTransaction() || !validPrincipal(principal,Scope.DISCOVER)
+                || limit<1 || limit>101 || (afterName!=null && !TOOL.matcher(afterName).matches())) throw invalid();
+        String org=principal.organizationId();
+        return resolve(session,org,afterName==null?eq(ORG,org):and(eq(ORG,org),gt(NAME,afterName)),afterName,limit,true);
+    }
+
     boolean invocationIndexesReady() { return indexesReady(); }
 
     private static boolean validPrincipal(Principal principal,Scope scope) {

@@ -2,7 +2,7 @@ package com.app.persistence.mcp;
 
 import com.app.common.model.mcp.McpServicePrincipalVerifier;
 import com.app.common.model.mcp.McpServicePrincipalVerifier.Scope;
-import com.app.common.model.mcp.McpTenantDiscovery;
+import com.app.persistence.admission.McpCatalogAccessStore;
 import com.app.persistence.admission.McpAdmissionStore;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadConstraints;
@@ -31,14 +31,14 @@ final class QaScopedMcpServlet extends HttpServlet {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final HttpServletStatelessServerTransport sdk;
     private final McpServicePrincipalVerifier verifier;
-    private final McpTenantDiscovery discovery;
+    private final McpCatalogAccessStore discovery;
     private final McpAdmissionStore store;
 
     private record Gate(String token,String idempotency,String method,String tool,String cursor) {
         @Override public String toString(){return "QaMcpGate[redacted]";}
     }
 
-    QaScopedMcpServlet(McpServicePrincipalVerifier verifier,McpTenantDiscovery discovery,McpAdmissionStore store) {
+    QaScopedMcpServlet(McpServicePrincipalVerifier verifier,McpCatalogAccessStore discovery,McpAdmissionStore store) {
         this.verifier=verifier; this.discovery=discovery; this.store=store;
         sdk=HttpServletStatelessServerTransport.builder().messageEndpoint(ENDPOINT).maxRequestSize(MAX)
                 .contextExtractor(req->req instanceof Validated v
@@ -93,7 +93,8 @@ final class QaScopedMcpServlet extends HttpServlet {
                 if(!params.isObject() || params.size()>1
                         || params.size()==1 && (!keys(params,Set.of("cursor")) || !isName(params.path("cursor")))) throw invalid();
                 if(params.size()==1) cursor=params.path("cursor").textValue();
-                if(req.getHeader("X-WAP-Idempotency-Key")!=null) throw invalid();
+                key=single(req,"X-WAP-Idempotency-Key");
+                if(key==null || !key.matches("[A-Za-z0-9_-]{16,64}")) throw invalid();
                 scope=Scope.DISCOVER;
             }
             case "tools/call" -> {
@@ -116,7 +117,7 @@ final class QaScopedMcpServlet extends HttpServlet {
         try {
             if (!(ctx.get(CTX) instanceof Gate g) || !g.method().equals(req.method())) return denied(id);
             if ("tools/list".equals(req.method())) {
-                var page=discovery.discover(g.token(),g.cursor(),20);
+                var page=discovery.discover(new McpCatalogAccessStore.Request(g.token(),g.cursor(),g.idempotency(),20));
                 if(page.isEmpty()) return denied(id);
                 List<Map<String,Object>> tools=page.get().tools().stream().map(t->Map.<String,Object>of(
                         "name",t.name(),"description","Start an empty-input workflow; returns execution ID only",
