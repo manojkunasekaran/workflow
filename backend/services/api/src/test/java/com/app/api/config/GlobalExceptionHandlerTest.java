@@ -1,5 +1,8 @@
 package com.app.api.config;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.app.api.dto.ApiErrorResponse;
 import com.app.common.constant.ResponseStatus;
 import com.app.common.exception.AccessDeniedException;
@@ -7,6 +10,14 @@ import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.UnauthorizedException;
 import com.app.common.exception.ValidationException;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RestController;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 import org.springframework.core.MethodParameter;
 import org.springframework.http.HttpInputMessage;
 import org.springframework.http.HttpStatus;
@@ -76,6 +87,67 @@ class GlobalExceptionHandlerTest {
         assertThat(general.getBody().getMessage()).doesNotContain("SQL");
         assertThat(general.getBody().getMessage()).doesNotContain("com.app.");
     }
+
+    @Test
+    void requestAdviceSuppressesSecretsAndRawCausesInLogsAndResponses() throws Exception {
+        String secret = "synthetic-credential\r\nforged log";
+        Logger logger = (Logger) LoggerFactory.getLogger(GlobalExceptionHandler.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            var mvc = MockMvcBuilders.standaloneSetup(new DiagnosticTestController())
+                    .setControllerAdvice(handler).build();
+            mvc.perform(post("/diagnostic").contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"token\": \"synthetic-credential\""))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("BAD_REQUEST"))
+                    .andExpect(jsonPath("$.message").value("Malformed JSON request"));
+
+            MethodParameter param = new MethodParameter(
+                    GlobalExceptionHandlerTest.class.getDeclaredMethod("dummyTarget", String.class), 0);
+            var badParam = handler.handleTypeMismatch(new MethodArgumentTypeMismatchException(
+                    secret, Integer.class, "version", param, new IllegalArgumentException(secret)));
+            assertThat(badParam.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(badParam.getBody().getMessage()).isEqualTo("Invalid value for parameter 'version'");
+            var injectedName = handler.handleTypeMismatch(new MethodArgumentTypeMismatchException(
+                    secret, Integer.class, secret, param, null));
+            assertThat(injectedName.getBody().getMessage()).isEqualTo("Invalid parameter value");
+
+            var binding = new BeanPropertyBindingResult(new Object(), "request");
+            binding.addError(new FieldError("request", "password", secret, false, null, null, secret));
+            binding.addError(new FieldError("request", "changeNote", "changeNote must not exceed 500 characters"));
+            var validation = handler.handleMethodArgumentNotValid(new MethodArgumentNotValidException(param, binding));
+            assertThat(validation.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(validation.getBody().getMessage()).isEqualTo(
+                    "Validation failed; changeNote must not exceed 500 characters");
+            var illegal = handler.handleIllegalArgument(new IllegalArgumentException(secret));
+            assertThat(illegal.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(illegal.getBody().getMessage()).isEqualTo("Invalid request");
+            var generic = handler.handleGeneral(new RuntimeException(secret, new IllegalStateException(secret)));
+            assertThat(generic.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
+            assertThat(generic.getBody().getMessage()).isEqualTo("An unexpected error occurred");
+
+            assertThat(appender.list).extracting(ILoggingEvent::getFormattedMessage).containsExactly(
+                    "Malformed request payload", "Invalid parameter", "Invalid parameter",
+                    "Request validation failed", "Bad request", "Unexpected request error");
+            assertThat(appender.list).allSatisfy(event -> {
+                assertThat(event.getThrowableProxy()).isNull();
+                assertThat(event.getFormattedMessage()).doesNotContain("synthetic-credential", "forged log");
+            });
+        } finally {
+            logger.detachAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @RestController
+    static class DiagnosticTestController {
+        @PostMapping("/diagnostic")
+        public void receive(@RequestBody DiagnosticPayload payload) {}
+    }
+
+    record DiagnosticPayload(String token) {}
 
     @SuppressWarnings("unused")
     private static void dummyTarget(String arg) {
