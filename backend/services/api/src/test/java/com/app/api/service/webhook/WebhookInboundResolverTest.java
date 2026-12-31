@@ -161,6 +161,31 @@ class WebhookInboundResolverTest {
         assertThrows(WebhookInboundException.class, () -> resolver.resolve("wf-1"));
     }
 
+    @Test
+    void knownTokenRejectsBackupAndMismatchedPublishedPinWithoutDraftFallback() {
+        WorkflowDefinition draft = definition(WebhookVerificationMode.HMAC_SHA256);
+        draft.setStatus(WorkflowStatus.PUBLISHED);
+        draft.setPublishedVersion(2);
+        WorkflowVersion backup = WorkflowVersion.builder()
+                .organizationId("org-1").workflowDefinitionId("wf-1").version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PRE_RESTORE_BACKUP)
+                .trigger(draft.getTrigger()).build();
+        WorkflowVersion wrongVersion = WorkflowVersion.builder()
+                .organizationId("org-1").workflowDefinitionId("wf-1").version(3)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(draft.getTrigger()).build();
+        stubRegistrationByToken("tok-pub", registration(null), draft);
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "wf-1", 2))
+                .thenReturn(Optional.of(backup), Optional.of(wrongVersion));
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                    () -> resolver.resolve("tok-pub"));
+            assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
+            assertEquals("Webhook not found", ex.getMessage());
+        }
+    }
+
     private void stubRegistrationByToken(String token, TriggerRegistration registration, WorkflowDefinition definition) {
         when(registrationRepository.findByCallbackTokenHash(tokens.hash(token))).thenReturn(Optional.of(registration));
         when(definitionRepository.findById("wf-1")).thenReturn(Optional.of(definition));

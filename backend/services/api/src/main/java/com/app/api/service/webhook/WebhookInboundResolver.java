@@ -112,6 +112,8 @@ public class WebhookInboundResolver {
             return versionRepository
                     .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
                             raw.getOrganizationId(), raw.getId(), raw.getPublishedVersion())
+                    .filter(snapshot -> WorkflowVersionSnapshotMapper.matchesPublishedPin(
+                            snapshot, raw.getOrganizationId(), raw.getId(), raw.getPublishedVersion()))
                     .map(snapshotMapper::toReadOnlyDefinition)
                     .orElseThrow(this::notFound);
         }
