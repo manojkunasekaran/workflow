@@ -114,7 +114,7 @@ class MongoAiReviewFixtureReaderIT {
                 transact(writer,name,id,cred,member.getId(),true);
                 assertTrue(gate.complete(actor,rotating,CONTROLLED_RESPONSE).isEmpty());
                 var revoked=gate.begin(actor,next).orElseThrow();
-                transact(writer,()->{},name,id,cred,member.getId(),false);
+                transact(writer,name,id,cred,member.getId(),false);
                 assertTrue(gate.complete(actor,revoked,CONTROLLED_RESPONSE).isEmpty());
                 assertTrue(gate.begin(actor,next).isEmpty());
                 // Actual source role restored; a malformed readiness field must still fail closed.
@@ -127,6 +127,29 @@ class MongoAiReviewFixtureReaderIT {
                 creds.updateOne(eq("_id",new ObjectId(cred)),combine(set("credentialScope","PERSONAL"),set("organizationId",orgB)));
                 assertTrue(gate.begin(actor,next).isEmpty());
                 creds.updateOne(eq("_id",new ObjectId(cred)),set("organizationId",orgA));
+                assertTrue(gate.begin(actor,next).isPresent());
+                var removed=gate.begin(actor,next).orElseThrow();
+                try(var s=writer.startSession()) {
+                    s.startTransaction(TransactionOptions.builder().readPreference(ReadPreference.primary()).readConcern(ReadConcern.SNAPSHOT)
+                            .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+                    write.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).deleteOne(s,eq("_id",member.getId()));
+                    write.getCollection(GUARDS).updateOne(s,eq("_id",id),inc("authorityEpoch",1L));
+                    s.commitTransaction();
+                }
+                assertTrue(gate.complete(actor,removed,CONTROLLED_RESPONSE).isEmpty());
+                assertTrue(gate.begin(actor,next).isEmpty());
+                template.insert(member);
+                var deactivated=gate.begin(actor,next).orElseThrow();
+                try(var s=writer.startSession()) {
+                    s.startTransaction(TransactionOptions.builder().readPreference(ReadPreference.primary()).readConcern(ReadConcern.SNAPSHOT)
+                            .writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+                    write.getCollection(CollectionNames.INTEGRATION_CREDENTIALS).updateOne(s,eq("_id",new ObjectId(cred)),set("connectionStatus","REVOKED"));
+                    write.getCollection(GUARDS).updateOne(s,eq("_id",id),inc("credentialEpoch",1L));
+                    s.commitTransaction();
+                }
+                assertTrue(gate.complete(actor,deactivated,CONTROLLED_RESPONSE).isEmpty());
+                assertTrue(gate.begin(actor,next).isEmpty());
+                creds.updateOne(eq("_id",new ObjectId(cred)),set("connectionStatus","ACTIVE"));
                 assertTrue(gate.begin(actor,next).isPresent());
                 memberRows.dropIndex(MEMBER_INDEX);
                 assertTrue(gate.begin(actor,next).isEmpty());
