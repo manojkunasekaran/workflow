@@ -381,10 +381,108 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     assertEquals(3L, sourceGuards.find(eq("_id", actorScope.guardId())).first().getLong("serialization"));
                     assertEquals(2L, sourceGuards.find(eq("_id", orgBScope.guardId())).first().getLong("serialization"));
                     assertNull(channel.basicGet("qa.native.chain.queue", true));
+                    exerciseAnalytics(clientA,clientB,db,template,actor,admissionsA,orgA,orgB,workflowA);
                     System.out.println("PASS: actual source-fenced admission, missing guard denied, coordinated republish and revoke, held root immutable mapped snapshot, genuine Rabbit SENT and LEASED delivery, actual core native hash, JCA encrypted Mongo checkpoint, duplicate/foreign/unknown denied, exact native QA terminal releases one slot; unknown retains slot; no business terminal or KMS");
                 }
             } finally { db.drop(); }
         }
+    }
+
+    private static void exerciseAnalytics(MongoClient clientA,MongoClient clientB,MongoDatabase db,MongoTemplate template,
+            UserAccount original,ManualAdmissionStore admitA,String orgA,String orgB,String workflowA) {
+        var adminA=new UserAccount();adminA.setId(new ObjectId());adminA.setSignInMethod(SignInMethod.OAUTH);template.insert(adminA);
+        var adminB=new UserAccount();adminB.setId(new ObjectId());adminB.setSignInMethod(SignInMethod.OAUTH);template.insert(adminB);
+        for(var tuple:List.of(Map.entry(adminA,orgA),Map.entry(adminB,orgB))) {
+            var member=new OrganizationMembership();member.setId(new ObjectId());member.setUserId(tuple.getKey().getId());
+            member.setOrganizationId(tuple.getValue());member.setRole(OrganizationRole.ORGANIZATION_ADMIN);template.insert(member);
+            db.getCollection("qa_analytics_grants").insertOne(new Document("_id",tuple.getValue()+":"+tuple.getKey().getId().toHexString()+":ANALYTICS_VIEW")
+                    .append("organizationId",tuple.getValue()).append("actorRef",tuple.getKey().getId().toHexString()).append("grant","ANALYTICS_VIEW"));
+        }
+        db.getCollection("qa_analytics_grants").insertOne(new Document("_id",orgA+":"+adminA.getId().toHexString()+":TIGHTEN")
+                .append("organizationId",orgA).append("actorRef",adminA.getId().toHexString()).append("grant","TIGHTEN"));
+        String name=db.getName(),actorA=adminA.getId().toHexString(),actorB=adminB.getId().toHexString();
+        var readDb=clientB.getDatabase(name);
+        var analyticsClock=Clock.fixed(CLOCK.instant().plusSeconds(1),ZoneOffset.UTC);
+        var limits=new TenantExecutionAnalytics.Limits(100,1,100); // page 1 forces exact keyset ties on acceptedAt
+        var storeA=new TenantExecutionAnalytics(clientB,name,analyticsClock,LIMITS,limits,
+                (s,o,a)->analyticsCapability(readDb,s,adminA,orgA,o,a,"ANALYTICS_VIEW"));
+        var storeB=new TenantExecutionAnalytics(clientB,name,analyticsClock,LIMITS,limits,
+                (s,o,a)->analyticsCapability(readDb,s,adminB,orgB,o,a,"ANALYTICS_VIEW"));
+        var qA=new TenantExecutionAnalytics.Query(orgA,actorA,CLOCK.instant(),analyticsClock.instant());
+        var qB=new TenantExecutionAnalytics.Query(orgB,actorB,CLOCK.instant(),analyticsClock.instant());
+        assertTrue(storeA.read(qA).isEmpty()); // index not implicitly provisioned
+        db.getCollection(ADMISSIONS).createIndex(TenantExecutionAnalytics.windowKeys(),new IndexOptions().name(TenantExecutionAnalytics.WINDOW_INDEX));
+        var first=storeA.read(qA).orElseThrow();var second=storeB.read(qB).orElseThrow();
+        assertEquals(1,first.acceptedProductionRoots());assertEquals(1,first.nativeQaTerminalRoots());
+        assertEquals(1,first.occurrenceRecords());assertEquals(1,first.nativeCiphertextOccurrences()); assertEquals(0,first.unknownOccurrences());
+        assertEquals(1,second.acceptedProductionRoots());assertEquals(0,second.nativeQaTerminalRoots());
+        assertEquals(1,second.runningRoots());assertEquals(1,second.unknownOccurrences());assertEquals(0,second.nativeCiphertextOccurrences());
+        assertTrue(storeA.read(qB).isEmpty());
+        assertTrue(storeA.read(new TenantExecutionAnalytics.Query(orgA,original.getId().toHexString(),
+                CLOCK.instant(),analyticsClock.instant())).isEmpty());
+        assertEquals(0,storeA.read(new TenantExecutionAnalytics.Query(orgA,actorA,CLOCK.instant().minusSeconds(1),
+                CLOCK.instant())).orElseThrow().acceptedProductionRoots()); // exact exclusive end
+
+        // Third genuine accepted root, same millisecond; uncharged replay, then tighten actual quota.
+        var extra=command(original,orgA,workflowA,"analytics-extra");
+        assertEquals(Decision.ACCEPTED,admitA.admit(extra).decision());
+        assertEquals(Decision.REPLAYED,admitA.admit(extra).decision());
+        var caps=new OrganizationQuotaPolicyStore(clientA,name,CLOCK,LIMITS,
+                (s,o,a)->analyticsCapability(db,s,adminA,orgA,o,a,"TIGHTEN"));
+        long revision=guard(db,orgA).getLong("revision");
+        var tightened=caps.tighten(new OrganizationQuotaPolicyStore.Command(orgA,actorA,revision,
+                new com.app.common.model.quota.ExecutionQuotaPolicy.Limits(1,1),
+                new com.app.common.model.quota.ExecutionQuotaPolicy.Limits(0,0)));
+        assertEquals(OrganizationQuotaPolicyStore.Decision.UPDATED,tightened.decision());
+        assertEquals(Decision.DAILY_QUOTA,admitA.admit(command(original,orgA,workflowA,"analytics-no-charge")).decision());
+        var exact=storeA.read(qA).orElseThrow();
+        assertEquals(2,exact.acceptedProductionRoots());assertEquals(1,exact.queuedRoots());assertEquals(1,exact.nativeQaTerminalRoots());
+        assertEquals(1,exact.occurrenceRecords());assertEquals(second,storeB.read(qB).orElseThrow());
+
+        // Duplicate projection/fanout is deliberately irrelevant to canonical cohort counts.
+        var journal=db.getCollection(JOURNAL);var delivery=db.getCollection(DELIVERY);
+        var originalDelivery=delivery.find(eq("partitionScopeId",orgA)).first();assertNotNull(originalDelivery);
+        var fanout=new Document(originalDelivery);fanout.put("_id",UUID.randomUUID().toString());fanout.put("sinkId","QA_DUPLICATE_PROJECTION");
+        delivery.insertOne(fanout);
+        assertEquals(exact,storeA.read(qA).orElseThrow());
+        delivery.deleteOne(eq("_id",fanout.get("_id")));
+        var beforeLedger=rows(db,ADMISSIONS);var beforeUsage=rows(db,USAGE);long beforeEvents=journal.countDocuments();
+        assertEquals(exact,storeA.read(qA).orElseThrow());assertEquals(beforeLedger,rows(db,ADMISSIONS));
+        assertEquals(beforeUsage,rows(db,USAGE));assertEquals(beforeEvents,journal.countDocuments());
+
+        var tooSmall=new TenantExecutionAnalytics(clientB,name,analyticsClock,LIMITS,new TenantExecutionAnalytics.Limits(1,1,1),
+                (s,o,a)->analyticsCapability(readDb,s,adminA,orgA,o,a,"ANALYTICS_VIEW"));
+        assertTrue(tooSmall.read(qA).isEmpty()); // no truncated or partial totals
+        var admissions=db.getCollection(ADMISSIONS);var existing=admissions.find(eq("organizationId",orgA)).first();
+        admissions.updateOne(eq("_id",existing.get("_id")),com.mongodb.client.model.Updates.set("organizationId",List.of(orgA,orgB)));
+        assertTrue(storeA.read(qA).isEmpty()); // array equality is not exact scope
+        admissions.updateOne(eq("_id",existing.get("_id")),com.mongodb.client.model.Updates.set("organizationId",orgA));
+        var roles=db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS);
+        roles.deleteOne(and(eq("organizationId",orgA),eq("userId",adminA.getId())));
+        assertTrue(storeA.read(qA).isEmpty());assertTrue(storeB.read(qB).isPresent());
+        db.getCollection(ADMISSIONS).dropIndex(TenantExecutionAnalytics.WINDOW_INDEX);
+        assertTrue(storeB.read(qB).isEmpty());
+        System.out.println("PASS: actual guarded native cohort analytics indexed keyset, exact UTC, QA terminal distinct, unknown occurrence, uncharged replay/cap tightening, duplicate delivery ignored, scope/overflow denied");
+    }
+
+    private static boolean analyticsCapability(MongoDatabase db,com.mongodb.client.ClientSession s,UserAccount verified,
+                                               String expectedOrg,String org,String actor,String grant) {
+        if(!expectedOrg.equals(org)||!verified.getId().toHexString().equals(actor)) return false;
+        var account=db.getCollection(CollectionNames.USER_ACCOUNTS).find(s,eq("_id",verified.getId()))
+                .projection(new Document("signInMethod",1)).hintString("_id_").first();
+        if(account==null||!verified.getId().equals(account.get("_id"))||!"OAUTH".equals(account.get("signInMethod"))) return false;
+        Object organizationId=ObjectId.isValid(org)?new ObjectId(org):org;
+        if(db.getCollection(CollectionNames.ORGANIZATIONS).find(s,eq("_id",organizationId)).projection(new Document("_id",1)).first()==null)return false;
+        var memberships=db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).find(s,and(eq("organizationId",org),eq("userId",verified.getId())))
+                .projection(new Document("organizationId",1).append("userId",1).append("role",1))
+                .hintString(MEMBER_INDEX).limit(2).into(new ArrayList<>());
+        if(memberships.size()!=1)return false;
+        var member=memberships.getFirst();
+        if(!org.equals(member.get("organizationId"))||!verified.getId().equals(member.get("userId"))
+                ||!"ORGANIZATION_ADMIN".equals(member.get("role")))return false;
+        String id=org+":"+actor+":"+grant;
+        var row=db.getCollection("qa_analytics_grants").find(s,eq("_id",id)).projection(new Document("organizationId",1).append("actorRef",1).append("grant",1)).first();
+        return row!=null&&id.equals(row.get("_id"))&&org.equals(row.get("organizationId"))&&actor.equals(row.get("actorRef"))&&grant.equals(row.get("grant"));
     }
 
     /** Resolve the exact pin from the current held root INSIDE the primary snapshot callback. */
