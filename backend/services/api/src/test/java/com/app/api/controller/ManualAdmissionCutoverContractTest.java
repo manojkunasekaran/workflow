@@ -207,11 +207,14 @@ class ManualAdmissionCutoverContractTest {
         WorkflowExecution root = new WorkflowExecution();
         root.setId("exec-read");
         root.setOrganizationId("org-a");
-        when(executions.findById("exec-read")).thenReturn(Optional.of(root));
+        // Combined QA includes #15 tenant-scoped execution reads.
+        when(organizations.requireOrganizationId()).thenReturn("org-a");
+        when(executions.findByIdAndOrganizationId("exec-read", "org-a")).thenReturn(Optional.of(root));
         mvc.perform(get("/executions/exec-read").accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value("exec-read"));
-        verify(organizations).assertSameOrganization("org-a");
+        verify(executions).findByIdAndOrganizationId("exec-read", "org-a");
+        verify(executions, never()).findById("exec-read");
 
         when(definitions.findByIdAndOrganizationId("wf", "org-a"))
                 .thenReturn(Optional.of(WorkflowDefinition.builder().id("wf").organizationId("org-a").build()));
