@@ -305,9 +305,13 @@ class ManualAdmissionCutoverContractTest {
         mvc.perform(post("/workflows/test-node").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"targetTaskId\":\"task1\",\"draftDefinition\":{}}"))
                 .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.errorCode").value("ROOT_ADMISSION_UNAVAILABLE"));
         mvc.perform(post("/integrations/int1/insights/retry-failed").param("workflowDefinitionId", "wf1"))
                 .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.errorCode").value("ROOT_ADMISSION_UNAVAILABLE"));
         assertNoExecutionWork();
         verifyNoInteractions(integrations, insights, snapshotMapper, validator, triggers, forms, webhookGuard, audit);

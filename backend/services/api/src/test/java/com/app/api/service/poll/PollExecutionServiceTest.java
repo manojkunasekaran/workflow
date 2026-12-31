@@ -326,7 +326,9 @@ class PollExecutionServiceTest {
         assertThrows(ResourceNotFoundException.class, () -> pollExecutionService.executePoll(workflowId));
         assertThrows(ResourceNotFoundException.class, () -> pollExecutionService.reprocessItems(workflowId,
                 PollReprocessRequest.builder().itemKeys(List.of("item")).build()));
-        verifyNoInteractions(httpExecutor, registrationService, executionService, pollMetrics);
+        verify(executionService, times(2)).requireLegacyRootIngressAvailable();
+        verifyNoMoreInteractions(executionService);
+        verifyNoInteractions(httpExecutor, registrationService, pollMetrics);
     }
 
     private WorkflowDefinition buildDefinition(String id) {
