@@ -46,8 +46,21 @@ public class WorkflowApiProperties {
         DURABLE_REQUIRED
     }
 
+    /** Global API root-ingress cutover interlock; no value enables durable admission. */
+    public enum RootAdmissionMode {
+        LEGACY,
+        DURABLE_REQUIRED
+    }
+
     @Data
     public static class Execution {
+        /** LEGACY preserves existing behavior. DURABLE_REQUIRED rejects new API roots. */
+        private RootAdmissionMode rootAdmissionMode = RootAdmissionMode.LEGACY;
+
+        public boolean legacyRootIngressAvailable() {
+            return rootAdmissionMode == RootAdmissionMode.LEGACY;
+        }
+
         /**
          * LEGACY preserves the current manual path (not durable quota admission).
          * DURABLE_REQUIRED refuses legacy manual creation until a complete,

@@ -6,6 +6,19 @@ import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.TestNodeRequest;
 import com.app.api.exception.ManualAdmissionUnavailableException;
+import com.app.api.exception.RootAdmissionUnavailableException;
+import com.app.api.dto.form.FormSubmitRequest;
+import com.app.api.service.form.FormPublicOrchestrationService;
+import com.app.api.service.form.FormSessionTokenService;
+import com.app.api.service.form.FormStepResponseService;
+import com.app.api.service.form.FormSubmissionStoreService;
+import com.app.api.service.poll.*;
+import com.app.api.service.webhook.*;
+import com.app.common.model.trigger.FormEnvironment;
+import com.app.api.schedule.PollScheduleNormalizer;
+import com.app.api.schedule.TriggerScheduleRegistrar;
+import net.javacrumbs.shedlock.core.LockingTaskExecutor;
+import org.springframework.test.util.ReflectionTestUtils;
 import com.app.api.service.*;
 import com.app.api.service.form.FormRegistrationService;
 import com.app.api.service.organization.OrganizationAccess;
@@ -246,8 +259,146 @@ class ManualAdmissionCutoverContractTest {
                     assertThat(context.getBean(WorkflowApiProperties.class).getExecution().getManualAdmissionMode())
                             .isEqualTo(DURABLE_REQUIRED);
                 });
+        runner.withPropertyValues("workflow.api.execution.root-admission-mode=DURABLE_REQUIRED")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(WorkflowApiProperties.class).getExecution().legacyRootIngressAvailable())
+                            .isFalse();
+                });
+        runner.withPropertyValues("workflow.api.execution.root-admission-mode=DURABLE_ENABLED")
+                .run(context -> assertThat(context).hasFailed());
         runner.withPropertyValues("workflow.api.execution.manual-admission-mode=DURABLE_ENABLED")
                 .run(context -> assertThat(context).hasFailed());
+    }
+
+
+    @Test
+    void globalRequiredDeniesEveryApiRootOverloadBeforeWork() {
+        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+        for (TriggerType source : TriggerType.values()) {
+            for (ExecutionType type : ExecutionType.values()) {
+                assertThrows(RootAdmissionUnavailableException.class,
+                        () -> service.triggerExecutionForOrganization("wf", "org", null, type, source, 3));
+            }
+            assertThrows(RootAdmissionUnavailableException.class,
+                    () -> service.triggerSyncExecutionWithTimeoutForOrganization("wf", "org", null, source, 1L, 3));
+            assertThrows(RootAdmissionUnavailableException.class,
+                    () -> service.triggerExecution("wf", null, ExecutionType.ASYNC, source, 3));
+        }
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> service.triggerExecutionForOrganization("wf", "org", null, ExecutionType.ASYNC, null, 3));
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> service.triggerTestExecution("wf", "task", null));
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> service.triggerSyncExecutionWithTimeout("wf", null, TriggerType.WEBHOOK, 1L));
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void globalRequiredHttpAndTemporaryDraftRetryAreFixedAndNoStore() throws Exception {
+        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+        mvc.perform(post("/executions/wf-private").accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.errorCode").value("ROOT_ADMISSION_UNAVAILABLE"))
+                .andExpect(content().string(not(containsString("wf-private"))));
+        mvc.perform(post("/workflows/test-node").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"targetTaskId\":\"task1\",\"draftDefinition\":{}}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.errorCode").value("ROOT_ADMISSION_UNAVAILABLE"));
+        mvc.perform(post("/integrations/int1/insights/retry-failed").param("workflowDefinitionId", "wf1"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.errorCode").value("ROOT_ADMISSION_UNAVAILABLE"));
+        assertNoExecutionWork();
+        verifyNoInteractions(integrations, insights, snapshotMapper, validator, triggers, forms, webhookGuard, audit);
+    }
+
+    @Test
+    void productionPollReprocessFormLandingAndVerifiedWebhookDenyBeforeConsumption() {
+        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+        var registrations = mock(TriggerRegistrationService.class);
+        var http = mock(PollHttpExecutor.class);
+        var parser = mock(PollResponseParser.class);
+        var evaluator = mock(PollFilterEvaluator.class);
+        var detection = mock(ChangeDetectionEngine.class);
+        var metrics = mock(PollMetrics.class);
+        var poll = new PollExecutionService(definitions, versions, snapshotMapper,
+                registrations, http, parser, evaluator, detection, service, properties, metrics);
+        assertThrows(RootAdmissionUnavailableException.class, () -> poll.executePoll("wf"));
+        assertThrows(RootAdmissionUnavailableException.class, () -> poll.reprocessItems("wf", null));
+        verifyNoInteractions(registrations, http, parser, evaluator, detection, metrics, snapshotMapper);
+
+        var formRegistrations = mock(FormRegistrationRepository.class);
+        var tokens = mock(FormSessionTokenService.class);
+        var responseService = mock(FormStepResponseService.class);
+        var submissions = mock(FormSubmissionStoreService.class);
+        var publicForm = new FormPublicOrchestrationService(formRegistrations, definitions, versions,
+                snapshotMapper, executions, tasks, service, tokens, responseService, submissions);
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> publicForm.submitLanding("slug", FormEnvironment.PROD, new FormSubmitRequest()));
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> publicForm.submitLanding("slug", FormEnvironment.TEST, new FormSubmitRequest()));
+        verifyNoInteractions(formRegistrations, tokens, responseService, submissions);
+
+        var dedup = mock(WebhookEventDedupService.class);
+        var mapper = mock(WebhookPayloadMapper.class);
+        var webhookRegistrations = mock(TriggerRegistrationRepository.class);
+        var webhookLogs = mock(TriggerWebhookLogRepository.class);
+        var urlBuilder = mock(WebhookUrlBuilder.class);
+        var webhook = new WebhookInboundExecutionService(service, dedup, mapper, webhookRegistrations,
+                webhookLogs, urlBuilder, properties);
+        assertThrows(RootAdmissionUnavailableException.class, () -> webhook.processInbound(null, new byte[0]));
+        verifyNoInteractions(dedup, mapper, webhookRegistrations, webhookLogs, urlBuilder);
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void globalRequiredSchedulerTicksSkipBeforeLookupsLocksOrPollFetch() {
+        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+        var lock = mock(LockingTaskExecutor.class);
+        var registrar = mock(TriggerScheduleRegistrar.class);
+        var normalizer = mock(PollScheduleNormalizer.class);
+        var registrations = mock(TriggerRegistrationService.class);
+        var poll = mock(PollExecutionService.class);
+        var scheduler = new WorkflowSchedulerService(definitions, versions, snapshotMapper, service,
+                lock, properties, registrar, normalizer, registrations, poll);
+        try {
+            ReflectionTestUtils.invokeMethod(scheduler, "triggerWorkflow", "wf");
+            ReflectionTestUtils.invokeMethod(scheduler, "executePollTick", "wf");
+        } finally {
+            scheduler.shutdown();
+        }
+        verifyNoInteractions(lock, registrar, normalizer, registrations, poll, snapshotMapper);
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void globalRequiredPreservesReadAndExistingContinuationAndNullModeDenies() throws Exception {
+        properties.getExecution().setRootAdmissionMode(null);
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> service.triggerExecutionForOrganization("wf", "org", null, ExecutionType.ASYNC, TriggerType.POLL));
+        assertNoExecutionWork();
+        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+        WorkflowExecution root = new WorkflowExecution();
+        root.setId("exec-read");
+        root.setOrganizationId("org-a");
+        root.setStatus(com.app.common.constant.WorkflowExecutionStatus.PAUSED);
+        root.setCurrentTaskId("task");
+        root.setExecutionType(ExecutionType.ASYNC);
+        when(organizations.requireOrganizationId()).thenReturn("org-a");
+        when(executions.findByIdAndOrganizationId("exec-read", "org-a")).thenReturn(Optional.of(root));
+        mvc.perform(get("/executions/exec-read")).andExpect(status().isOk());
+        when(executions.findById("exec-read")).thenReturn(Optional.of(root));
+        var task = new com.app.common.entity.WorkflowTaskExecution();
+        task.setId("attempt");
+        task.setWorkflowExecutionId("exec-read");
+        task.setTaskDefinitionId("task");
+        task.setTaskType("FORM");
+        task.setStatus(com.app.common.constant.TaskExecutionStatus.COMPLETED);
+        when(tasks.findById("attempt")).thenReturn(Optional.of(task));
+        service.resumeAfterFormStep("exec-read", "attempt");
+        verify(executions).save(root);
+        verify(dispatcher).dispatch(ExecutionType.ASYNC, "exec-read");
     }
 
     private void assertNoExecutionWork() {

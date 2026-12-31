@@ -2,6 +2,7 @@ package com.app.api.service;
 
 import com.app.api.dto.HumanTaskResponse;
 import com.app.api.exception.ManualAdmissionUnavailableException;
+import com.app.api.exception.RootAdmissionUnavailableException;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.util.PaginationUtils;
 import com.app.common.constant.ExecutionType;
@@ -79,12 +80,21 @@ public class WorkflowExecutionService {
      * Missing/unknown-in-code mode cannot select the legacy path.
      */
     public void requireLegacyManualIngressAvailable() {
+        requireLegacyRootIngressAvailable();
         if (properties.getExecution().getManualAdmissionMode() != WorkflowApiProperties.ManualAdmissionMode.LEGACY) {
             throw new ManualAdmissionUnavailableException();
         }
     }
 
+    /** Global API cutover safety check. This is not a durable admission implementation. */
+    public void requireLegacyRootIngressAvailable() {
+        if (!properties.getExecution().legacyRootIngressAvailable()) {
+            throw new RootAdmissionUnavailableException();
+        }
+    }
+
     private void guardLegacyManualSource(TriggerType triggeredBy) {
+        requireLegacyRootIngressAvailable();
         // A null source is persisted as MANUAL by createQueuedExecution.
         if (triggeredBy == null || triggeredBy == TriggerType.MANUAL) {
             requireLegacyManualIngressAvailable();

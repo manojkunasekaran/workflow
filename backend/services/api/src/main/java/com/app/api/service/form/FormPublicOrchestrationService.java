@@ -76,6 +76,7 @@ public class FormPublicOrchestrationService {
     }
 
     public FormSubmitResponse submitLanding(String slug, FormEnvironment environment, FormSubmitRequest request) {
+        executionService.requireLegacyRootIngressAvailable();
         ResolvedForm resolved = resolveActiveRegistration(slug, environment);
         WorkflowDefinition definition = loadDefinition(resolved.registration(), environment);
         FormTriggerConfig form = requireFormTrigger(definition).getForm();

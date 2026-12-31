@@ -1,0 +1,22 @@
+# API new-root admission cutover interlock
+
+Baseline `d551a645a50801f97707a78ad8a03ebdde2ccef0`. This is a denial-only readiness precursor, not a durable admission implementation, quota enforcement, or deployment change.
+
+`workflow.api.execution.root-admission-mode` defaults to `LEGACY` for compatibility. `DURABLE_REQUIRED` refuses every new-root operation in the reviewed API execution service, independently of caller-provided trigger label, SYNC/ASYNC, tenant/actor context or idempotency key. Null mode fails closed; unsupported enum values fail Spring binding. No enabling mode exists. Existing `manual-admission-mode` remains a separate narrower compatibility interlock: root-required overrides manual mode; root-legacy preserves its original behavior. No instance configuration is changed.
+
+## Reviewed actual paths
+
+| Ingress | Guarded boundary |
+| --- | --- |
+| Manual execution, retry failed integration runs, test node | WorkflowExecutionService all root overloads; existing preflight in IntegrationInsightsOperationsService and WorkflowDefinitionService prevents retry data reads or temporary draft writes. Test execution separate creation uses same guard. |
+| Schedule | WorkflowSchedulerService scheduled tick checks mode before source read or lock; root service rechecks. No durable replay/catch-up of skipped ticks is added. |
+| Poll (regular and reprocess) | Scheduler skips before lock, PollExecutionService checks before source lookup, vendor HTTP fetch, state creation/update, cursor/ETag, baseline or logs. Root service rechecks. Non-admitting test-poll diagnostic is unchanged and can still call vendor endpoint; this is not a universal outbound kill switch. |
+| Webhook passive and managed callback | WebhookEventController still resolves/verifies requests (including bounded body and verification failure audit); WebhookInboundExecutionService checks before payload mapping, dedup read/write, inbound success logs/state and workflow invocation. HTTP challenge remains unchanged. No verified webhook event acknowledged as consumed solely because gate refuses it. |
+| Public/test form landing | FormPublicOrchestrationService checks before registration lookup, answer handling, execution and submission persistence. Existing form step continuation is unchanged. |
+| MCP | Product inbound MCP remains independently denied (503 containment). Any caller reaching organization-scoped execution overload is denied regardless of MCP label. No capability is enabled. |
+
+API root-denial uses fixed 503/no-store response with `ROOT_ADMISSION_UNAVAILABLE`. It does not change authorization filters, resource reads, existing human/form continuation, worker or trigger activation/vendor registration, security failure audit or diagnostic/test-poll behavior. Already admitted roots may still run. Never use this as a universal maintenance switch, guarantee zero external effects, or assume lost schedule ticks are replayed. All instances must be coherently configured and old writers drained before migration; no runtime refresh race protocol is claimed. Current common TaskType enum has no subworkflow type; reviewed core WorkflowEngine saves existing roots and task summaries. Repository-wide source search had no results, so the inventory cannot prove absence of every direct Mongo writer, private admin route, service-to-service entry or unmanaged tool. Do not declare platform-wide readiness from this API-only interlock.
+
+Release prerequisite: complete direct write/ingress inventory, scoped runtime and trigger reconciliation, transactionally authoritative pin/actor/tenant/ledger/audit/outbox, real migration/role grants, positive and deny tests on exact topology, durable replay and continuation handling. Global required mode is incompatible with normal legacy production admissions; adoption is an explicit controlled maintenance/cutover decision, not a requirement to flip on deployment.
+
+Tests extend actual controller/service contract with mocked storage/transport: enum all source and execution-mode combinations, null/invalid settings, manual compatibility, fixed endpoint denial and prework gate, actual poll/form/verified webhook refusal before collaborators, schedule tick lock-free suppression, scoped read and existing form-step continuation. These are not real database, external vendor, session-filter or production HA tests. Run normal PR backend Maven verify; no new workflow or dependencies.

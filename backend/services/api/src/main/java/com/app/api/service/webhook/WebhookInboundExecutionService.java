@@ -53,6 +53,8 @@ public class WebhookInboundExecutionService {
     public InboundProcessResult processInbound(
             WebhookInboundResolver.ResolvedWebhookInbound resolved,
             byte[] rawBody) {
+        // Verification failure audit remains independent; no verified event is consumed on denial.
+        executionService.requireLegacyRootIngressAvailable();
         long start = System.currentTimeMillis();
         TriggerRegistration registration = resolved.getRegistration();
         WorkflowDefinition definition = resolved.getDefinition();

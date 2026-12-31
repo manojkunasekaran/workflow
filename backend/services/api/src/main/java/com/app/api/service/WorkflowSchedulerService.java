@@ -192,6 +192,7 @@ public class WorkflowSchedulerService {
     }
 
     private void triggerWorkflow(String workflowId) {
+        if (!apiProperties.getExecution().legacyRootIngressAvailable()) return;
         try {
             WorkflowDefinition raw = definitionRepository.findById(workflowId).orElse(null);
             if (raw == null) {
@@ -310,6 +311,7 @@ public class WorkflowSchedulerService {
     }
 
     private void executePollTick(String workflowDefinitionId) {
+        if (!apiProperties.getExecution().legacyRootIngressAvailable()) return;
         try {
             String lockName = "wf-poll-" + workflowDefinitionId;
             LockConfiguration lockConfig = new LockConfiguration(

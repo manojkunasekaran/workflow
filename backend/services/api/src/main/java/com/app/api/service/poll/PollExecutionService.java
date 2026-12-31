@@ -104,6 +104,7 @@ public class PollExecutionService {
     }
 
     public PollReprocessResult reprocessItems(String workflowDefinitionId, PollReprocessRequest request) {
+        executionService.requireLegacyRootIngressAvailable();
         if (request == null || request.getItemKeys() == null || request.getItemKeys().isEmpty()) {
             throw new ValidationException("At least one item key is required for reprocess.");
         }
@@ -178,6 +179,7 @@ public class PollExecutionService {
     }
 
     private PollCycleResult runPoll(String workflowDefinitionId, boolean testMode) {
+        if (!testMode) executionService.requireLegacyRootIngressAvailable();
         WorkflowDefinition definition = resolveDefinitionForPoll(workflowDefinitionId, testMode);
 
         TriggerConfig trigger = definition.getTrigger();
