@@ -1,0 +1,33 @@
+name: QA AI draft proposal contract
+on:
+  push:
+    branches: [dot/p1-ai-draft-proposal-dec31]
+    paths:
+      - '.github/workflows/qa-ai-draft-proposal.yml'
+      - 'backend/modules/common/**'
+permissions:
+  contents: read
+jobs:
+  common:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify common model and proposal contracts
+        shell: bash
+        run: |
+          cd backend
+          timeout --kill-after=10s 360s mvn -B -pl modules/common -am test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root=ET.parse("modules/common/target/surefire-reports/TEST-com.app.common.model.ai.AiDraftProposalParserTest.xml").getroot()
+          assert root.attrib["tests"] == "6"
+          assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped"))
+          print("Verified six actual review-only AI proposal tests")
+          PY
