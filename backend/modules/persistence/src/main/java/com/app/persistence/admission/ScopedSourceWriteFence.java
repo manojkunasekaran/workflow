@@ -1,0 +1,126 @@
+package com.app.persistence.admission;
+
+import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
+import com.mongodb.ReadPreference;
+import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
+import com.mongodb.client.MongoClient;
+import com.mongodb.client.MongoCollection;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+
+import java.util.List;
+import java.util.Objects;
+
+import static com.mongodb.client.model.Filters.*;
+import static com.mongodb.client.model.Updates.*;
+
+/**
+ * Dormant source-writer coordination primitive. No bean, route, migration, guard
+ * provisioning, production authority, or change to existing manual admission.
+ * Every relevant source and admission writer must use one same-client snapshot
+ * transaction and shared guard protocol before this can become an activation gate.
+ */
+final class ScopedSourceWriteFence {
+    static final String COLLECTION = "admission_source_writer_guards";
+    private static final int PROTOCOL = 1;
+    private final MongoCollection<Document> rows;
+
+    ScopedSourceWriteFence(MongoClient client, String database) {
+        rows = Objects.requireNonNull(client).getDatabase(database)
+                .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY)
+                .withWriteConcern(WriteConcern.MAJORITY.withJournal(true)).getCollection(COLLECTION);
+    }
+
+    // A global actor guard serializes source account changes across tenant memberships.
+    // A tenant guard serializes membership and published workflow source changes.
+    record Scope(String guardId) {
+        Scope {
+            if (guardId == null || !guardId.matches("(actor:[0-9a-f]{24}|org:[A-Za-z0-9_-]{1,128})"))
+                throw new IllegalArgumentException("Invalid source gate scope");
+        }
+        static Scope actor(ObjectId id) { return new Scope("actor:" + Objects.requireNonNull(id).toHexString()); }
+        static Scope organization(String id) {
+            return new Scope("org:" + Objects.requireNonNull(id));
+        }
+        @Override public String toString() { return "SourceGateScope[redacted]"; }
+    }
+
+    static final class NotReady extends RuntimeException {
+        NotReady() { super("Source writer coordination unavailable"); }
+    }
+
+    private record Revision(Scope scope, long authority, long serial) {}
+
+    /**
+     * The caller must obtain IDs from bound authenticated source, never request parameters.
+     * Call only after all source/policy checks and immediately before accepted admission
+     * writes or an authorized replay return, using the SAME transaction. A successful
+     * caller must commit its full decision, never commit only part of this gate.
+     * Any failure attempts abort and propagates; caller closes/discards the failed session.
+     */
+    void fenceAdmission(ClientSession session, ObjectId verifiedActorId, String verifiedOrganizationId) {
+        try {
+            mutate(session, List.of(Scope.actor(verifiedActorId), Scope.organization(verifiedOrganizationId)), false);
+        } catch (RuntimeException failed) {
+            abort(session);
+            throw failed; // preserve transient conflict labels for the shared runner
+        }
+    }
+
+    /**
+     * Staged writer primitive for a complete source mutation AND canonical audit, both
+     * in the same session. Caller supplies all affected scopes from verified source.
+     * This method alone does not authorize, mutate source, audit or certify readiness.
+     */
+    void fenceMutation(ClientSession session, List<Scope> affected) {
+        try {
+            if (affected == null || affected.isEmpty() || affected.size() > 4
+                    || affected.stream().anyMatch(Objects::isNull)
+                    || affected.stream().distinct().count() != affected.size()) throw new NotReady();
+            // Deterministic actor-before-org lexicographic ordering; no unbounded list.
+            mutate(session, affected.stream().sorted(java.util.Comparator.comparing(Scope::guardId)).toList(), true);
+        } catch (RuntimeException failed) {
+            abort(session);
+            throw failed;
+        }
+    }
+
+    private static void abort(ClientSession session) {
+        // Discard the caller-owned session on failure even if abort itself is uncertain.
+        try { if (session != null && session.hasActiveTransaction()) session.abortTransaction(); }
+        catch (RuntimeException ignored) { /* preserve original failure; caller closes session */ }
+    }
+
+    private void mutate(ClientSession session, List<Scope> ordered, boolean authorityChange) {
+        if (session == null || !session.hasActiveTransaction()) throw new NotReady();
+        TransactionOptions tx = session.getTransactionOptions();
+        if (!ReadPreference.primary().equals(tx.getReadPreference())
+                || !ReadConcern.SNAPSHOT.equals(tx.getReadConcern())
+                || !WriteConcern.MAJORITY.withJournal(true).equals(tx.getWriteConcern()))
+            throw new NotReady();
+        // Validate ALL rows before modifying any. A later CAS failure throws, so the
+        // entire transaction must abort instead of committing a partial guard set.
+        var revisions = ordered.stream().map(scope -> read(session, scope)).toList();
+        for (Revision revision : revisions) {
+            var filter = and(eq("_id", revision.scope().guardId()), eq("state", "READY"),
+                    eq("protocol", PROTOCOL), eq("authorityRevision", revision.authority()),
+                    eq("serialization", revision.serial()));
+            var update = authorityChange
+                    ? combine(inc("serialization", 1L), inc("authorityRevision", 1L))
+                    : inc("serialization", 1L);
+            if (rows.updateOne(session, filter, update).getModifiedCount() != 1L) throw new NotReady();
+        }
+    }
+
+    private Revision read(ClientSession session, Scope scope) {
+        Document row = rows.find(session, eq("_id", scope.guardId())).first();
+        if (row == null || !scope.guardId().equals(row.get("_id")) || !"READY".equals(row.get("state"))
+                || !Integer.valueOf(PROTOCOL).equals(row.get("protocol"))
+                || !(row.get("authorityRevision") instanceof Long rev) || rev < 1 || rev == Long.MAX_VALUE
+                || !(row.get("serialization") instanceof Long serial) || serial < 0 || serial == Long.MAX_VALUE)
+            throw new NotReady();
+        return new Revision(scope, rev, serial);
+    }
+}
