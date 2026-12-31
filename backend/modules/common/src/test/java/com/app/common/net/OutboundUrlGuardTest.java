@@ -4,9 +4,11 @@ import com.app.common.exception.ValidationException;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetAddress;
+import java.net.Inet6Address;
 import java.net.UnknownHostException;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
@@ -79,6 +81,66 @@ class OutboundUrlGuardTest {
         assertBlockedAddress(new byte[]{(byte) 169, (byte) 254, (byte) 169, (byte) 254});
         assertBlockedAddress(new byte[]{(byte) 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
         assertBlockedAddress(new byte[]{(byte) 0xFE, (byte) 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+    }
+
+    @Test
+    void everySyntheticDnsAnswerMustBePublic() throws UnknownHostException {
+        InetAddress publicAddress = InetAddress.getByAddress(new byte[]{8, 8, 8, 8});
+        InetAddress privateAddress = InetAddress.getByAddress(new byte[]{10, 1, 2, 3});
+        String url = "https://SYNTHETIC.invalid./api";
+        assertDoesNotThrow(() -> OutboundUrlGuard.requireAllowed(url, false, host -> {
+            assertEquals("synthetic.invalid", host);
+            return new InetAddress[]{publicAddress};
+        }));
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed(
+                url, false, host -> new InetAddress[]{publicAddress, privateAddress}));
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed(
+                url, false, host -> new InetAddress[]{privateAddress, publicAddress}));
+    }
+
+    @Test
+    void missingOrUnknownSyntheticDnsAnswersFailClosed() {
+        String url = "https://synthetic.invalid/";
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed(
+                url, false, host -> new InetAddress[0]));
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed(
+                url, false, host -> null));
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed(
+                url, false, host -> new InetAddress[]{null}));
+        ValidationException denied = assertThrows(ValidationException.class,
+                () -> OutboundUrlGuard.requireAllowed(url, false, host -> {
+                    throw new UnknownHostException("synthetic internal DNS detail");
+                }));
+        assertEquals("Outbound URL host could not be resolved", denied.getMessage());
+    }
+
+    @Test
+    void explicitlyMappedIpv6AddressesHaveTheSameBlockedIpv4Ranges() throws UnknownHostException {
+        for (byte[] blocked : new byte[][]{
+                {10, 1, 2, 3}, {127, 0, 0, 1}, {(byte) 172, 20, 0, 9},
+                {(byte) 192, (byte) 168, 0, 1}, {(byte) 169, (byte) 254, (byte) 169, (byte) 254},
+                {100, 100, 100, (byte) 200}, {(byte) 224, 0, 0, 1}}) {
+            Inet6Address mapped = mappedAddress(blocked);
+            assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireRoutableAddress(mapped));
+        }
+        assertDoesNotThrow(() -> OutboundUrlGuard.requireRoutableAddress(mappedAddress(new byte[]{8, 8, 8, 8})));
+    }
+
+    @Test
+    void explicitLocalOptInRetainsExistingPolicyButNeverBypassesUriSyntax() {
+        assertDoesNotThrow(() -> OutboundUrlGuard.requireAllowed("http://127.0.0.1:8080/", true,
+                host -> { throw new AssertionError("local opt-in does not pre-resolve"); }));
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed(
+                "http://identity:synthetic-secret@127.0.0.1/", true));
+        assertThrows(ValidationException.class, () -> OutboundUrlGuard.requireAllowed("file:///tmp/test", true));
+    }
+
+    private static Inet6Address mappedAddress(byte[] ipv4) throws UnknownHostException {
+        byte[] raw = new byte[16];
+        raw[10] = (byte) 0xFF;
+        raw[11] = (byte) 0xFF;
+        System.arraycopy(ipv4, 0, raw, 12, 4);
+        return Inet6Address.getByAddress(null, raw, -1);
     }
 
     private static void assertRejected(String url) {

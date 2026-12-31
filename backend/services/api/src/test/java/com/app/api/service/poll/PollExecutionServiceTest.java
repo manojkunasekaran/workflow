@@ -1,6 +1,7 @@
 package com.app.api.service.poll;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.dto.PollReprocessRequest;
 import com.app.api.dto.PollReprocessResult;
 import com.app.api.dto.PollTestResult;
@@ -276,14 +277,14 @@ class PollExecutionServiceTest {
                 .id("reg-failure").workflowDefinitionId(workflowId).build();
         TriggerPollState state = TriggerPollState.builder()
                 .seenKeys(new ArrayList<>()).build();
-        // Actual producer rejects a missing URI-template variable before opening a connection.
+        // Actual producer rejects malformed destination syntax before opening a connection.
         PollHttpExecutor actual = new PollHttpExecutor(
                 org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
-                new com.fasterxml.jackson.databind.ObjectMapper());
+                new com.fasterxml.jackson.databind.ObjectMapper(), new WorkflowSecurityProperties());
         PollHttpResult failed = actual.execute(PollHttpConfig.builder()
                 .url("http://127.0.0.1:1/{synthetic-secret-query}").method("GET").build(), "org-poll");
         assertFalse(failed.isSuccess());
-        assertEquals("HTTP request failed", failed.getError());
+        assertEquals("Outbound destination is not allowed", failed.getError());
 
         when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
         when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
@@ -292,14 +293,14 @@ class PollExecutionServiceTest {
 
         PollTestResult preview = pollExecutionService.testPoll(workflowId);
         assertFalse(preview.isSuccess());
-        assertEquals("HTTP request failed", preview.getError());
+        assertEquals("Outbound destination is not allowed", preview.getError());
         verify(registrationService, never()).recordPollFailure(any(), any());
         verify(registrationService, never()).writePollLog(any(), anyLong(), anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any());
 
         pollExecutionService.executePoll(workflowId);
-        verify(registrationService).recordPollFailure(registration, "HTTP request failed");
+        verify(registrationService).recordPollFailure(registration, "Outbound destination is not allowed");
         verify(registrationService).writePollLog(eq(registration), anyLong(), eq(0), eq(0),
-                eq(0), eq(0), eq(false), eq("HTTP request failed"));
+                eq(0), eq(0), eq(false), eq("Outbound destination is not allowed"));
         verify(executionService, never()).triggerExecutionForOrganization(anyString(), any(), any(), any(), any(), any());
     }
 
