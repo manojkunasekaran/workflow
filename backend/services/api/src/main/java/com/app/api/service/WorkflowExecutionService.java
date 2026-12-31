@@ -338,8 +338,7 @@ public class WorkflowExecutionService {
 
         messageDispatcherRegistry.dispatch(execution.getExecutionType(), executionId);
 
-        log.info("Human task response dispatched: executionId={}, taskExecutionId={}, mode={}",
-                executionId, taskExecutionId, execution.getExecutionType());
+        log.info("Human task response dispatched");
 
         return taskExecutionRepository.findById(taskExecutionId)
                 .orElseThrow(() -> new ResourceNotFoundException(

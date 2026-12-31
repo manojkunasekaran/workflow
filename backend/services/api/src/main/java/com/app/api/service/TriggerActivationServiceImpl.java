@@ -61,6 +61,6 @@ public class TriggerActivationServiceImpl implements TriggerActivationService {
         schedulerService.cancelPollTrigger(definitionId);
         webhookRegistrationService.deactivate(definitionId);
         mcpTriggerRegistrationService.deactivate(definitionId);
-        log.debug("Deactivated triggers for workflow definition {}", definitionId);
+        log.debug("Workflow triggers deactivated");
     }
 }

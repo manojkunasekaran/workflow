@@ -35,6 +35,6 @@ public class SyncExecutionMessageDispatcher implements ExecutionMessageDispatche
                 .processExecution(ProcessExecutionRequest.newBuilder()
                         .setExecutionId(executionId)
                         .build());
-        log.info("Sync message dispatch: executionId={}", executionId);
+        log.info("Sync execution message dispatched");
     }
 }

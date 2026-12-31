@@ -30,6 +30,6 @@ public class AsyncExecutionMessageDispatcher implements ExecutionMessageDispatch
                 RabbitMessagingNames.EXCHANGE_WORKFLOW,
                 QueueConstants.TOPIC_WORKFLOW_EXECUTION,
                 new WorkflowExecutionMessage(executionId, Instant.now()));
-        log.info("Async message dispatch: executionId={}", executionId);
+        log.info("Async execution message dispatched");
     }
 }
