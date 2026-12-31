@@ -52,6 +52,16 @@ public final class OutboundUrlGuard {
      * @throws ValidationException when the URL is not allowed; the message names the rule, not the internal address
      */
     public static URI requireAllowed(String rawUrl, boolean allowPrivateTargets) {
+        return requireAllowed(rawUrl, allowPrivateTargets, InetAddress::getAllByName);
+    }
+
+    // Package-private so the same all-address check can be exercised with deterministic DNS answers.
+    @FunctionalInterface
+    interface HostResolver {
+        InetAddress[] resolve(String host) throws UnknownHostException;
+    }
+
+    static URI requireAllowed(String rawUrl, boolean allowPrivateTargets, HostResolver resolver) {
         if (rawUrl == null || rawUrl.isBlank()) {
             throw new ValidationException("Outbound URL is required");
         }
@@ -92,11 +102,17 @@ public final class OutboundUrlGuard {
 
         InetAddress[] addresses;
         try {
-            addresses = InetAddress.getAllByName(normalizedHost);
+            addresses = resolver.resolve(normalizedHost);
         } catch (UnknownHostException e) {
             throw new ValidationException("Outbound URL host could not be resolved");
         }
+        if (addresses == null || addresses.length == 0) {
+            throw new ValidationException("Outbound URL host could not be resolved");
+        }
         for (InetAddress address : addresses) {
+            if (address == null) {
+                throw new ValidationException("Outbound URL host could not be resolved");
+            }
             requireRoutableAddress(address);
         }
         return uri;
@@ -131,8 +147,12 @@ public final class OutboundUrlGuard {
     private static boolean isBlockedIpv4(byte[] b) {
         int first = b[0] & 0xFF;
         int second = b[1] & 0xFF;
-        if (first == 0) {
-            return true; // "this network" 0.0.0.0/8
+        // Explicit byte-checks also apply when an IPv4 address is represented as Inet6Address.
+        if (first == 0 || first == 10 || first == 127
+                || (first == 172 && second >= 16 && second <= 31)
+                || (first == 192 && second == 168)
+                || (first >= 224 && first <= 239)) {
+            return true; // this network, private, loopback, multicast
         }
         if (first == 169 && second == 254) {
             return true; // link-local, includes 169.254.169.254 cloud metadata

@@ -1,6 +1,7 @@
 package com.app.api.service.webhook;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.service.poll.PollHttpExecutor;
 import com.app.api.service.poll.PollHttpResult;
 import com.app.common.constant.TriggerRegistrationStatus;
@@ -287,12 +288,12 @@ class WebhookSubscribeServiceTest {
         TriggerRegistration registration = registration("reg-failure", null, null);
         PollHttpExecutor actual = new PollHttpExecutor(
                 org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
-                new ObjectMapper());
-        // Synthetic malformed URI fails before any network access.
+                new ObjectMapper(), new WorkflowSecurityProperties());
+        // Synthetic malformed URI is denied by the outbound guard before any network access.
         PollHttpResult failed = actual.execute(PollHttpConfig.builder()
                 .url("http://127.0.0.1:1/{synthetic-callback-secret}").method("GET").build(), "org-1");
         assertFalse(failed.isSuccess());
-        assertEquals("HTTP request failed", failed.getError());
+        assertEquals("Outbound destination is not allowed", failed.getError());
 
         when(webhookUrlBuilder.buildCallbackUrl(any()))
                 .thenReturn(Optional.of("https://api.example.com/rest/webhook-events/synthetic-callback-secret"));
@@ -303,13 +304,13 @@ class WebhookSubscribeServiceTest {
         service.onSync(definition, registration);
 
         assertNull(registration.getExternalSubscriptionId());
-        assertEquals("HTTP request failed", registration.getLastErrorMessage());
+        assertEquals("Outbound destination is not allowed", registration.getLastErrorMessage());
         ArgumentCaptor<TriggerWebhookLog> logCaptor = ArgumentCaptor.forClass(TriggerWebhookLog.class);
         verify(webhookLogRepository).save(logCaptor.capture());
         TriggerWebhookLog log = logCaptor.getValue();
         assertFalse(log.isSuccess());
         assertEquals(TriggerWebhookEventType.SUBSCRIBE, log.getEventType());
-        assertEquals("HTTP request failed", log.getError());
+        assertEquals("Outbound destination is not allowed", log.getError());
     }
 
     private WorkflowDefinition subscribeDefinition() {
