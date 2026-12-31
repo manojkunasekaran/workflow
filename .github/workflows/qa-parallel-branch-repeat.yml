@@ -1,0 +1,43 @@
+name: QA parallel branch recorder repeat gate
+
+on:
+  push:
+    branches: [dot/qa-parallel-branch-repeat-dec31]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Full backend verify
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Execute nested branch assertions ten times without retries
+        working-directory: backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          report=services/core/target/surefire-reports/TEST-com.app.core.service.WorkflowEngineNestedBranchJoinTest.xml
+          for attempt in $(seq 1 10); do
+            rm -f "$report"
+            mvn -B -ntp -pl services/core -am -Dtest=WorkflowEngineNestedBranchJoinTest -Dsurefire.failIfNoSpecifiedTests=false -Dsurefire.rerunFailingTestsCount=0 test
+            python3 - "$report" "$attempt" <<'PY'
+          import pathlib, sys, xml.etree.ElementTree as ET
+          report = pathlib.Path(sys.argv[1])
+          assert report.is_file(), "No fresh nested branch XML report"
+          suite = ET.parse(report).getroot()
+          for key in ('errors', 'failures', 'skipped'):
+              assert int(suite.attrib[key]) == 0, key
+          assert int(suite.attrib['tests']) == 1
+          print(f"Nested branch repeat {sys.argv[2]}/10: 1/1, no retries")
+          PY
+          done
