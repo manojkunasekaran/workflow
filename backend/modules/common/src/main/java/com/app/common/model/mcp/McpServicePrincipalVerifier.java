@@ -81,6 +81,14 @@ public final class McpServicePrincipalVerifier {
         @Override public String toString() { return "VerifiedMcpServicePrincipal[redacted]"; }
     }
 
+    /** Compare all verified grant identity/authority properties across bounded pre/post reads. */
+    static boolean sameAuthority(Principal a, Principal b) {
+        return a != null && b != null && a.organizationId().equals(b.organizationId())
+                && a.credentialId().equals(b.credentialId()) && a.subjectId().equals(b.subjectId())
+                && a.credentialRevision() == b.credentialRevision() && a.policyRevision() == b.policyRevision()
+                && a.expiresAt().equals(b.expiresAt()) && a.scopes().equals(b.scopes());
+    }
+
     private final GrantLookup lookup;
     private final Clock clock;
 

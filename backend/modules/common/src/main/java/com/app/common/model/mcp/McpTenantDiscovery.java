@@ -76,7 +76,7 @@ public final class McpTenantDiscovery {
             }
             // Verify again immediately before disclosure; grant epochs and scopes cannot silently switch.
             var finalGrant = verifier.verify(token, Scope.DISCOVER);
-            if (finalGrant.isEmpty() || !sameGrant(principal, finalGrant.get())) return Optional.empty();
+            if (finalGrant.isEmpty() || !McpServicePrincipalVerifier.sameAuthority(principal, finalGrant.get())) return Optional.empty();
             String next = snapshot.rows().size() > limit ? tools.getLast().name() : null;
             return Optional.of(new Page(tools, next));
         } catch (RuntimeException invalidOrUnavailable) {
@@ -85,7 +85,7 @@ public final class McpTenantDiscovery {
         }
     }
 
-    private static boolean valid(String org, CatalogRow row) {
+    static boolean valid(String org, CatalogRow row) {
         return row != null && org.equals(row.registrationOrganizationId())
                 && org.equals(row.workflowOrganizationId()) && org.equals(row.snapshotOrganizationId())
                 && validId(row.registrationWorkflowId())
@@ -96,13 +96,6 @@ public final class McpTenantDiscovery {
                 && row.publishedVersion() == row.snapshotVersion();
     }
 
-    private static boolean sameGrant(Principal a, Principal b) {
-        return a.organizationId().equals(b.organizationId()) && a.credentialId().equals(b.credentialId())
-                && a.subjectId().equals(b.subjectId()) && a.credentialRevision() == b.credentialRevision()
-                && a.policyRevision() == b.policyRevision() && a.expiresAt().equals(b.expiresAt())
-                && a.scopes().equals(b.scopes());
-    }
-
-    private static boolean validName(String value) { return value != null && NAME.matcher(value).matches(); }
+    static boolean validName(String value) { return value != null && NAME.matcher(value).matches(); }
     private static boolean validId(String value) { return value != null && ID.matcher(value).matches(); }
 }

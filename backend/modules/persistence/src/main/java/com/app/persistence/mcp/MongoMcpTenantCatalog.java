@@ -4,6 +4,7 @@ import com.app.common.constant.CollectionNames;
 import com.app.common.model.mcp.McpServicePrincipalVerifier.Principal;
 import com.app.common.model.mcp.McpServicePrincipalVerifier.Scope;
 import com.app.common.model.mcp.McpTenantDiscovery.*;
+import com.app.common.model.mcp.McpTenantInvocation.ExactCatalogLookup;
 import com.mongodb.*;
 import com.mongodb.client.*;
 import com.mongodb.client.model.Collation;
@@ -21,7 +22,7 @@ import static com.mongodb.client.model.Projections.*;
  * Dormant adapter: reads staged active registrations and authoritative existing definition/version
  * metadata in a primary snapshot. No bean, legacy fallback, migration writer or route wiring.
  */
-public final class MongoMcpTenantCatalog implements CatalogLookup {
+public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogLookup {
     static final String ACTIVE = "mcp_tenant_active_catalog";
     static final String READY = "mcp_tenant_catalog_readiness";
     static final String NAME_INDEX = "mcp_tenant_active_name_unique";
@@ -49,10 +50,28 @@ public final class MongoMcpTenantCatalog implements CatalogLookup {
     }
 
     @Override public CatalogSnapshot findPage(Principal principal, String afterName, int limit) {
-        if (principal == null || !principal.scopes().contains(Scope.DISCOVER)
-                || !ID.matcher(principal.organizationId()).matches()
-                || limit < 1 || limit > 101
+        if (!validPrincipal(principal,Scope.DISCOVER) || limit < 1 || limit > 101
                 || (afterName != null && !TOOL.matcher(afterName).matches())) throw invalid();
+        String org = principal.organizationId();
+        Bson range = afterName == null ? eq(ORG, org) : and(eq(ORG, org), gt(NAME, afterName));
+        return readSnapshot(org,range,afterName,limit);
+    }
+
+    @Override public CatalogSnapshot findExact(Principal principal,String toolName) {
+        if (!validPrincipal(principal,Scope.INVOKE) || toolName == null || !TOOL.matcher(toolName).matches())
+            throw invalid();
+        String org = principal.organizationId();
+        // Exact tenant/name equality, no cursor, near matches, caller workflow/pin, or global fallback.
+        // Request two rows so any unexpected ambiguity fails rather than silently returning the first.
+        return readSnapshot(org,and(eq(ORG,org),eq(NAME,toolName)),null,2);
+    }
+
+    private static boolean validPrincipal(Principal principal,Scope scope) {
+        return principal != null && principal.scopes().contains(scope)
+                && ID.matcher(principal.organizationId()).matches();
+    }
+
+    private CatalogSnapshot readSnapshot(String org,Bson filter,String afterName,int limit) {
         try {
             // listIndexes is not supported in a transaction. Require verified indexes before and
             // after data reads; operational cutover must prohibit concurrent DDL while enabled.
@@ -61,7 +80,7 @@ public final class MongoMcpTenantCatalog implements CatalogLookup {
             try (ClientSession session = client.startSession(ClientSessionOptions.builder().causallyConsistent(false).build())) {
                 session.startTransaction(SNAPSHOT);
                 try {
-                    result = resolve(session, principal.organizationId(), afterName, limit);
+                    result = resolve(session, org, filter, afterName, limit);
                     session.commitTransaction();
                 } finally {
                     if (session.hasActiveTransaction()) session.abortTransaction();
@@ -109,7 +128,7 @@ public final class MongoMcpTenantCatalog implements CatalogLookup {
         }).count() == 1;
     }
 
-    private CatalogSnapshot resolve(ClientSession session, String org, String afterName, int limit) {
+    private CatalogSnapshot resolve(ClientSession session, String org, Bson filter, String afterName, int limit) {
         // A missing marker is not an empty authorized catalog. Only a future verified migration
         // transaction may write readiness, after checking exact canonical publication provenance.
         var markers = database.getCollection(READY).find(session, eq("_id", org))
@@ -120,8 +139,7 @@ public final class MongoMcpTenantCatalog implements CatalogLookup {
                 || !Integer.valueOf(1).equals(markers.getFirst().get("schemaVersion"))
                 || !flag(markers.getFirst(), "ready")) throw invalid();
 
-        Bson range = afterName == null ? eq(ORG, org) : and(eq(ORG, org), gt(NAME, afterName));
-        List<Document> registrations = database.getCollection(ACTIVE).find(session, range)
+        List<Document> registrations = database.getCollection(ACTIVE).find(session, filter)
                 .projection(include("schemaVersion", ORG, WORKFLOW, NAME, PIN, "active"))
                 .collation(BINARY).hintString(NAME_INDEX).sort(new Document(NAME, 1)).limit(limit)
                 .maxTime(QUERY_MS, TimeUnit.MILLISECONDS).into(new ArrayList<>());
