@@ -57,6 +57,11 @@ public class AuthController {
             @RequestBody(required = false) DemoSignInRequest body,
             HttpServletRequest request,
             HttpServletResponse response) {
+        // Demo is a deliberate unauthenticated presentation mode, never an OAuth fallback.
+        // Keep the service-side mode checks as defense in depth before account writes.
+        if (!authProperties.isDemoSignInAvailable()) {
+            throw new ValidationException("Demo sign-in is not enabled.");
+        }
         String role = (body != null && body.getRole() != null) ? body.getRole() : "admin";
         UserAccount user = resolveDemoUser(role);
         String activeOrgId = resolveInitialOrganizationId(user);

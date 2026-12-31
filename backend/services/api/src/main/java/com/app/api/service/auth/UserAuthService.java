@@ -3,6 +3,7 @@ package com.app.api.service.auth;
 import com.app.api.config.AuthProperties;
 import com.app.api.dto.AuthMeResponse;
 import com.app.api.dto.AuthOrganizationSummary;
+import com.app.common.auth.AuthMode;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
 import com.app.common.entity.AuthSession;
@@ -29,9 +30,18 @@ public class UserAuthService {
     private final AuthProperties authProperties;
 
     public UserAccount requireUser(ObjectId userId) {
-        return userAccountRepository
+        UserAccount user = userAccountRepository
                 .findById(userId)
                 .orElseThrow(() -> new UnauthorizedException("User not found."));
+        // Session expiry alone is not authentication provenance. DEMO sessions may remain
+        // in storage when the deployment switches to OAUTH; never authenticate those
+        // accounts (including the platform-admin demo account) in production sign-in mode.
+        // Missing or unrecognized provenance also fails closed outside DEMO mode.
+        if (!authProperties.isDemoSignInAvailable()
+                && (authProperties.getMode() != AuthMode.OAUTH || user.getSignInMethod() != SignInMethod.OAUTH)) {
+            throw new UnauthorizedException("Sign in required.");
+        }
+        return user;
     }
 
     public AuthMeResponse buildMeResponse(UserAccount user, AuthSession session) {

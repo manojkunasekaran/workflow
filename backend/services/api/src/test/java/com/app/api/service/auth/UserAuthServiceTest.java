@@ -1,7 +1,11 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.common.auth.AuthMode;
+import com.app.common.auth.SignInMethod;
 import com.app.common.entity.UserAccount;
+import com.app.common.exception.UnauthorizedException;
+import org.bson.types.ObjectId;
 import com.app.persistence.repository.OrganizationRepository;
 import com.app.persistence.repository.UserAccountRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -11,8 +15,10 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.when;
@@ -72,5 +78,23 @@ class UserAuthServiceTest {
         UserAccount user = service.upsertOAuthUser("sub-1", "first@example.com", false, "First", null);
 
         assertThat(user.isPlatformAdmin()).isTrue();
+    }
+
+    @Test
+    void oauthModeAcceptsOnlyAccountWithOauthProvenance() {
+        authProperties.setMode(AuthMode.OAUTH);
+        ObjectId id = new ObjectId();
+        UserAccount account = new UserAccount();
+        account.setId(id);
+        account.setSignInMethod(SignInMethod.DEMO);
+        when(userAccountRepository.findById(id)).thenReturn(Optional.of(account));
+        assertThrows(UnauthorizedException.class, () -> service.requireUser(id));
+        account.setSignInMethod(null);
+        assertThrows(UnauthorizedException.class, () -> service.requireUser(id));
+        account.setSignInMethod(SignInMethod.OAUTH);
+        assertThat(service.requireUser(id)).isSameAs(account);
+        authProperties.setMode(AuthMode.DEMO);
+        account.setSignInMethod(SignInMethod.DEMO);
+        assertThat(service.requireUser(id)).isSameAs(account);
     }
 }
