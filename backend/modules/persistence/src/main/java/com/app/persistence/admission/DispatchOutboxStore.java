@@ -77,10 +77,11 @@ public final class DispatchOutboxStore {
         StoreUnavailable() { super("Dispatch ownership unavailable"); }
     }
 
-    /** Claims only one exact tenant/root/generation due intent; no global scan or upsert. */
+    /** Initial-generation due intent only; no global scan or upsert. Later-generation wake protocol is gated. */
     public Optional<Lease> claim(Intent intent, String owner) {
         Objects.requireNonNull(intent);
         validateId(owner);
+        if (!supportsGeneration(intent)) return Optional.empty();
         Instant now = now();
         Instant expiry = now.plus(limits.lease());
         try {
@@ -101,6 +102,7 @@ public final class DispatchOutboxStore {
 
     /** Majority-read preflight, not an exclusive reservation against subsequent expiry. */
     public boolean holdsLease(Lease lease) {
+        if (!supportsGeneration(Objects.requireNonNull(lease).intent())) return false;
         try {
             return rows.find(active(lease, now())).projection(new Document("_id", 1)).first() != null;
         } catch (MongoException error) {
@@ -111,6 +113,7 @@ public final class DispatchOutboxStore {
     /** Caller must have independently established a correlated positive confirm AND no mandatory return. */
     public boolean markSent(Lease lease, ConfirmEvidence evidence) {
         Objects.requireNonNull(evidence);
+        if (!supportsGeneration(Objects.requireNonNull(lease).intent())) return false;
         Instant now = now();
         return update(active(lease, now), combine(set("status", "SENT"), set("sentAt", Date.from(now)),
                 unset("publisherOwner"), unset("leaseUntil"), unset("lastReason")));
@@ -119,6 +122,7 @@ public final class DispatchOutboxStore {
     /** After a failed/ambiguous delivery, retain durable intent and never pretend it was routed. */
     public boolean recordFailure(Lease lease, FailureReason reason) {
         Objects.requireNonNull(reason);
+        if (!supportsGeneration(Objects.requireNonNull(lease).intent())) return false;
         Instant now = now();
         boolean exhausted = lease.attempt() >= limits.maxAttempts() || lease.fence() == Long.MAX_VALUE;
         if (exhausted) {
@@ -136,6 +140,7 @@ public final class DispatchOutboxStore {
      * No reset, deletion, or root transition. Does not quarantine a still-active lease.
      */
     public boolean quarantineExhausted(Intent intent) {
+        if (!supportsGeneration(intent)) return false;
         Instant now = now();
         return update(and(identity(intent), available(now), validCounters(),
                         or(gte("attempts", (long) limits.maxAttempts()), eq("publisherFence", Long.MAX_VALUE))),
@@ -147,6 +152,12 @@ public final class DispatchOutboxStore {
     void createClaimIndexesForFixture() {
         rows.createIndex(ascending("organizationId", "status", "dueAt", "_id"));
         rows.createIndex(ascending("organizationId", "status", "leaseUntil", "_id"));
+    }
+
+    private static boolean supportsGeneration(Intent intent) {
+        // A persisted row is not a wake authorization. Only generation zero has a
+        // validated creation, claim, checkpoint and terminal protocol in this slice.
+        return Objects.requireNonNull(intent).wakeGeneration() == 0;
     }
 
     private Bson identity(Intent intent) {
