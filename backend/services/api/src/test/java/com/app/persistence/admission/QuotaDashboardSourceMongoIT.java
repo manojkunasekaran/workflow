@@ -237,8 +237,9 @@ class QuotaDashboardSourceMongoIT {
                 assertEquals(1L, first.usage().production().daily().accepted());
                 var projection = QuotaDashboardProjection.fromOutcome(first);
                 assertEquals("1", projection.snapshot().production().daily().accepted());
-                var event = db.getCollection(JOURNAL).find(eq("action", "QUOTA_USAGE_VIEWED")).first();
+                var event = db.getCollection(JOURNAL).find(eq("action", "QUOTA_USAGE_ACCESS_AUTHORIZED")).first();
                 assertNotNull(event);
+                assertEquals("ACCEPTED", event.get("outcome"));
                 assertEquals(org, event.get("organizationId"));
                 assertEquals(admin.getId().toHexString(), event.get("actorRef"));
                 assertFalse(event.containsKey("metadata"));

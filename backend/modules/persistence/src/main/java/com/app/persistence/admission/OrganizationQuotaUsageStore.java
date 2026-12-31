@@ -138,10 +138,10 @@ public final class OrganizationQuotaUsageStore {
                 .append("schemaVersion", 1).append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
                 .append("organizationId", org).append("operationEventKey", "quota-read:" + event)
                 .append("operationId", event).append("correlationId", event).append("domain", "POLICY")
-                .append("action", "QUOTA_USAGE_VIEWED").append("source", "ADMIN").append("producer", "quota-usage")
+                .append("action", "QUOTA_USAGE_ACCESS_AUTHORIZED").append("source", "ADMIN").append("producer", "quota-usage")
                 .append("actorKind", "USER").append("actorRef", actor)
                 .append("resourceType", "ORGANIZATION_QUOTA_USAGE").append("resourceId", org)
-                .append("outcome", "COMPLETED").append("policyVersion", revision)
+                .append("outcome", "ACCEPTED").append("policyVersion", revision)
                 .append("occurredAt", time).append("recordedAt", time));
         db.getCollection(DELIVERY).insertOne(session, new Document("_id", event).append("schemaVersion", 1)
                 .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
