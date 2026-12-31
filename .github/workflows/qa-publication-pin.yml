@@ -1,0 +1,35 @@
+name: QA publication pin backend
+
+on:
+  push:
+    branches: [dot/qa-publication-pin-dec31]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Full backend verify
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Validate focused test evidence
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          reports = list(pathlib.Path('backend').rglob('TEST-com.app.core.service.PublishedRuntimePinTest.xml'))
+          assert len(reports) == 1, "Expected exactly one focused test report"
+          suite = ET.parse(reports[0]).getroot()
+          for key in ('errors', 'failures', 'skipped'):
+              assert int(suite.attrib[key]) == 0, key
+          assert int(suite.attrib['tests']) == 6
+          print("Focused runtime publication pin cases: 6/6")
+          PY
