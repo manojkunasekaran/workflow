@@ -1,8 +1,8 @@
-name: QA ONLY source guarded native Rabbit encrypted terminal proof
+name: QA ONLY source guarded native multi-terminal proof
 
 on:
   push:
-    branches: [dot/qa-source-guarded-native-terminal-dec31]
+    branches: [dot/qa-source-native-multi-terminal-dec31]
 
 permissions:
   contents: read
@@ -97,7 +97,7 @@ jobs:
           fi
           export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
           cd backend
-          timeout --kill-after=10s 600s mvn -B -ntp -pl services/core -am -Dtest=SourceFencedManualAdmissionMongoIT,ScopedSourceWriteFenceMongoIT,ActualNativeSourceRabbitCheckpointMongoIT,ActualSourceGraphRabbitTerminalMongoIT,SourceAuthorityWorkerSlotsMongoIT,MongoDurableGraphResolverIT,NativeClassifiedResultMongoIT,FixtureTerminalMongoIT,DurableLinearGraphValidatorTest,NativeClassifiedHashAdapterTest,ClassifiedPayloadProtectionTest,ClassifiedPayloadLifecycleTest -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          timeout --kill-after=10s 600s mvn -B -ntp -pl services/core -am -Dtest=ActualNativeMultiRabbitTerminalMongoIT,SourceFencedManualAdmissionMongoIT,ScopedSourceWriteFenceMongoIT,ActualNativeSourceRabbitCheckpointMongoIT,ActualSourceGraphRabbitTerminalMongoIT,SourceAuthorityWorkerSlotsMongoIT,MongoDurableGraphResolverIT,NativeClassifiedResultMongoIT,FixtureTerminalMongoIT,DurableLinearGraphValidatorTest,NativeClassifiedHashAdapterTest,ClassifiedPayloadProtectionTest,ClassifiedPayloadLifecycleTest -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           for name, count in [('SourceFencedManualAdmissionMongoIT','1'),('ScopedSourceWriteFenceMongoIT','1'),('ActualSourceGraphRabbitTerminalMongoIT','1'),('SourceAuthorityWorkerSlotsMongoIT','1'),('MongoDurableGraphResolverIT','1'),('FixtureTerminalMongoIT','1'),('NativeClassifiedResultMongoIT','1')]:
@@ -107,7 +107,10 @@ jobs:
           native = ET.parse('services/core/target/surefire-reports/TEST-com.app.persistence.admission.ActualNativeSourceRabbitCheckpointMongoIT.xml').getroot()
           assert native.attrib['tests']=='1'
           assert all(native.attrib[k]=='0' for k in ('failures','errors','skipped'))
-          print('Verified actual core native source Rabbit encrypted checkpoint and seven real Mongo/Rabbit regression ITs')
+          multi = ET.parse('services/core/target/surefire-reports/TEST-com.app.persistence.admission.ActualNativeMultiRabbitTerminalMongoIT.xml').getroot()
+          assert multi.attrib['tests']=='1'
+          assert all(multi.attrib[k]=='0' for k in ('failures','errors','skipped'))
+          print('Verified actual core native source Rabbit single and multi encrypted terminal plus seven real Mongo/Rabbit regression ITs')
           PY
       - name: Bounded synthetic fixture logs on failure
         if: failure()
