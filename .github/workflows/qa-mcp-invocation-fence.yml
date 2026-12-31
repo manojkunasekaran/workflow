@@ -1,8 +1,8 @@
-name: QA ONLY MCP scoped root admission
+name: QA ONLY MCP admission forced transaction races
 
 on:
   push:
-    branches: [dot/qa-mcp-atomic-admission-dec31]
+    branches: [dot/qa-mcp-admission-races-dec31]
     paths:
       - '.github/workflows/qa-mcp-invocation-fence.yml'
       - 'test-fixtures/mcp-grants/**'
@@ -60,7 +60,7 @@ jobs:
           base=pathlib.Path("modules/persistence/target/surefire-reports")
           for suite in ("MongoMcpCredentialStoreIT","MongoMcpGrantLookupIT","MongoMcpTenantCatalogIT","MongoMcpInvocationIT","MongoMcpInvocationFenceIT"):
               root=ET.parse(base / ("TEST-com.app.persistence.mcp." + suite + ".xml")).getroot()
-              assert root.attrib["tests"] == ("2" if suite == "MongoMcpInvocationFenceIT" else "1"), suite
+              assert root.attrib["tests"] == ("3" if suite == "MongoMcpInvocationFenceIT" else "1"), suite
               assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped")), suite
               print("Verified actual Mongo integration suite:",suite)
           for suite in ("MongoManualAdmissionAuthorizationIT","AdmissionTransactionRunnerMongoIT","ManualAdmissionStoreMongoIT"):

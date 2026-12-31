@@ -1,6 +1,11 @@
 package com.app.persistence.mcp;
 
 import com.app.common.constant.CollectionNames;
+import com.app.common.auth.OrganizationRole;
+import com.app.common.auth.SignInMethod;
+import com.app.common.entity.Organization;
+import com.app.common.entity.UserAccount;
+import com.app.common.entity.OrganizationMembership;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowStatus;
@@ -16,6 +21,8 @@ import com.mongodb.client.*;
 import com.mongodb.client.model.Collation;
 import com.mongodb.client.model.IndexOptions;
 import com.mongodb.event.CommandFailedEvent;
+import com.mongodb.event.CommandStartedEvent;
+import com.mongodb.event.CommandSucceededEvent;
 import com.mongodb.event.CommandListener;
 import org.bson.Document;
 import org.bson.types.ObjectId;
@@ -29,6 +36,11 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import java.time.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 
 import static com.app.persistence.mcp.MongoMcpGrantLookup.*;
@@ -389,6 +401,249 @@ class MongoMcpInvocationFenceIT {
                 System.out.println("PASS: same-session scoped MCP new roots, exact once quota/journal/dispatch, rollback on replay/cap/required or absent inputs/TASK_OUTPUT/republish conflict/late validator, revoked replay denied");
             } finally { db.drop(); }
         }
+    }
+
+    @Test void forcedConcurrentScopedAdmissionAndStaleFullStoreTransactions() throws Exception {
+        assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
+        String port=System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        int number=Integer.parseInt(port); assertTrue(number>0 && number<=65535);
+        String uri="mongodb://127.0.0.1:"+number
+                +"/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                +"&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000";
+        try (MongoClient fixture=MongoClients.create(uri)) {
+            Document hello=fixture.getDatabase("admin").runCommand(new Document("hello",1));
+            assertEquals("wap-qa-rs",hello.getString("setName"));
+            assertEquals(List.of("qa-mongo-rs:27017"),hello.getList("hosts",String.class));
+            assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
+            MongoDatabase db=fixture.getDatabase("wap_qa_mcp_races_"+UUID.randomUUID().toString().replace("-",""))
+                    .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
+            try {
+                for (String c : List.of(ADMINS,TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,JOURNAL,DELIVERY,ACTIVE,READY,
+                        CollectionNames.WORKFLOW_DEFINITIONS,CollectionNames.WORKFLOW_VERSIONS,
+                        CollectionNames.USER_ACCOUNTS,CollectionNames.ORGANIZATION_MEMBERSHIPS,CollectionNames.ORGANIZATIONS,
+                        CollectionNames.WORKFLOW_EXECUTIONS,"execution_admissions","execution_usage_buckets",
+                        "execution_dispatch_outbox","execution_policy_guards")) db.createCollection(c);
+                db.getCollection(ACTIVE).createIndex(new Document("organizationId",1).append("toolName",1),unique(NAME_INDEX));
+                db.getCollection(ACTIVE).createIndex(new Document("organizationId",1).append("workflowDefinitionId",1),unique(WORKFLOW_INDEX));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).createIndex(new Document("organizationId",1)
+                        .append("workflowDefinitionId",1).append("version",1),unique(VERSION_INDEX));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).createIndex(
+                        new Document("userId",1).append("organizationId",1),unique("manual_admission_member_org_unique"));
+                db.getCollection("execution_admissions").createIndex(new Document("rootExecutionId",1),unique("qa_root_unique"));
+                db.getCollection("execution_usage_buckets").createIndex(new Document("scopeType",1).append("scopeId",1)
+                        .append("pool",1).append("metric",1).append("zone",1).append("windowStartUtc",1).append("windowEndUtc",1),unique("qa_usage_unique"));
+                db.getCollection(JOURNAL).createIndex(new Document("partitionType",1).append("partitionScopeId",1)
+                        .append("operationEventKey",1),unique("qa_event_operation_unique"));
+                db.getCollection(JOURNAL).createIndex(new Document("eventId",1),unique("qa_event_id_unique"));
+                db.getCollection(DELIVERY).createIndex(new Document("partitionType",1).append("partitionScopeId",1)
+                        .append("eventId",1).append("sinkId",1),unique("qa_delivery_unique"));
+                db.getCollection("execution_dispatch_outbox").createIndex(new Document("executionId",1).append("wakeGeneration",1),unique("qa_dispatch_unique"));
+
+                String org="org-race";
+                seedAuthority(db,org);
+                db.getCollection(READY).insertOne(new Document("_id",org).append("schemaVersion",1).append("ready",true)
+                        .append(FENCE_READY,true).append(INV_FENCE,0L));
+                MongoTemplate template=new MongoTemplate(fixture,db.getName());
+                String workflow=seedTool(db,template,org,"shared",2);
+                var issuer=new MongoMcpCredentialStore(fixture,db,CLOCK,Duration.ofDays(1));
+                Admin admin=new Admin(org,"admin",5);
+                Result a=issuer.issue(new Issue(admin,"issue-a","race-cred-a","subject",Set.of(Scope.INVOKE),Duration.ofHours(1)));
+                Result b=issuer.issue(new Issue(admin,"issue-b","race-cred-b","subject",Set.of(Scope.INVOKE),Duration.ofHours(1)));
+                assertEquals(Decision.ISSUED,a.decision()); assertEquals(Decision.ISSUED,b.decision());
+                for (String name : List.of(TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,ACTIVE,CollectionNames.WORKFLOW_DEFINITIONS))
+                    db.getCollection(name).updateMany(new Document(),set(INV_FENCE,0L));
+
+                // Genuine mapped OAuth actor and organization, not promoted MCP service identity.
+                Organization organization=new Organization(); organization.setId(org); organization.setName("Synthetic race");
+                organization.setSettings(Map.of()); template.insert(organization);
+                UserAccount user=new UserAccount(); user.setId(new ObjectId()); user.setSignInMethod(SignInMethod.OAUTH);
+                user.setPlatformAdmin(false); user.setProviderUserId("synthetic-"+UUID.randomUUID()); template.insert(user);
+                OrganizationMembership membership=new OrganizationMembership(); membership.setId(new ObjectId());
+                membership.setUserId(user.getId()); membership.setOrganizationId(org); membership.setRole(OrganizationRole.MEMBER);
+                template.insert(membership);
+                String manualWorkflow=UUID.randomUUID().toString();
+                template.insert(WorkflowDefinition.builder().id(manualWorkflow).organizationId(org).status(WorkflowStatus.PUBLISHED)
+                        .publishedVersion(1).trigger(TriggerConfig.builder().type(TriggerType.MANUAL).build()).build());
+                template.insert(WorkflowVersion.builder().id(UUID.randomUUID().toString()).organizationId(org)
+                        .workflowDefinitionId(manualWorkflow).version(1).snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                        .inputs(List.of()).trigger(TriggerConfig.builder().type(TriggerType.MANUAL).build()).build());
+                db.getCollection("execution_policy_guards").insertOne(new Document("_id",org).append("state","ACTIVE")
+                        .append("revision",1L).append("zone","UTC").append("daily",2L).append("monthly",2L)
+                        .append("testDaily",0L).append("testMonthly",0L).append("admissionSequence",0L));
+                byte[] key=new byte[32]; Arrays.fill(key,(byte)53);
+                var baseManual=manualStore(fixture,db,org,user,key);
+                assertEquals(ManualAdmissionStore.Decision.ACCEPTED,baseManual.admit(new ManualAdmissionStore.Command(
+                        org,user.getId().toHexString(),manualWorkflow,1,"first-manual")).decision());
+                assertRaceState(db,org,workflow,1L,0L,3L);
+
+                // Start both genuine MCP requests: first transaction find on each independent
+                // client has returned from Mongo before release, guaranteeing two old snapshots.
+                var rqA=new McpAdmissionStore.Request(a.token(),"shared","same-client-key");
+                var rqB=new McpAdmissionStore.Request(b.token(),"shared","same-client-key");
+                var two=forcedRace(uri,c->raceMcp(c,db,key).admit(rqA),c->raceMcp(c,db,key).admit(rqB));
+                boolean aWon=two.left().status()==McpAdmissionStore.Status.ACCEPTED;
+                var winner=aWon?two.left():two.right();
+                var loser=aWon?two.right():two.left();
+                assertEquals(McpAdmissionStore.Status.ACCEPTED,winner.status());
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,loser.status());
+                assertEquals(1,two.conflicts(),"two full admissions must observe real stale write conflict");
+                assertRaceState(db,org,workflow,2L,1L,4L);
+                var direct=raceMcp(fixture,db,key);
+                var replay=direct.admit(aWon?rqA:rqB);
+                assertEquals(McpAdmissionStore.Status.REPLAYED,replay.status()); assertEquals(winner.rootId(),replay.rootId());
+                assertEquals(McpAdmissionStore.Status.DAILY_QUOTA,direct.admit(aWon?rqB:rqA).status());
+                assertRaceState(db,org,workflow,2L,1L,4L);
+                System.out.println("PASS: independently connected scoped service grants hold concurrent snapshots at one remaining shared-org slot; one root, one charge, one server write conflict, replay uncharged");
+
+                // Cross-source competition on the same guard and accounting buckets.
+                db.getCollection("execution_policy_guards").updateOne(eq("_id",org),
+                        com.mongodb.client.model.Updates.combine(set("daily",3L),set("monthly",3L),set("revision",2L)));
+                var manualRequest=new ManualAdmissionStore.Command(org,user.getId().toHexString(),manualWorkflow,1,"race-manual");
+                var mcpRequest=new McpAdmissionStore.Request(b.token(),"shared","race-mcp");
+                var cross=forcedRace(uri,c->manualStore(c,db,org,user,key).admit(manualRequest),
+                        c->raceMcp(c,db,key).admit(mcpRequest));
+                boolean manualWon=cross.left().decision()==ManualAdmissionStore.Decision.ACCEPTED;
+                if (manualWon) {
+                    assertEquals(McpAdmissionStore.Status.UNAVAILABLE,cross.right().status());
+                    assertEquals(ManualAdmissionStore.Decision.REPLAYED,baseManual.admit(manualRequest).decision());
+                    assertEquals(McpAdmissionStore.Status.DAILY_QUOTA,direct.admit(mcpRequest).status());
+                } else {
+                    assertEquals(ManualAdmissionStore.Decision.UNAVAILABLE,cross.left().decision());
+                    assertEquals(McpAdmissionStore.Status.ACCEPTED,cross.right().status());
+                    assertEquals(McpAdmissionStore.Status.REPLAYED,direct.admit(mcpRequest).status());
+                    assertEquals(ManualAdmissionStore.Decision.DAILY_QUOTA,baseManual.admit(manualRequest).decision());
+                }
+                assertEquals(1,cross.conflicts(),"manual and MCP must contend on the same guard");
+                long mcpRoots=manualWon?1L:2L;
+                assertRaceState(db,org,workflow,3L,mcpRoots,5L);
+                System.out.println("PASS: mapped OAuth manual and scoped MCP compete for one remaining common quota slot; one server conflict and no replay charge");
+
+                // Remove quota as a confounder; capture an old transaction snapshot, revoke via
+                // genuine staged issuer on another client, release the full-store call. Exact
+                // server code112 and root counts demonstrate aborted stale admission.
+                db.getCollection("execution_policy_guards").updateOne(eq("_id",org),
+                        com.mongodb.client.model.Updates.combine(set("daily",6L),set("monthly",6L),set("revision",3L)));
+                var revokeRace=forcedStale(uri,c->raceMcp(c,db,key).admit(
+                        new McpAdmissionStore.Request(a.token(),"shared","revoked-snapshot")),
+                        ()->assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(admin,"revoke-race-a","race-cred-a",1)).decision()));
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,revokeRace.status());
+                assertRaceState(db,org,workflow,3L,mcpRoots,6L);
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,direct.admit(
+                        new McpAdmissionStore.Request(a.token(),"shared","revoked-snapshot")).status());
+                // Coherent staged publication (not live publisher) commits while full-store
+                // client holds old snapshot. No pin2 admission; fresh retry exact same key pin3.
+                var version=db.getCollection(CollectionNames.WORKFLOW_VERSIONS).find(eq("workflowDefinitionId",workflow)).first();
+                Document next=new Document(version); next.put("_id",UUID.randomUUID().toString()); next.put("version",3);
+                var publishRequest=new McpAdmissionStore.Request(b.token(),"shared","publish-snapshot");
+                var publishRace=forcedStale(uri,c->raceMcp(c,db,key).admit(publishRequest),
+                        ()->republish(fixture,db,workflow,3,next));
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,publishRace.status());
+                assertRaceState(db,org,workflow,3L,mcpRoots,6L);
+                var fresh=direct.admit(publishRequest);
+                assertEquals(McpAdmissionStore.Status.ACCEPTED,fresh.status()); assertEquals(3,fresh.version());
+                assertRaceState(db,org,workflow,4L,mcpRoots+1,7L);
+                assertEquals(McpAdmissionStore.Status.REPLAYED,direct.admit(publishRequest).status());
+                assertRaceState(db,org,workflow,4L,mcpRoots+1,7L);
+                System.out.println("PASS: full store stale snapshots held before real issuer revoke and fixture coherent republish; two actual server WriteConflicts, no stale effects, fresh same-key pin3 once");
+            } finally { db.drop(); }
+        }
+    }
+
+    private static AdmissionTransactionRunner.Limits raceLimits() {
+        return new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(30));
+    }
+    private static McpAdmissionStore raceMcp(MongoClient c,MongoDatabase db,byte[] key) {
+        return new McpAdmissionStore(c,db.getName(),CLOCK,raceLimits(),key);
+    }
+    private static ManualAdmissionStore manualStore(MongoClient c,MongoDatabase db,String org,UserAccount user,byte[] key) {
+        var auth=MongoManualAdmissionAuthorization.openVerified(c,db.getName(),
+                new MongoManualAdmissionAuthorization.VerifiedActor(user.getId(),org),Duration.ofSeconds(3)).orElseThrow();
+        return new ManualAdmissionStore(c,db.getName(),CLOCK,raceLimits(),key,auth);
+    }
+    private static void assertRaceState(MongoDatabase db,String org,String workflow,long roots,long mcpRoots,long auditEvents) {
+        assertEquals(roots,db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).countDocuments(eq("organizationId",org)));
+        assertEquals(mcpRoots,db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).countDocuments(eq("triggeredBy","MCP")));
+        assertEquals(roots,db.getCollection("execution_admissions").countDocuments());
+        assertEquals(roots,db.getCollection("execution_dispatch_outbox").countDocuments());
+        assertEquals(roots,db.getCollection("execution_policy_guards").find(eq("_id",org)).first().getLong("admissionSequence"));
+        assertEquals(2L,db.getCollection("execution_usage_buckets").countDocuments());
+        for (Document bucket : db.getCollection("execution_usage_buckets").find(eq("scopeId",org)))
+            assertEquals(roots,bucket.getLong("count"));
+        assertEquals(auditEvents,db.getCollection(JOURNAL).countDocuments());
+        assertEquals(auditEvents,db.getCollection(DELIVERY).countDocuments());
+        for (String row : List.of(ORGANIZATIONS,READY))
+            assertEquals(mcpRoots,db.getCollection(row).find(eq("_id",org)).first().getLong(INV_FENCE));
+        assertEquals(mcpRoots,db.getCollection(SUBJECTS).find(eq("_id",org+":subject")).first().getLong(INV_FENCE));
+        for (String row : List.of(CREDENTIALS,TOKENS)) {
+            long total=0;
+            for (Document item : db.getCollection(row).find(eq("organizationId",org))) total+=item.getLong(INV_FENCE);
+            assertEquals(mcpRoots,total);
+        }
+        assertEquals(mcpRoots,db.getCollection(ACTIVE).find(eq("workflowDefinitionId",workflow)).first().getLong(INV_FENCE));
+        assertEquals(mcpRoots,db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).find(eq("_id",workflow)).first().getLong(INV_FENCE));
+    }
+
+    /**
+     * Fixture-only driver listener. Neither command body nor result is retained or logged: inspect
+     * only startTransaction metadata, request ID and numeric update-failure code. Waiting after
+     * successful first read holds a real, already-open snapshot while other clients proceed.
+     */
+    private static final class SnapshotGate implements CommandListener {
+        final CountDownLatch reached,release;
+        final AtomicInteger firstRequest=new AtomicInteger(-1),conflicts=new AtomicInteger();
+        final AtomicBoolean timedOut=new AtomicBoolean();
+        SnapshotGate(CountDownLatch reached,CountDownLatch release) { this.reached=reached; this.release=release; }
+        @Override public void commandStarted(CommandStartedEvent event) {
+            if ("find".equals(event.getCommandName()) && event.getCommand().getBoolean(
+                    "startTransaction",org.bson.BsonBoolean.FALSE).getValue())
+                firstRequest.compareAndSet(-1,event.getRequestId());
+        }
+        @Override public void commandSucceeded(CommandSucceededEvent event) {
+            if ("find".equals(event.getCommandName()) && event.getRequestId()==firstRequest.get()) {
+                reached.countDown();
+                try { if (!release.await(15,TimeUnit.SECONDS)) timedOut.set(true); }
+                catch (InterruptedException interrupted) { timedOut.set(true); Thread.currentThread().interrupt(); }
+            }
+        }
+        @Override public void commandFailed(CommandFailedEvent event) {
+            if ("update".equals(event.getCommandName()) && event.getThrowable() instanceof MongoException e && e.getCode()==112)
+                conflicts.incrementAndGet();
+        }
+    }
+    private static MongoClient gatedClient(String uri,SnapshotGate gate) {
+        return MongoClients.create(MongoClientSettings.builder().applyConnectionString(new ConnectionString(uri))
+                .addCommandListener(gate).build());
+    }
+    private record Two<A,B>(A left,B right,int conflicts) {}
+    private static <A,B> Two<A,B> forcedRace(String uri,Function<MongoClient,A> left,Function<MongoClient,B> right) throws Exception {
+        CountDownLatch reached=new CountDownLatch(2),release=new CountDownLatch(1);
+        var ga=new SnapshotGate(reached,release); var gb=new SnapshotGate(reached,release);
+        var workers=Executors.newFixedThreadPool(2);
+        try (MongoClient ca=gatedClient(uri,ga);MongoClient cb=gatedClient(uri,gb)) {
+            var fa=workers.submit(()->left.apply(ca)); var fb=workers.submit(()->right.apply(cb));
+            try {
+                assertTrue(reached.await(12,TimeUnit.SECONDS),"both actual first snapshot reads must complete before release");
+                release.countDown();
+                A a=fa.get(30,TimeUnit.SECONDS); B b=fb.get(30,TimeUnit.SECONDS);
+                assertFalse(ga.timedOut.get() || gb.timedOut.get());
+                return new Two<>(a,b,ga.conflicts.get()+gb.conflicts.get());
+            } finally { release.countDown(); }
+        } finally { workers.shutdownNow(); }
+    }
+    private static <T> T forcedStale(String uri,Function<MongoClient,T> work,Runnable mutation) throws Exception {
+        CountDownLatch reached=new CountDownLatch(1),release=new CountDownLatch(1);
+        var g=new SnapshotGate(reached,release); var worker=Executors.newSingleThreadExecutor();
+        try (MongoClient c=gatedClient(uri,g)) {
+            var future=worker.submit(()->work.apply(c));
+            try {
+                assertTrue(reached.await(12,TimeUnit.SECONDS),"actual first snapshot read must complete before mutation commits");
+                mutation.run(); release.countDown();
+                T outcome=future.get(30,TimeUnit.SECONDS);
+                assertFalse(g.timedOut.get()); assertEquals(1,g.conflicts.get(),"actual server stale write conflict");
+                return outcome;
+            } finally { release.countDown(); }
+        } finally { worker.shutdownNow(); }
     }
 
     private static void republish(MongoClient client,MongoDatabase db,String workflow,int pin,Document snapshot) {
