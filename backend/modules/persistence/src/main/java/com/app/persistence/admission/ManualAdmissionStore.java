@@ -13,16 +13,11 @@ import com.mongodb.client.MongoCollection;
 import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Date;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -46,7 +41,7 @@ public final class ManualAdmissionStore {
     static final String ROOTS = CollectionNames.WORKFLOW_EXECUTIONS;
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
-    private final byte[] key;
+    private final AdmissionHmac hmac;
     private final Authorization authorization;
 
     public ManualAdmissionStore(MongoClient client, String database, Clock clock,
@@ -57,9 +52,7 @@ public final class ManualAdmissionStore {
                 .withReadConcern(ReadConcern.MAJORITY)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.runner = new AdmissionTransactionRunner(client, clock, limits);
-        if (stableHmacKey == null || stableHmacKey.length < 32)
-            throw new IllegalArgumentException("Stable admission HMAC key required");
-        this.key = stableHmacKey.clone();
+        this.hmac = new AdmissionHmac(stableHmacKey);
         this.authorization = Objects.requireNonNull(authorization);
     }
 
@@ -115,14 +108,31 @@ public final class ManualAdmissionStore {
                 eq("organizationId", org), eq("actorRef", command.actorRef()),
                 eq("workflowId", command.workflowId()))).first();
         if (existing != null) {
-            String rootId = existing.getString("rootExecutionId");
-            Pin pin = new Pin(existing.getString("workflowDefinitionId"), existing.getInteger("workflowVersion"));
+            // Mongo equality can match array elements. Confirm exact scalar identities before replay,
+            // even if the current authorization adapter also validates the scoped historical root.
+            if (!identity.equals(existing.get("_id")) || !org.equals(existing.get("organizationId"))
+                    || !command.actorRef().equals(existing.get("actorRef"))
+                    || !command.workflowId().equals(existing.get("workflowId"))
+                    || !"MANUAL_V1".equals(existing.get("originNamespace"))
+                    || !"PRODUCTION".equals(existing.get("pool"))
+                    || !Integer.valueOf(1).equals(existing.get("digestVersion"))
+                    || !(existing.get("rootExecutionId") instanceof String rootId) || !rootId.matches("[A-Za-z0-9_-]{1,128}")
+                    || !(existing.get("workflowDefinitionId") instanceof String definitionId) || !definitionId.matches("[A-Za-z0-9_-]{1,128}")
+                    || !(existing.get("workflowVersion") instanceof Integer version) || version < 1
+                    || !(existing.get("fingerprint") instanceof String storedFingerprint)
+                    || !storedFingerprint.matches("[0-9a-f]{64}")) return outcome(Decision.DENIED);
+            Pin pin = new Pin(definitionId, version);
             Document root = collection(ROOTS).find(session, and(eq("_id", rootId), eq("organizationId", org),
                     eq("workflowId", command.workflowId()), eq("workflowDefinitionId", pin.workflowDefinitionId()),
                     eq("workflowVersion", pin.version()), eq("admissionId", identity))).first();
-            if (root == null || !authorization.canReadExisting(session, command, rootId, pin))
+            if (root == null || !rootId.equals(root.get("_id")) || !org.equals(root.get("organizationId"))
+                    || !command.workflowId().equals(root.get("workflowId"))
+                    || !pin.workflowDefinitionId().equals(root.get("workflowDefinitionId"))
+                    || !Integer.valueOf(pin.version()).equals(root.get("workflowVersion"))
+                    || !identity.equals(root.get("admissionId"))
+                    || !authorization.canReadExisting(session, command, rootId, pin))
                 return outcome(Decision.DENIED);
-            if (!fingerprint.equals(existing.getString("fingerprint"))) return outcome(Decision.CONFLICT);
+            if (!fingerprint.equals(storedFingerprint)) return outcome(Decision.CONFLICT);
             return new Outcome(Decision.REPLAYED, rootId, pin.version());
         }
         Pin pin = authorization.resolveNew(session, command);
@@ -141,8 +151,10 @@ public final class ManualAdmissionStore {
                 new ExecutionQuotaPolicy.Limits(guard.getLong("daily"), guard.getLong("monthly")),
                 new ExecutionQuotaPolicy.Limits(guard.getLong("testDaily"), guard.getLong("testMonthly")));
         var windows = CalendarQuotaWindows.at(policy, now);
-        var daily = bucket(org, policy.zone().getId(), "DAILY", windows.daily());
-        var monthly = bucket(org, policy.zone().getId(), "MONTHLY", windows.monthly());
+        var daily = UsageBucketIdentity.document(hmac, org, ExecutionQuotaPolicy.Pool.PRODUCTION,
+                policy.zone().getId(), UsageBucketIdentity.Metric.DAILY, windows.daily());
+        var monthly = UsageBucketIdentity.document(hmac, org, ExecutionQuotaPolicy.Pool.PRODUCTION,
+                policy.zone().getId(), UsageBucketIdentity.Metric.MONTHLY, windows.monthly());
         // Read and validate both under the same snapshot before any writes, so denial commits no mutation.
         long dailyCount = count(session, daily);
         long monthlyCount = count(session, monthly);
@@ -200,25 +212,10 @@ public final class ManualAdmissionStore {
         return new Outcome(Decision.ACCEPTED, root, pin.version());
     }
 
-    private Document bucket(String org, String zone, String metric, CalendarQuotaWindows.Window window) {
-        // Revision and cap deliberately excluded; cap edits do not restart accounting.
-        return new Document("_id", digest("usage-v1", org, "PRODUCTION", zone,
-                metric, window.startInclusive().toString(), window.endExclusive().toString()))
-                .append("scopeType", "ORGANIZATION").append("scopeId", org)
-                .append("pool", "PRODUCTION").append("metric", metric).append("zone", zone)
-                .append("windowStartUtc", Date.from(window.startInclusive()))
-                .append("windowEndUtc", Date.from(window.endExclusive()));
-    }
-
     private long count(ClientSession session, Document bucket) {
         Document row = collection(USAGE).find(session, eq("_id", bucket.getString("_id"))).first();
         if (row == null) return 0;
-        for (var entry : bucket.entrySet())
-            if (!Objects.equals(entry.getValue(), row.get(entry.getKey())))
-                throw new IllegalStateException("Bucket identity mismatch");
-        long count = row.getLong("count");
-        if (count < 0) throw new IllegalStateException("Invalid count");
-        return count;
+        return UsageBucketIdentity.verifiedCount(bucket, row);
     }
 
     private void increment(ClientSession session, Document bucket, long observed) {
@@ -236,8 +233,7 @@ public final class ManualAdmissionStore {
             db.createCollection(name);
         IndexOptions unique = new IndexOptions().unique(true);
         collection(ADMISSIONS).createIndex(ascending("rootExecutionId"), unique);
-        collection(USAGE).createIndex(ascending("scopeType", "scopeId", "pool", "metric",
-                "zone", "windowStartUtc", "windowEndUtc"), unique);
+        collection(USAGE).createIndex(UsageBucketIdentity.indexKeys(), unique);
         collection(JOURNAL).createIndex(ascending("partitionType", "partitionScopeId", "operationEventKey"), unique);
         collection(JOURNAL).createIndex(ascending("eventId"), unique);
         collection(DELIVERY).createIndex(ascending("partitionType", "partitionScopeId", "eventId", "sinkId"), unique);
@@ -247,18 +243,5 @@ public final class ManualAdmissionStore {
     private static void validateId(String id) {
         if (id == null || !id.matches("[A-Za-z0-9_-]{1,128}")) throw new IllegalArgumentException("Invalid opaque identity");
     }
-    private String digest(String... parts) {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(key, "HmacSHA256"));
-            for (String part : parts) {
-                byte[] bytes = part.getBytes(StandardCharsets.UTF_8);
-                mac.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
-                mac.update(bytes);
-            }
-            return HexFormat.of().formatHex(mac.doFinal());
-        } catch (GeneralSecurityException error) {
-            throw new IllegalStateException("Admission digest unavailable");
-        }
-    }
+    private String digest(String... parts) { return hmac.digest(parts); }
 }
