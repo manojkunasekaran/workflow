@@ -38,6 +38,10 @@ jobs:
         run: |
           docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml config --quiet
           timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml run --rm qa-mongo-transaction-smoke
+      - name: Run ordinary common and persistence tests
+        run: |
+          cd backend
+          timeout --kill-after=10s 300s mvn -B -pl modules/persistence -am test
       - name: Verify Java driver tenant catalog against isolated Mongo
         shell: bash
         run: |

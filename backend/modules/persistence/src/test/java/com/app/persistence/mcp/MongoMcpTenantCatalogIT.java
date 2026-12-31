@@ -1,6 +1,14 @@
 package com.app.persistence.mcp;
 
 import com.app.common.constant.CollectionNames;
+import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.model.trigger.McpTriggerConfig;
+import com.app.common.model.trigger.TriggerConfig;
+import com.app.common.model.trigger.TriggerType;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import com.app.common.model.mcp.McpServicePrincipalVerifier;
 import com.app.common.model.mcp.McpServicePrincipalVerifier.*;
 import com.app.common.model.mcp.McpTenantDiscovery;
@@ -55,10 +63,11 @@ class MongoMcpTenantCatalogIT {
                         unique(VERSION_INDEX));
                 readiness.insertMany(List.of(marker("org-a"), marker("org-b"), marker("org-empty")));
 
-                seed(db, "org-a", "a1", "Alpha", 2);
-                seed(db, "org-a", "a2", "alpha", 3);
-                seed(db, "org-a", "a3", "zeta", 4);
-                seed(db, "org-b", "b1", "Alpha", 7); // same name in another tenant is legal
+                MongoTemplate template = new MongoTemplate(client, db.getName());
+                seed(db, template, "org-a", "a1", "Alpha", 2);
+                seed(db, template, "org-a", "a2", "alpha", 3);
+                seed(db, template, "org-a", "a3", "zeta", 4);
+                seed(db, template, "org-b", "b1", "Alpha", 7); // same name in another tenant is legal
                 // This legacy registration is never used even if it looks active.
                 db.getCollection(CollectionNames.TRIGGER_REGISTRATIONS).insertOne(
                         new Document("workflowDefinitionId","b1").append("triggerType","MCP")
@@ -174,16 +183,36 @@ class MongoMcpTenantCatalogIT {
         return new Document("schemaVersion",1).append("organizationId",org).append("workflowDefinitionId",wf)
                 .append("toolName",name).append("pinnedVersion",pin).append("active",true);
     }
-    private static void seed(MongoDatabase db,String org,String wf,String name,int pin) {
+    private static void seed(MongoDatabase db,MongoTemplate template,String org,String wf,String name,int pin) {
         db.getCollection(ACTIVE).insertOne(registration(org,wf,name,pin));
-        // Draft trigger deliberately differs. Only the current published snapshot determines listing.
-        db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).insertOne(new Document("_id",wf)
-                .append("organizationId",org).append("status","PUBLISHED").append("publishedVersion",pin)
-                .append("trigger",new Document("type","MANUAL")));
-        db.getCollection(CollectionNames.WORKFLOW_VERSIONS).insertOne(new Document("organizationId",org)
-                .append("workflowDefinitionId",wf).append("version",pin).append("snapshotType","PUBLISHED")
-                .append("trigger",new Document("type","MCP").append("mcp",new Document("toolName",name)
-                        .append("active",true).append("description","synthetic-private-description")))
-                .append("inputs",List.of(new Document("defaultValue","synthetic-private-default"))));
+        // Use the mapped entities and Spring's actual MongoTemplate writer for the existing
+        // collection field types, not invented BSON. Draft trigger deliberately differs.
+        template.insert(WorkflowDefinition.builder().id(wf).organizationId(org)
+                .publishedVersion(pin).status(WorkflowStatus.PUBLISHED)
+                .trigger(TriggerConfig.builder().type(TriggerType.MANUAL).build()).build());
+        WorkflowDefinition.WorkflowInput input = new WorkflowDefinition.WorkflowInput();
+        input.setName("syntheticInput");
+        input.setDefaultValue("synthetic-private-default");
+        template.insert(WorkflowVersion.builder().id(UUID.randomUUID().toString())
+                .organizationId(org).workflowDefinitionId(wf).version(pin)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(TriggerConfig.builder().type(TriggerType.MCP).mcp(McpTriggerConfig.builder()
+                        .toolName(name).active(true).description("synthetic-private-description").build()).build())
+                .inputs(List.of(input)).build());
+        Document definition = db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).find(eq("_id",wf)).first();
+        assertNotNull(definition);
+        assertEquals(org,definition.get("organizationId"));
+        assertEquals(Integer.valueOf(pin),definition.get("publishedVersion"));
+        assertEquals("PUBLISHED",definition.get("status"));
+        Document version = db.getCollection(CollectionNames.WORKFLOW_VERSIONS).find(eq("workflowDefinitionId",wf)).first();
+        assertNotNull(version);
+        assertEquals(org,version.get("organizationId"));
+        assertEquals(Integer.valueOf(pin),version.get("version"));
+        assertEquals("PUBLISHED",version.get("snapshotType"));
+        Document trigger = version.get("trigger",Document.class);
+        assertEquals("MCP",trigger.get("type"));
+        Document mcp = trigger.get("mcp",Document.class);
+        assertEquals(Boolean.TRUE,mcp.get("active"));
+        assertEquals(name,mcp.get("toolName"));
     }
 }
