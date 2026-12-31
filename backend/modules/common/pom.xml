@@ -48,6 +48,13 @@
             <artifactId>jackson-datatype-jsr310</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- QA-only maintained transport evaluation; never runtime dependency. -->
+        <dependency>
+            <groupId>com.squareup.okhttp3</groupId>
+            <artifactId>okhttp</artifactId>
+            <version>4.12.1</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

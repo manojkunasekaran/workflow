@@ -158,10 +158,13 @@ public final class PublicPeerPlan {
         if (actual == null || !target.toASCIIString().equals(actual.toASCIIString())) throw denied();
     }
 
-    private void requireFresh() {
+    long remainingNanos() {
         long elapsed = monotonicNanos.getAsLong() - preparedAt;
         if (elapsed < 0 || elapsed >= budgetNanos) throw denied();
+        return budgetNanos - elapsed;
     }
+
+    private void requireFresh() { remainingNanos(); }
 
     /**
      * Narrow DNS-only plan. Literal origins (including IPv6, mapped and alternate numeric
