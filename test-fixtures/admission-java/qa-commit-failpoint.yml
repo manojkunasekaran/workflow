@@ -1,0 +1,4 @@
+# QA-only isolated job overlay, never production or shared fixture configuration.
+services:
+  qa-mongo-rs:
+    command: ["mongod", "--replSet", "wap-qa-rs", "--bind_ip_all", "--setParameter", "enableTestCommands=1"]
