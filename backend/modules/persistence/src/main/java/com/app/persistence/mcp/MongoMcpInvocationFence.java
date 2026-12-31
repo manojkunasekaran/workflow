@@ -25,7 +25,7 @@ import static com.mongodb.client.model.Updates.inc;
  * charge quota, dispatch, execute or disclose metadata. No bean/route, no implicit migration.
  * A future atomic admission store must use the same transaction and trusted writer protocol.
  */
-final class MongoMcpInvocationFence {
+public final class MongoMcpInvocationFence {
     static final String FENCE = "invocationFence";
     static final String FENCE_READY = "invocationReady";
     static final TransactionOptions SNAPSHOT = TransactionOptions.builder()
@@ -39,7 +39,7 @@ final class MongoMcpInvocationFence {
     private final MongoMcpTenantCatalog catalog;
     private final Clock clock;
 
-    MongoMcpInvocationFence(MongoClient client, MongoDatabase database, Clock clock) {
+    public MongoMcpInvocationFence(MongoClient client, MongoDatabase database, Clock clock) {
         db = Objects.requireNonNull(database).withReadPreference(ReadPreference.primary());
         grants = new MongoMcpGrantLookup(client,db);
         catalog = new MongoMcpTenantCatalog(client,db);
@@ -47,7 +47,7 @@ final class MongoMcpInvocationFence {
     }
 
     /** Redacted proof; not a transport result, admission authorization or replayable token. */
-    static final class Proof {
+    public static final class Proof {
         private final Principal principal;
         private final String workflow;
         private final long pin;
@@ -56,9 +56,9 @@ final class MongoMcpInvocationFence {
             workflow = candidate.workflowId();
             pin = candidate.publishedVersion();
         }
-        Principal principal() { return principal; }
-        String workflow() { return workflow; }
-        long pin() { return pin; }
+        public Principal principal() { return principal; }
+        public String workflow() { return workflow; }
+        public long pin() { return pin; }
         @Override public String toString() { return "McpInvocationFenceProof[redacted]"; }
     }
 
@@ -72,7 +72,7 @@ final class MongoMcpInvocationFence {
      * transaction. A proof alone is not committed admission; do not commit a fence-only
      * transaction in real use, do not retry the body automatically, never cache proof.
      */
-    Proof verifyAndFence(ClientSession session, String token, String toolName) {
+    public Proof verifyAndFence(ClientSession session, String token, String toolName) {
         if (session == null || !session.hasActiveTransaction()) throw unavailable();
         try {
             TransactionOptions tx = session.getTransactionOptions();

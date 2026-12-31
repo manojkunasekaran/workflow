@@ -54,7 +54,16 @@ public final class AdmissionTransactionRunner {
         T execute(ClientSession session, Instant evaluatedAt);
     }
 
-    public sealed interface Result<T> permits Committed, Failed, Uncertain {}
+    /** Closed disposition: rollback may return verified read-only outcome without committing provisional writes. */
+    public sealed interface Disposition<T> permits Commit, Rollback {}
+    public record Commit<T>(T value) implements Disposition<T> {}
+    public record Rollback<T>(T value) implements Disposition<T> {}
+    @FunctionalInterface
+    public interface DecidingWork<T> {
+        Disposition<T> execute(ClientSession session, Instant evaluatedAt);
+    }
+    public sealed interface Result<T> permits Committed, RolledBack, Failed, Uncertain {}
+    public record RolledBack<T>(T value, Instant evaluatedAt) implements Result<T> {}
     public record Committed<T>(T value, Instant evaluatedAt) implements Result<T> {}
     public enum Failure { INTERRUPTED, BUDGET_EXHAUSTED, DATABASE_OR_CALLBACK_FAILURE }
     public record Failed<T>(Failure reason) implements Result<T> {}
@@ -62,6 +71,12 @@ public final class AdmissionTransactionRunner {
     public record Uncertain<T>() implements Result<T> {}
 
     public <T> Result<T> run(Work<T> work) {
+        Objects.requireNonNull(work);
+        return runDeciding((session, now) -> new Commit<>(work.execute(session, now)));
+    }
+
+    /** Caller-owned database-only body; a rollback result is returned only after confirmed abort. */
+    public <T> Result<T> runDeciding(DecidingWork<T> work) {
         Objects.requireNonNull(work);
         long started = monotonicNanos.getAsLong();
         for (int attempt = 0; attempt < limits.transactionAttempts(); attempt++) {
@@ -77,7 +92,17 @@ public final class AdmissionTransactionRunner {
                     return new Failed<>(stop);
                 }
                 Instant evaluatedAt = clock.instant();
-                T value = work.execute(session, evaluatedAt);
+                Disposition<T> decision = Objects.requireNonNull(work.execute(session, evaluatedAt));
+                if (decision instanceof Rollback<T> rollback) {
+                    try {
+                        if (!session.hasActiveTransaction()) return new Failed<>(Failure.DATABASE_OR_CALLBACK_FAILURE);
+                        session.abortTransaction();
+                        return new RolledBack<>(rollback.value(), evaluatedAt);
+                    } catch (RuntimeException error) {
+                        return new Failed<>(Failure.DATABASE_OR_CALLBACK_FAILURE);
+                    }
+                }
+                T value = ((Commit<T>) decision).value();
                 boolean uncertain = false;
                 boolean retryWhole = false;
                 for (int commitAttempt = 0; commitAttempt < limits.commitAttempts(); commitAttempt++) {

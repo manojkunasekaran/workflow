@@ -20,6 +20,7 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import com.app.persistence.admission.AdmissionTransactionRunner;
 import com.app.persistence.admission.ManualAdmissionStore;
+import com.app.persistence.admission.McpAdmissionStore;
 import com.app.persistence.admission.MongoManualAdmissionAuthorization;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -283,8 +284,104 @@ class MongoMcpInvocationFenceIT {
                 assertEquals(1L,db.getCollection(JOURNAL).countDocuments());
                 assertEquals(1L,db.getCollection(DELIVERY).countDocuments());
                 System.out.println("PASS: valid scoped service proof is not a manual user; no root, quota, dispatch or admission audit on two denials");
+
+                // Fixture-only explicit unique indexes; no production provisioning.
+                db.getCollection("execution_admissions").createIndex(new Document("rootExecutionId",1),unique("qa_root_unique"));
+                db.getCollection("execution_usage_buckets").createIndex(new Document("scopeType",1).append("scopeId",1)
+                        .append("pool",1).append("metric",1).append("zone",1).append("windowStartUtc",1).append("windowEndUtc",1),unique("qa_usage_unique"));
+                db.getCollection(JOURNAL).createIndex(new Document("partitionType",1).append("partitionScopeId",1)
+                        .append("operationEventKey",1),unique("qa_event_operation_unique"));
+                db.getCollection(JOURNAL).createIndex(new Document("eventId",1),unique("qa_event_id_unique"));
+                db.getCollection(DELIVERY).createIndex(new Document("partitionType",1).append("partitionScopeId",1)
+                        .append("eventId",1).append("sinkId",1),unique("qa_delivery_unique"));
+                db.getCollection("execution_dispatch_outbox").createIndex(new Document("executionId",1).append("wakeGeneration",1),unique("qa_dispatch_unique"));
+                var mcp=new McpAdmissionStore(client,db.getName(),CLOCK,
+                        new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(5)),fixtureKey);
+                var request=new McpAdmissionStore.Request(issued.token(),"shared","synthetic-key");
+                assertFalse(request.toString().contains(issued.token()));
+                var accepted=mcp.admit(request);
+                assertEquals(McpAdmissionStore.Status.ACCEPTED,accepted.status());
+                assertEquals(2,accepted.version()); assertNotNull(accepted.rootId());
+                var root=db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).find(eq("_id",accepted.rootId())).first();
+                assertEquals("MCP",root.get("triggeredBy")); assertEquals("mcp:cred-service",root.get("createdBy"));
+                assertEquals(subject,root.get("mcpSubjectId")); assertEquals("QUEUED",root.get("status"));
+                var ledger=db.getCollection("execution_admissions").find(eq("rootExecutionId",accepted.rootId())).first();
+                assertEquals("MCP_EMPTY_V1",ledger.get("originNamespace")); assertEquals("cred-service",ledger.get("actorRef"));
+                assertEquals("shared",ledger.get("mcpToolName")); assertEquals(root.get("admissionId"),ledger.get("_id"));
+                assertFalse(ledger.toJson().contains(issued.token())); assertFalse(root.toJson().contains(issued.token()));
+                Document audit=db.getCollection(JOURNAL).find(eq("action","ROOT_ADMISSION")).first();
+                assertEquals("SERVICE_PRINCIPAL",audit.get("actorKind")); assertEquals("MCP",audit.get("source"));
+                assertEquals("cred-service",audit.get("actorRef")); assertEquals(subject,audit.get("mcpSubjectId"));
+                assertEquals(accepted.rootId(),audit.get("resourceId"));
+                assertEquals(1L,db.getCollection(DELIVERY).countDocuments(eq("eventId",audit.get("eventId"))));
+                assertEquals(1L,db.getCollection("execution_dispatch_outbox").countDocuments(eq("executionId",accepted.rootId())));
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+                // Replay is freshly fenced but rolls back those counters and performs no new charge.
+                var replay=mcp.admit(request);
+                assertEquals(McpAdmissionStore.Status.REPLAYED,replay.status());
+                assertEquals(accepted.rootId(),replay.rootId()); assertEquals(accepted.version(),replay.version());
+                assertEquals(McpAdmissionStore.Status.DAILY_QUOTA,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"unknown","second")).status());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+
+                // Real late journal validator aborts root, ledger, both quota buckets, fence writes and outbox.
+                db.getCollection("execution_policy_guards").updateOne(eq("_id",org),
+                        com.mongodb.client.model.Updates.combine(set("daily",2L),set("monthly",2L),set("revision",2L)));
+                db.runCommand(new Document("collMod",JOURNAL).append("validator",
+                        new Document("action",new Document("$ne","ROOT_ADMISSION"))).append("validationLevel","strict")
+                        .append("validationAction","error"));
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+                db.runCommand(new Document("collMod",JOURNAL).append("validator",new Document()));
+
+                // Coherent fixture republish changes the current exact pin. Old key conflicts; no new charge.
+                var versions=db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
+                Document next=new Document(versions.find(eq("workflowDefinitionId",workflow)).first());
+                next.put("_id",UUID.randomUUID().toString()); next.put("version",3);
+                try (ClientSession publish=tx(client)) {
+                    versions.insertOne(publish,next);
+                    db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).updateOne(publish,eq("_id",workflow),set("publishedVersion",3));
+                    db.getCollection(ACTIVE).updateOne(publish,eq("workflowDefinitionId",workflow),set("pinnedVersion",3));
+                    publish.commitTransaction();
+                }
+                var conflict=mcp.admit(request);
+                assertEquals(McpAdmissionStore.Status.CONFLICT,conflict.status()); assertNull(conflict.rootId());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,1L,2L);
+                var second=mcp.admit(new McpAdmissionStore.Request(issued.token(),"shared","second"));
+                assertEquals(McpAdmissionStore.Status.ACCEPTED,second.status()); assertEquals(3,second.version());
+                assertNotEquals(accepted.rootId(),second.rootId());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,2L,3L);
+                assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(new Admin(org,"admin",5),"revoke-service","cred-service",1)).decision());
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(request).status());
+                assertEquals(McpAdmissionStore.Status.UNAVAILABLE,mcp.admit(
+                        new McpAdmissionStore.Request(issued.token(),"shared","second")).status());
+                assertMcpAdmissionState(db,org,subject,digest,workflow,2L,4L);
+                System.out.println("PASS: same-session scoped MCP new roots, exact once quota/journal/dispatch, rollback on fresh authorized replay/cap/republish conflict/late validator, revoked replay denied");
             } finally { db.drop(); }
         }
+    }
+
+    private static void assertMcpAdmissionState(MongoDatabase db,String org,String subject,String digest,String workflow,
+                                                long roots,long auditEvents) {
+        assertEquals(roots,db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).countDocuments());
+        assertEquals(roots,db.getCollection("execution_admissions").countDocuments());
+        assertEquals(roots,db.getCollection("execution_dispatch_outbox").countDocuments());
+        assertEquals(roots,db.getCollection("execution_policy_guards").find(eq("_id",org)).first().getLong("admissionSequence"));
+        assertEquals(2L,db.getCollection("execution_usage_buckets").countDocuments());
+        for (Document bucket : db.getCollection("execution_usage_buckets").find(eq("scopeId",org)))
+            assertEquals(roots,bucket.getLong("count"));
+        assertEquals(auditEvents,db.getCollection(JOURNAL).countDocuments());
+        assertEquals(auditEvents,db.getCollection(DELIVERY).countDocuments());
+        assertEquals(roots,db.getCollection(TOKENS).find(eq("_id",digest)).first().getLong(INV_FENCE));
+        assertEquals(roots,db.getCollection(CREDENTIALS).find(eq("_id","cred-service")).first().getLong(INV_FENCE));
+        assertEquals(roots,db.getCollection(ORGANIZATIONS).find(eq("_id",org)).first().getLong(INV_FENCE));
+        assertEquals(roots,db.getCollection(SUBJECTS).find(eq("_id",org+":"+subject)).first().getLong(INV_FENCE));
+        assertEquals(roots,db.getCollection(READY).find(eq("_id",org)).first().getLong(INV_FENCE));
+        assertEquals(roots,db.getCollection(ACTIVE).find(eq("workflowDefinitionId",workflow)).first().getLong(INV_FENCE));
+        assertEquals(roots,db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).find(eq("_id",workflow)).first().getLong(INV_FENCE));
     }
 
     private static ClientSession tx(MongoClient client) {
