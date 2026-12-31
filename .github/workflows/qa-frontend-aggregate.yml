@@ -48,6 +48,18 @@ jobs:
         run: yarn playwright test --config playwright.historical-detail.config.ts historical-execution-detail.spec.ts versioned-executions.spec.ts --reporter=line --trace=retain-on-failure
       - name: Synthetic legacy historical missing snapshot regression
         run: yarn playwright test --config playwright.historical-detail.config.ts e2e-versioning-executions.spec.ts --grep 'shows unavailable state without draft graph' --reporter=line --trace=retain-on-failure
+      - name: Strict static quota dashboard component browser
+        run: yarn playwright test --config=playwright.quota-qa.config.ts
+      - name: Verify exact quota browser XML
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('test-results/quota-qa.xml').getroot()
+          cases = root.findall('.//testcase')
+          assert len(cases) == 6, len(cases)
+          assert all(not any(c.find(x) is not None for x in ('skipped','failure','error','flakyFailure','rerunFailure')) for c in cases)
+          print('PASS: six exact Chromium quota view cases, no skips, failures or retries')
+          PY
       - name: Synthetic browser failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
