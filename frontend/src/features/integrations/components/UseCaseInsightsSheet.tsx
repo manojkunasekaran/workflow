@@ -126,26 +126,28 @@ function ScopedUseCaseInsightsSheet({
         };
     }, []);
 
-    const requestDetail = useCallback(async () => {
-        if (!isCurrentSession()) return;
+    const requestDetail = useCallback((): Promise<void> => {
+        if (!isCurrentSession()) return Promise.resolve();
         const request = ++generation.current;
         const isCurrent = () => isCurrentSession() && generation.current === request;
-        try {
-            const data = await integrationApi.getUseCaseInsights(integrationId, workflowDefinitionId);
-            if (!isCurrent()) return;
-            if (data.integrationId !== integrationId || data.workflowDefinitionId !== workflowDefinitionId) {
+        return integrationApi.getUseCaseInsights(integrationId, workflowDefinitionId).then(
+            (data) => {
+                if (!isCurrent()) return;
+                if (!data || data.integrationId !== integrationId || data.workflowDefinitionId !== workflowDefinitionId) {
+                    setError("We couldn't load use case insights right now.");
+                    setDetail(null);
+                } else {
+                    setDetail(data);
+                }
+                setIsLoading(false);
+            },
+            () => {
+                if (!isCurrent()) return;
                 setError("We couldn't load use case insights right now.");
                 setDetail(null);
-                return;
-            }
-            setDetail(data);
-        } catch {
-            if (!isCurrent()) return;
-            setError("We couldn't load use case insights right now.");
-            setDetail(null);
-        } finally {
-            if (isCurrent()) setIsLoading(false);
-        }
+                setIsLoading(false);
+            },
+        );
     }, [integrationId, workflowDefinitionId, isCurrentSession]);
 
     useEffect(() => {
