@@ -50,7 +50,13 @@ const VERSION_1_DETAIL: WorkflowVersionDetail = {
 };
 
 test.describe('Versioned Executions UI', () => {
-    test.beforeEach(async ({ page }) => {
+    test.beforeEach(async ({ page, baseURL }) => {
+        const origin = new URL(baseURL!).origin;
+        await page.route('**/*', route => {
+            const url = new URL(route.request().url());
+            if (url.origin !== origin || url.pathname === '/rest' || url.pathname.startsWith('/rest/')) return route.abort('blockedbyclient');
+            return route.continue();
+        });
         await setupAuthenticatedSession(page);
     });
 
@@ -127,7 +133,7 @@ test.describe('Versioned Executions UI', () => {
         await expect(page.getByTestId('task-node-task_draft')).not.toBeVisible();
     });
 
-    test('[Negative] shows fallback banner and loads draft graph when pinned version returns 404', async ({
+    test('[Negative] shows unavailable state without substituting draft when pinned version returns 404', async ({
         page,
     }) => {
         await page.route('**/rest/executions/exec-fb', (route) =>
@@ -157,7 +163,9 @@ test.describe('Versioned Executions UI', () => {
         await page.goto('/executions/exec-fb');
         await expect(page.getByTestId('execution-version-fallback-banner')).toBeVisible();
         await expect(page.getByTestId('execution-workflow-version-badge')).toHaveText('v99');
-        await expect(page.getByTestId('task-node-task_draft')).toBeVisible();
+        await expect(page.getByTestId('execution-canvas-container')).toHaveCount(0);
+        await expect(page.getByTestId('task-node-task_draft')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Retry snapshot' })).toBeVisible();
     });
 
     test('[Edge] shows Draft badge on draft execution (workflowVersion=null) and wraps cleanly at 360px', async ({
