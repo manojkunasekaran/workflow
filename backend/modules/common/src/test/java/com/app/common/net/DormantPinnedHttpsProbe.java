@@ -86,6 +86,9 @@ final class DormantPinnedHttpsProbe {
             client = builder.build();
             var call = client.newCall(new Request.Builder().url(url).get()
                     .header("Accept-Encoding", "identity").header("Connection", "close").build());
+            long sendBudget = Math.min(deadline.toNanos(), binding.remainingNanos());
+            if (sendBudget <= 0) throw denied();
+            call.timeout().timeout(sendBudget, TimeUnit.NANOSECONDS);
             try (Response response = call.execute()) {
                 if (!response.isSuccessful() || response.body() == null
                         || response.header("Content-Encoding") != null

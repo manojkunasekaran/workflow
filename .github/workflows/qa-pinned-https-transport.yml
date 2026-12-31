@@ -22,6 +22,7 @@ jobs:
           mvn -B -ntp -pl modules/common -am dependency:tree
           mvn -B -ntp -pl modules/common -am dependency:tree -Dscope=runtime -Dincludes=com.squareup.okhttp3:okhttp | tee /tmp/pinned-runtime-tree.txt
           if grep -q 'com.squareup.okhttp3:okhttp:jar' /tmp/pinned-runtime-tree.txt; then exit 1; fi
+          mvn -B -ntp -pl modules/common -am test
           artifact="$HOME/.m2/repository/com/squareup/okhttp3/okhttp/4.12.1"
           sha256sum "$artifact/okhttp-4.12.1.jar" "$artifact/okhttp-4.12.1.pom"
           grep -E 'okhttp-4.12.1.(jar|pom)>' "$artifact/_remote.repositories"
@@ -36,12 +37,11 @@ jobs:
           assert root.findtext("m:version",namespaces=ns)=="4.12.1"
           PY
           jar tf "$artifact/okhttp-4.12.1.jar" | grep -F 'okhttp3/internal/tls/CertificateBlocklist.class'
-          mvn -B -ntp -pl modules/common -am test
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
           reports = Path("modules/common/target/surefire-reports")
-          for name, expected in (("DormantPinnedHttpsProbeTest",6),("PublicPeerPlanTest",7),("OutboundUrlGuardTest",11)):
+          for name, expected in (("DormantPinnedHttpsProbeTest",7),("PublicPeerPlanTest",7),("OutboundUrlGuardTest",11)):
               root = ET.parse(reports / f"TEST-com.app.common.net.{name}.xml").getroot()
               assert int(root.attrib["tests"]) == expected
               assert all(root.attrib[key] == "0" for key in ("failures","errors","skipped"))

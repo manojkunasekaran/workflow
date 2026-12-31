@@ -105,12 +105,13 @@ class DormantPinnedHttpsProbeTest {
     private final class FixtureBinding implements DormantPinnedHttpsProbe.Binding {
         private final URI uri;
         private final boolean rejectPeer;
+        private InetAddress[] candidates = {loop};
         private final AtomicInteger resolutions = new AtomicInteger(), peers = new AtomicInteger();
         FixtureBinding(String host,String path,boolean rejectPeer) { uri=DormantPinnedHttpsProbeTest.this.uri(host,path); this.rejectPeer=rejectPeer; }
         public URI uri() { return uri; }
         public InetAddress[] addresses(String host,int port) {
             assertEquals(uri.getHost(),host); assertEquals(uri.getPort(),port);
-            assertEquals(1,resolutions.incrementAndGet()); return new InetAddress[]{loop};
+            assertEquals(1,resolutions.incrementAndGet()); return candidates.clone();
         }
         public void verify(InetSocketAddress peer) {
             assertEquals(1,peers.incrementAndGet());
@@ -152,6 +153,29 @@ class DormantPinnedHttpsProbeTest {
         long start=System.nanoTime();
         assertThrows(IOException.class,()->get(new FixtureBinding(HOST,"/slow",false),Duration.ofMillis(500),32));
         assertTrue(Duration.ofNanos(System.nanoTime()-start).compareTo(Duration.ofSeconds(2))<0);
+    }
+    @Test void explicitDirectProxyAndFirstAddressOnlyNoFallback() throws Exception {
+        ProxySelector previous=ProxySelector.getDefault();
+        AtomicInteger selections=new AtomicInteger();
+        ProxySelector.setDefault(new ProxySelector() {
+            @Override public List<Proxy> select(URI target) {
+                selections.incrementAndGet();
+                return List.of(new Proxy(Proxy.Type.HTTP,new InetSocketAddress(loop,1)));
+            }
+            @Override public void connectFailed(URI u,SocketAddress a,IOException e) {}
+        });
+        try {
+            assertArrayEquals("fixture-ok".getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                    get(new FixtureBinding(HOST,"/ok",false),NORMAL,32));
+            assertEquals(0,selections.get(),"Explicit direct connection must ignore system proxy");
+            var failed=new FixtureBinding(HOST,"/ok",false);
+            failed.candidates=new InetAddress[]{InetAddress.getByAddress(new byte[]{127,0,0,2}),loop};
+            assertThrows(IOException.class,()->get(failed,NORMAL,32));
+            assertEquals(1,failed.resolutions.get());
+            assertEquals(0,failed.peers.get());
+            assertEquals(1,hits.get(),"Second captured peer must not be used after first fails");
+            assertEquals(0,selections.get());
+        } finally { ProxySelector.setDefault(previous); }
     }
     @Test void productionPlannerDoesNotAdmitSyntheticLoopbackAndFreshMixedDenies() {
         var limits=new PublicPeerPlan.Limits(2048,4,NORMAL);
