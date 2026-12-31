@@ -169,6 +169,23 @@ class IntegrationInsightsOperationsServiceTest {
     }
 
     @Test
+    void exportInsightsCsv_neutralizesUntrustedIntegrationAndUseCaseNames() {
+        IntegrationEntity integration = new IntegrationEntity();
+        integration.setId("int-1");
+        integration.setName("=1+2");
+        when(integrationRepository.findByIdAndOrganizationId("int-1", ORG_ID)).thenReturn(Optional.of(integration));
+        when(integrationInsightsService.getInsights("int-1")).thenReturn(
+                IntegrationInsightsResponse.builder().integrationId("int-1").useCases(List.of(
+                        UseCaseInsightsItem.builder().workflowDefinitionId("wf-1")
+                                .useCaseTitle(" @SUM(A1)").workflowName("-1+2").build())).build());
+
+        String csv = new String(service.exportInsightsCsv("int-1"), StandardCharsets.UTF_8);
+        assertTrue(csv.contains("\"'=1+2\""));
+        assertTrue(csv.contains("\"' @SUM(A1)\""));
+        assertTrue(csv.contains("\"'-1+2\""));
+    }
+
+    @Test
     void exportUseCaseInsightsCsv_includesSummaryAndRecentRuns() {
         IntegrationEntity integration = new IntegrationEntity();
         integration.setId("int-1");
