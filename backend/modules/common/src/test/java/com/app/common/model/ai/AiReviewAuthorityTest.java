@@ -106,6 +106,29 @@ class AiReviewAuthorityTest {
         assertTrue(unavailable.begin(ACTOR,REQUEST).isEmpty());
     }
 
+    @Test void discardDuringFreshAuthorityReadSuppressesProjection() throws Exception {
+        var reads = new AtomicInteger();
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var resume = new java.util.concurrent.CountDownLatch(1);
+        var gate = new AiReviewAuthority((actor, request) -> {
+            if (reads.incrementAndGet() == 2) {
+                entered.countDown();
+                try { if (!resume.await(5,TimeUnit.SECONDS)) return Optional.empty(); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); return Optional.empty(); }
+            }
+            return Optional.of(current());
+        }, AiDraftProposalParser.Limits.defaults());
+        var ticket = gate.begin(ACTOR,REQUEST).orElseThrow();
+        try (var executor = Executors.newSingleThreadExecutor()) {
+            var result = executor.submit(() -> gate.complete(ACTOR,ticket,VALID));
+            try {
+                assertTrue(entered.await(5,TimeUnit.SECONDS));
+                gate.discard(ticket);
+            } finally { resume.countDown(); }
+            assertTrue(result.get(5,TimeUnit.SECONDS).isEmpty());
+        }
+    }
+
     @Test void concurrentCompletionsConsumeTicketExactlyOnce() throws Exception {
         var gate = authority(new AtomicReference<>(current()));
         var ticket = gate.begin(ACTOR,REQUEST).orElseThrow();

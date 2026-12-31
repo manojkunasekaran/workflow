@@ -4,7 +4,7 @@ import com.app.common.entity.CredentialScope;
 
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Dormant review-only authority boundary. No transport, token validation, credential
@@ -53,13 +53,15 @@ public final class AiReviewAuthority {
         Optional<Snapshot> read(Actor actor, Request request);
     }
 
+    private enum AttemptState { OPEN, CLAIMED, CLOSED }
+
     /** One in-process review attempt; never serialize, cache, or accept from a client. */
     public static final class Ticket {
         private final AiReviewAuthority issuer;
         private final Actor actor;
         private final Request request;
         private final Snapshot snapshot;
-        private final AtomicBoolean closed = new AtomicBoolean();
+        private final AtomicReference<AttemptState> state = new AtomicReference<>(AttemptState.OPEN);
         private Ticket(AiReviewAuthority issuer, Actor actor, Request request, Snapshot snapshot) {
             this.issuer = issuer;
             this.actor = actor;
@@ -93,17 +95,23 @@ public final class AiReviewAuthority {
      */
     public Optional<AiProposalPreviewProjection.Preview> complete(Actor actor, Ticket ticket, byte[] providerOutput) {
         if (ticket == null || ticket.issuer != this || !ticket.actor.equals(actor)
-                || !ticket.closed.compareAndSet(false, true)) return Optional.empty();
-        var candidate = parser.parse(providerOutput);
-        if (candidate.isEmpty()) return Optional.empty();
-        var fresh = readExact(actor, ticket.request);
-        if (fresh.isEmpty() || !ticket.snapshot.equals(fresh.get())) return Optional.empty();
-        return AiProposalPreviewProjection.fromCandidate(candidate.get());
+                || !ticket.state.compareAndSet(AttemptState.OPEN, AttemptState.CLAIMED)) return Optional.empty();
+        try {
+            var candidate = parser.parse(providerOutput);
+            if (candidate.isEmpty()) return Optional.empty();
+            var fresh = readExact(actor, ticket.request);
+            if (fresh.isEmpty() || !ticket.snapshot.equals(fresh.get())) return Optional.empty();
+            var projection = AiProposalPreviewProjection.fromCandidate(candidate.get());
+            return ticket.state.compareAndSet(AttemptState.CLAIMED, AttemptState.CLOSED)
+                    ? projection : Optional.empty();
+        } finally {
+            ticket.state.set(AttemptState.CLOSED);
+        }
     }
 
-    /** Explicit abandonment (e.g. context changes or timeout) never permits reuse. */
+    /** Abandonment before the completion CAS suppresses projection; later delivery needs UI generation checks. */
     public void discard(Ticket ticket) {
-        if (ticket != null && ticket.issuer == this) ticket.closed.set(true);
+        if (ticket != null && ticket.issuer == this) ticket.state.set(AttemptState.CLOSED);
     }
 
     private Optional<Snapshot> readExact(Actor actor, Request request) {
