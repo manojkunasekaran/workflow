@@ -1,0 +1,41 @@
+name: QA trigger publication pin
+
+on:
+  push:
+    branches: [dot/qa-trigger-published-pin-dec31]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Full backend verify
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Verify new strict publication-pin cases
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          cases = {
+              'com.app.persistence.service.PublishedWorkflowPinTest': 'runtimePinRequiresExactPositiveOwnedPublishedTuple',
+              'com.app.api.service.poll.PollExecutionServiceTest': 'invalidPublishedPinIsRejectedBeforePollHttpOrReprocess',
+              'com.app.api.service.webhook.WebhookInboundResolverTest': 'knownTokenRejectsBackupAndMismatchedPublishedPinWithoutDraftFallback',
+          }
+          for suite_name, case_name in cases.items():
+              reports = list(pathlib.Path('backend').rglob(f'TEST-{suite_name}.xml'))
+              assert len(reports) == 1, suite_name
+              suite = ET.parse(reports[0]).getroot()
+              matches = [case for case in suite.findall('testcase') if case.get('name') == case_name]
+              assert len(matches) == 1, case_name
+              assert all(matches[0].find(outcome) is None for outcome in ('failure', 'error', 'skipped'))
+              print(f'{case_name}: PASS')
+          PY
