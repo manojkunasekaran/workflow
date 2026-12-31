@@ -1,0 +1,3 @@
+# Variable resolver diagnostic privacy
+
+Variable expressions, source names, nested keys, input/output values and serializer exceptions may contain customer or credential data. All resolver diagnostics are fixed server-defined messages, including DEBUG; neither raw arguments nor a throwable are logged. The previous value/source lookup, traversal, serialization fallback and output semantics are unchanged. A log-capture regression covers all five call sites with synthetic private values, including a forced serializer failure, and checks normal resolution behavior. This is not proof that every executor/worker or upstream logger is safe. Review CodeQL actual findings on the exact integrated head and continue auditing request/execution logging and retention.
