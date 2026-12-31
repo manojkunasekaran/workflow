@@ -61,7 +61,9 @@ clock; a clock-readiness requirement remains ahead of external activation.
 Replay reads the prior exact scope and fingerprint after authorization from its
 current snapshot, checks the actual scoped definition still exists, verifies
 the historical PUBLISHED snapshot when present plus original journal/delivery
-and BLOCKED intent evidence. It returns the prior revision/generation/event ID
+and BLOCKED intent evidence, including exact prior/new generation and desired pins,
+accepted timestamp, fixed canonical action/outcome/actor/resource and matching
+metadata, and no due/claimability on the blocked intent. It returns the prior revision/generation/event ID
 without modifying any row, recapturing quota or dispatching another operation.
 Same-key/different-command is a conflict. No raw integrity/driver diagnostics
 or target IDs from a rejected cross-tenant command escape. An unknown commit

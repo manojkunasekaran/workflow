@@ -192,7 +192,8 @@ public final class DormantPublicationControlStore {
         String intentId = identity.digest("publication-intent-v1", org, workflow, Long.toString(nextGeneration));
         Date time = Date.from(now);
         var result = new Document("desiredState", desired.name()).append("desiredVersion", version)
-                .append("revision", nextRevision).append("generation", nextGeneration);
+                .append("revision", nextRevision).append("generation", nextGeneration)
+                .append("previousDesiredGeneration", generation).append("previousDesiredVersion", previousVersion);
         collection(OPERATIONS).insertOne(session, scope(operation, org, workflow)
                 .append("actorRef", actor).append("fingerprint", fingerprint).append("digestVersion", 1)
                 .append("eventId", eventId).append("intentId", intentId).append("acceptedAt", time)
@@ -212,8 +213,7 @@ public final class DormantPublicationControlStore {
                 .append("producer", "publication-control").append("actorKind", "USER").append("actorRef", actor)
                 .append("resourceType", "WORKFLOW_DEFINITION").append("resourceId", workflow)
                 .append("workflowId", workflow).append("workflowVersion", version)
-                .append("outcome", "ACCEPTED").append("metadata", new Document(result)
-                        .append("previousDesiredVersion", previousVersion))
+                .append("outcome", "ACCEPTED").append("metadata", new Document(result))
                 .append("occurredAt", time).append("recordedAt", time));
         collection(DELIVERY).insertOne(session, new Document("_id", eventId).append("schemaVersion", 1)
                 .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
@@ -240,7 +240,15 @@ public final class DormantPublicationControlStore {
             return none(Decision.UNAVAILABLE);
         Desired desired = command.action() == Action.PUBLISH_APPROVED ? Desired.PUBLISHED : Desired.UNPUBLISHED;
         Integer version = command.approvedVersion();
-        if (!sameResult(result, revision, generation, desired, version)) return none(Decision.UNAVAILABLE);
+        if (!sameResult(result, revision, generation, desired, version)
+                || !Long.valueOf(generation - 1).equals(result.get("previousDesiredGeneration"))
+                || !result.containsKey("previousDesiredVersion")
+                || !(stored.get("acceptedAt") instanceof Date acceptedAt)) return none(Decision.UNAVAILABLE);
+        Object previousVersion = result.get("previousDesiredVersion");
+        if ((previousVersion != null && (!(previousVersion instanceof Integer p) || p < 1))
+                || (desired == Desired.UNPUBLISHED && previousVersion == null)
+                || (desired == Desired.PUBLISHED && previousVersion instanceof Integer priorPin && priorPin >= version))
+            return none(Decision.UNAVAILABLE);
         // Replay is a scoped read: authority was checked and current source still exists. No
         // new publication or reconciliation even if the current shadow/source moved forward.
         if (sourceDefinition(session, org, workflow) == null) return none(Decision.DENIED);
@@ -250,18 +258,31 @@ public final class DormantPublicationControlStore {
         Document delivery = collection(DELIVERY).find(session, and(eq("_id", eventId), eq("partitionScopeId", org))).first();
         if (!isScoped(intent, intentId, org, workflow) || !operation.equals(intent.get("operationRef"))
                 || !eventId.equals(intent.get("eventId")) || !Long.valueOf(generation).equals(intent.get("desiredGeneration"))
-                || !desired.name().equals(intent.get("desiredState")) || !Objects.equals(version, intent.get("desiredVersion"))
+                || !desired.name().equals(intent.get("desiredState")) || !intent.containsKey("desiredVersion")
+                || !Objects.equals(version, intent.get("desiredVersion"))
+                || !Long.valueOf(generation - 1).equals(intent.get("previousDesiredGeneration"))
+                || !intent.containsKey("previousDesiredVersion")
+                || !Objects.equals(previousVersion, intent.get("previousDesiredVersion"))
+                || !acceptedAt.equals(intent.get("createdAt"))
                 || !"BLOCKED".equals(intent.get("status")) || !"APPLIED_BINDING_UNVERIFIED".equals(intent.get("reason"))
+                || !Long.valueOf(0L).equals(intent.get("attempts")) || intent.containsKey("dueAt")
+                || intent.containsKey("leaseExpiresAt")
                 || event == null || !eventId.equals(event.get("_id")) || !eventId.equals(event.get("eventId"))
                 || !Integer.valueOf(1).equals(event.get("schemaVersion"))
                 || !"VERIFIED_ORG".equals(event.get("partitionType")) || !org.equals(event.get("partitionScopeId"))
                 || !org.equals(event.get("organizationId")) || !workflow.equals(event.get("workflowId"))
                 || !workflow.equals(event.get("resourceId")) || !command.actorRef().equals(event.get("actorRef"))
-                || !"PUBLICATION_DESIRED_STAGED".equals(event.get("action"))
+                || !"PUBLICATION_DESIRED_STAGED".equals(event.get("action")) || !"ACCEPTED".equals(event.get("outcome"))
+                || !"WORKFLOW".equals(event.get("domain")) || !"ADMIN".equals(event.get("source"))
+                || !"publication-control".equals(event.get("producer")) || !"USER".equals(event.get("actorKind"))
+                || !"WORKFLOW_DEFINITION".equals(event.get("resourceType"))
+                || !event.containsKey("workflowVersion") || !Objects.equals(version, event.get("workflowVersion"))
+                || !eventId.equals(event.get("operationId")) || !eventId.equals(event.get("correlationId"))
+                || !acceptedAt.equals(event.get("occurredAt")) || !acceptedAt.equals(event.get("recordedAt"))
                 || !identity.digest("publication-event-v1", operation).equals(event.get("operationEventKey"))
-                || !(event.get("metadata") instanceof Document metadata)
-                || !sameResult(metadata, revision, generation, desired, version)
+                || !(event.get("metadata") instanceof Document metadata) || !result.equals(metadata)
                 || delivery == null || !eventId.equals(delivery.get("_id")) || !eventId.equals(delivery.get("eventId"))
+                || !Integer.valueOf(1).equals(delivery.get("schemaVersion"))
                 || !"VERIFIED_ORG".equals(delivery.get("partitionType")) || !org.equals(delivery.get("partitionScopeId"))
                 || !"CANONICAL_PROJECTION".equals(delivery.get("sinkId")))
             return none(Decision.UNAVAILABLE);
