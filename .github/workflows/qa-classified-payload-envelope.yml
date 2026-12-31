@@ -1,0 +1,34 @@
+name: QA classified payload envelope (isolated)
+on:
+  push:
+    branches: [dot/p0-classified-payload-envelope-dec31]
+permissions:
+  contents: read
+jobs:
+  crypto:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Actual crypto module tests
+        working-directory: backend
+        run: mvn -B -ntp -pl modules/crypto -am test
+      - name: Verify exact classified payload test count
+        working-directory: backend
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          path = 'modules/crypto/target/surefire-reports/TEST-com.app.crypto.payload.ClassifiedPayloadProtectionTest.xml'
+          root = ET.parse(path).getroot()
+          assert root.attrib['tests'] == '12', root.attrib
+          assert all(root.attrib.get(x, '0') == '0' for x in ('failures', 'errors', 'skipped')), root.attrib
+          print('PROOF: ClassifiedPayloadProtectionTest 12/12 actual tests passed, zero failures/errors/skips')
+          PY
+      - name: Full backend compatibility
+        working-directory: backend
+        run: mvn -B -ntp verify
