@@ -260,6 +260,17 @@ class ActualNativeSourceRabbitCheckpointMongoIT {
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertext.ciphertext", new Binary(new byte[80])));
                     assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
                     occurrence.updateOne(eq("_id", firstOccurrence), com.mongodb.client.model.Updates.set("nativeCiphertext", encrypted));
+                    Document exactRow = occurrence.find(eq("_id", firstOccurrence)).first();
+                    assertEquals(1, occurrence.deleteOne(eq("_id", firstOccurrence)).getDeletedCount());
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    occurrence.insertOne(exactRow);
+                    var roots = db.getCollection(ROOTS);
+                    Document exactPlan = root(db, firstIntent).get(NativeClassifiedResultStore.PLAN, Document.class);
+                    roots.updateOne(eq("_id", firstIntent.executionId()),
+                            com.mongodb.client.model.Updates.set(NativeClassifiedResultStore.PLAN + ".taskRef", "foreign-step"));
+                    assertFalse(checkpointA.complete(lease, identity, result, expiry, graph));
+                    roots.updateOne(eq("_id", firstIntent.executionId()),
+                            com.mongodb.client.model.Updates.set(NativeClassifiedResultStore.PLAN, exactPlan));
                     // Real validator failures roll back occurrence/root, slot, guard and audit in full.
                     Document beforeRoot = root(db, firstIntent), beforeGuard = guard(db, orgA);
                     Document beforeOccurrence = occurrence.find(eq("_id", firstOccurrence)).first();
