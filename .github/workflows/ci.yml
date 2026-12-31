@@ -65,6 +65,10 @@ jobs:
         continue-on-error: true
         run: yarn lint
 
+      # Incrementally enforce lint on the reviewed public-form safety boundary.
+      - name: Strict lint (public form)
+        run: yarn eslint src/features/forms/PublicFormPage.tsx src/features/forms/FormRenderer.tsx src/features/forms/lib/publicFormRedirect.ts src/features/forms/__tests__/PublicFormPage.test.tsx src/features/forms/__tests__/FormRenderer.test.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 
