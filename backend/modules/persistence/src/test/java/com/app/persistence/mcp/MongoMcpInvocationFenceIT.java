@@ -14,12 +14,15 @@ import com.mongodb.*;
 import com.mongodb.client.*;
 import com.mongodb.client.model.Collation;
 import com.mongodb.client.model.IndexOptions;
+import com.mongodb.event.CommandFailedEvent;
+import com.mongodb.event.CommandListener;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.time.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 
 import static com.app.persistence.mcp.MongoMcpGrantLookup.*;
@@ -41,9 +44,20 @@ class MongoMcpInvocationFenceIT {
         String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
         assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
         int number = Integer.parseInt(port); assertTrue(number > 0 && number <= 65535);
-        try (MongoClient client = MongoClients.create("mongodb://127.0.0.1:" + number
+        // Assert actual server write conflicts, not merely a generic denial from a stale read.
+        // Count only the numeric code for synthetic UPDATE commands; never retain command/body.
+        AtomicInteger conflicts = new AtomicInteger();
+        var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString("mongodb://127.0.0.1:" + number
                 + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
-                + "&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000")) {
+                + "&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000"))
+                .addCommandListener(new CommandListener() {
+                    @Override public void commandFailed(CommandFailedEvent event) {
+                        if ("update".equals(event.getCommandName())
+                                && event.getThrowable() instanceof MongoException failure && failure.getCode() == 112)
+                            conflicts.incrementAndGet();
+                    }
+                }).build();
+        try (MongoClient client = MongoClients.create(settings)) {
             Document hello = client.getDatabase("admin").runCommand(new Document("hello",1));
             assertEquals("wap-qa-rs",hello.getString("setName"));
             assertEquals(List.of("qa-mongo-rs:27017"),hello.getList("hosts",String.class));
@@ -132,7 +146,10 @@ class MongoMcpInvocationFenceIT {
                 try (ClientSession s = tx(client)) {
                     assertEquals(false,db.getCollection(TOKENS).find(s,eq("_id",digestA)).first().getBoolean("revoked"));
                     assertEquals(Decision.REVOKED,issuer.revoke(new Revoke(adminA,"revoke-a","cred-a",1)).decision());
+                    assertEquals(Boolean.FALSE,db.getCollection(TOKENS).find(s,eq("_id",digestA)).first().getBoolean("revoked"));
+                    int before = conflicts.get();
                     deny(fence,s,a.token(),"shared");
+                    assertEquals(before+1,conflicts.get(),"server WriteConflict on stale authority CAS");
                 }
                 assertTrue(db.getCollection(TOKENS).find(eq("_id",digestA)).first().getBoolean("revoked"));
                 assertCounters(db,"org-a","cred-a",digestA,wfA,1L);
@@ -153,7 +170,10 @@ class MongoMcpInvocationFenceIT {
                         db.getCollection(ACTIVE).updateOne(publish,eq("workflowDefinitionId",wfB),set("pinnedVersion",8));
                         publish.commitTransaction();
                     }
+                    assertEquals(7,defs.find(s,eq("_id",wfB)).first().getInteger("publishedVersion"));
+                    int before = conflicts.get();
                     deny(fence,s,b.token(),"shared"); // stale pin snapshot cannot commit
+                    assertEquals(before+1,conflicts.get(),"server WriteConflict on stale publication CAS");
                 }
                 assertCounters(db,"org-b","cred-b",digestB,wfB,0L);
                 assertEquals(8,defs.find(eq("_id",wfB)).first().getInteger("publishedVersion"));
@@ -171,7 +191,7 @@ class MongoMcpInvocationFenceIT {
                 // Only three issuance and one revocation audit event. No root/charge/dispatch.
                 assertEquals(4,db.getCollection(JOURNAL).countDocuments());
                 assertEquals(4,db.getCollection(DELIVERY).countDocuments());
-                System.out.println("PASS: same-snapshot issued INVOKE fence, caller rollback, real revoke/republish write conflicts, fresh exact pin, tenant isolation");
+                System.out.println("PASS: same-snapshot issued INVOKE fence, caller rollback, two actual server WriteConflict codes on stale revoke/republish CAS, fresh exact pin, tenant isolation");
             } finally { db.drop(); }
         }
     }
