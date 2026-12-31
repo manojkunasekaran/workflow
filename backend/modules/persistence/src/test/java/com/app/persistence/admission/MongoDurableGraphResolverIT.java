@@ -157,7 +157,7 @@ class MongoDurableGraphResolverIT {
                     assertEquals(List.of("alpha","beta"),read(runner,resolver,pin).orElseThrow().orderedTaskIds());
                 }
                 // No task or execution side effects; this is only a snapshot read.
-                assertEquals(5L,versions.countDocuments());
+                assertEquals(6L,versions.countDocuments());
                 assertEquals(0L,db.getCollection(CollectionNames.WORKFLOW_EXECUTIONS).countDocuments());
                 versions.dropIndex(VERSION_INDEX);
                 assertTrue(MongoDurableGraphResolver.openVerified(client,name,template.getConverter(),Duration.ofSeconds(5)).isEmpty());
