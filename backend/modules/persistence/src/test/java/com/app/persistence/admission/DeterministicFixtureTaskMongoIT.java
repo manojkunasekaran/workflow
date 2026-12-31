@@ -140,14 +140,14 @@ class DeterministicFixtureTaskMongoIT {
                 String failedOccurrence = failedRoot+":0";
                 var beforeFailure = root(db,failedRoot);
                 rejectAction(db,"FIXTURE_TASK_PREPARED");
-                assertThrows(StoreUnavailable.class,()->adapterA.execute(failureLease,task));
+                assertThrows(TaskOccurrenceStore.StoreUnavailable.class,()->adapterA.execute(failureLease,task));
                 assertEquals(beforeFailure,root(db,failedRoot));
                 assertNull(db.getCollection(OCCURRENCES).find(eq("_id",failedOccurrence)).first());
                 assertEquals(6L,db.getCollection(JOURNAL).countDocuments());
                 assertEquals(6L,db.getCollection(DELIVERY).countDocuments());
 
                 rejectAction(db,"FIXTURE_TASK_RESULT_COMMITTED");
-                assertThrows(StoreUnavailable.class,()->adapterA.execute(failureLease,task));
+                assertThrows(TaskOccurrenceStore.StoreUnavailable.class,()->adapterA.execute(failureLease,task));
                 var pending = root(db,failedRoot);
                 var unresolved = occurrence(db,failedOccurrence);
                 assertEquals(0L,pending.getLong("taskOccurrenceCursor"));
