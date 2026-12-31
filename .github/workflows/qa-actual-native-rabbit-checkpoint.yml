@@ -1,8 +1,8 @@
-name: QA ONLY actual native source Rabbit ciphertext checkpoint
+name: QA ONLY actual native evidence terminal
 
 on:
   push:
-    branches: [dot/qa-actual-native-rabbit-checkpoint-20261231]
+    branches: [dot/qa-native-terminal-evidence-dec31]
 
 permissions:
   contents: read

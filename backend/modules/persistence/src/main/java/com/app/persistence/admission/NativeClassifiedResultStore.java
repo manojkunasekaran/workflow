@@ -1,6 +1,7 @@
 package com.app.persistence.admission;
 
 import com.app.crypto.payload.NativeHashResult;
+import com.app.common.graph.DurableLinearGraphValidator;
 import com.app.crypto.payload.NativeHashResult.Identity;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
@@ -35,6 +36,7 @@ import static com.mongodb.client.model.Updates.*;
 final class NativeClassifiedResultStore {
     static final String PLAN = "nativeClassifiedProofPlan";
     static final String STAGED = "NATIVE_CIPHERTEXT_STAGED";
+    static final String TERMINAL = "NATIVE_PROOF_COMPLETED";
     private static final String KIND = "NATIVE_HASH_CIPHERTEXT_PROOF_V1";
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
@@ -101,15 +103,110 @@ final class NativeClassifiedResultStore {
     boolean stage(Lease lease, Identity identity, NativeHashResult candidate, Instant expiresAt) {
         if (!matches(lease, identity) || candidate == null || !identity.equals(candidate.identity())
                 || expiresAt == null) return false;
+        Document ciphertext = encrypted(candidate);
+        return ciphertext != null && transition(lease, identity, ciphertext, expiresAt);
+    }
+
+    private static Document encrypted(NativeHashResult candidate) {
         var envelope = candidate.envelope();
-        if (envelope.formatVersion() != 1 || envelope.ciphertext().length != 80) return false;
-        // BSON contains encrypted result and key wrapper only, no plaintext or result hash.
-        Document ciphertext = new Document("formatVersion", 1).append("keyVersion", envelope.keyVersion())
+        if (envelope.formatVersion() != 1 || envelope.ciphertext().length != 80) return null;
+        return new Document("formatVersion", 1).append("keyVersion", envelope.keyVersion())
                 .append("wrappedDataKey", new Binary(envelope.wrappedDataKey()))
                 .append("nonce", new Binary(envelope.nonce())).append("ciphertext", new Binary(envelope.ciphertext()))
                 .append("classification", "CLASSIFIED_WORKFLOW_DATA").append("purpose", "WORKFLOW_RECOVERY")
                 .append("payloadId", "native-sha256-result-v1");
-        return transition(lease, identity, ciphertext, expiresAt);
+    }
+
+    /**
+     * QA-only completion of one actual immutable native task. Caller must be trusted core producer;
+     * in-process artifact identity and exact envelope equality are mandatory, not mere BSON shape.
+     * No recovery from a stored envelope alone or business terminal state.
+     */
+    boolean complete(Lease lease, Identity identity, NativeHashResult candidate, MongoDurableGraphResolver graph) {
+        if (!matches(lease, identity) || candidate == null || !identity.equals(candidate.identity()) || graph == null)
+            return false;
+        Document ciphertext = encrypted(candidate);
+        if (ciphertext == null) return false;
+        return transaction((session, now) -> {
+            Date evaluated = Date.from(now);
+            Bson rootFilter = and(eligible(lease, identity, evaluated), scalar(PLAN, BsonType.DOCUMENT),
+                    scalar("taskOccurrenceCursor", BsonType.INT64), eq("taskOccurrenceCursor", 1L),
+                    exists("pendingTaskOccurrenceId", false), exists("nativeCompletedAt", false));
+            Document root = collection(ROOTS).find(session, rootFilter).first();
+            if (root == null || !binding(root, lease, identity).equals(root.get(PLAN))
+                    || !admittedAndHeld(session, root, lease)) return false;
+            var pin = new DurableLinearGraphValidator.Pin(identity.organizationId(), identity.definitionId(), identity.version());
+            var snapshot = graph.resolveSnapshotForNativeProof(session, pin).orElse(null);
+            if (snapshot == null || !identity.snapshotId().equals(snapshot.getId())) return false;
+            var plan = DurableLinearGraphValidator.validate(pin, snapshot).orElse(null);
+            if (plan == null || !plan.orderedTaskIds().equals(java.util.List.of(identity.taskRef()))) return false;
+            var rows = collection(OCCURRENCES).find(session, and(eq("organizationId", identity.organizationId()),
+                    eq("rootExecutionId", identity.rootExecutionId()))).limit(2).into(new java.util.ArrayList<Document>());
+            if (rows.size() != 1) return false;
+            Document row = rows.getFirst();
+            if (!attemptId(identity).equals(row.get("_id")) || !Integer.valueOf(1).equals(row.get("schemaVersion"))
+                    || !identity.organizationId().equals(row.get("organizationId"))
+                    || !identity.rootExecutionId().equals(row.get("rootExecutionId"))
+                    || !root.getString("admissionId").equals(row.get("admissionId"))
+                    || !root.getString("workflowId").equals(row.get("workflowId"))
+                    || !identity.definitionId().equals(row.get("workflowDefinitionId"))
+                    || !Integer.valueOf(identity.version()).equals(row.get("workflowVersion"))
+                    || !identity.snapshotId().equals(row.get("snapshotId"))
+                    || !Long.valueOf(identity.wakeGeneration()).equals(row.get("wakeGeneration"))
+                    || !Long.valueOf(identity.fence()).equals(row.get("workerFence"))
+                    || !lease.owner().equals(row.get("workerOwner")) || !Long.valueOf(0).equals(row.get("ordinal"))
+                    || !identity.taskRef().equals(row.get("taskRef")) || !KIND.equals(row.get("nativeEvidenceKind"))
+                    || !STAGED.equals(row.get("state")) || !ciphertext.equals(row.get("nativeCiphertext"))
+                    || row.containsKey("fixtureOperation") || row.containsKey("fixtureBooleanResult")
+                    || row.containsKey("fixtureResultClassification") || row.containsKey("nativeTerminalAt")
+                    || !(row.get("preparedAt") instanceof Date prepared) || !(row.get("resolvedAt") instanceof Date resolved)
+                    || !(row.get("nativeCiphertextExpiresAt") instanceof Date expiry)
+                    || resolved.before(prepared) || resolved.after(evaluated) || !expiry.after(evaluated)
+                    || Duration.between(resolved.toInstant(), expiry.toInstant()).compareTo(maximumRetention) > 0)
+                return false;
+            long epoch = root.getLong("concurrencySlotEpoch");
+            Bson slotFilter = and(eq("_id", identity.rootExecutionId()), scalar("schemaVersion", BsonType.INT32),
+                    eq("schemaVersion", 1), exact("organizationId", identity.organizationId()),
+                    exact("rootExecutionId", identity.rootExecutionId()), scalar("wakeGeneration", BsonType.INT64),
+                    eq("wakeGeneration", identity.wakeGeneration()), scalar("workerFence", BsonType.INT64),
+                    eq("workerFence", identity.fence()), exact("status", "HELD"),
+                    scalar("inventoryEpoch", BsonType.INT64), eq("inventoryEpoch", epoch),
+                    scalar("policyRevision", BsonType.INT64), gt("policyRevision", 0L), lt("policyRevision", Long.MAX_VALUE),
+                    scalar("acquiredAt", BsonType.DATE_TIME), exists("releasedAt", false),
+                    exists("releasePolicyRevision", false), exists("releaseEvidenceKind", false));
+            Document slot = collection(CONCURRENCY_SLOTS).find(session, slotFilter).first();
+            if (slot == null) return false;
+            Document guard = collection(GUARDS).find(session, and(readyConcurrencyGuard(identity.organizationId()),
+                    eq("concurrencyEpoch", epoch), gt("concurrencyInUse", 0L),
+                    gte("revision", slot.getLong("policyRevision")))).first();
+            if (guard == null) return false;
+            Date written = Date.from(clock.instant());
+            if (!lease.expiresAt().isAfter(written.toInstant()) || !expiry.after(written)) return false;
+            long revision = guard.getLong("revision");
+            if (collection(GUARDS).updateOne(session, and(readyConcurrencyGuard(identity.organizationId()),
+                    eq("concurrencyEpoch", epoch), eq("revision", revision),
+                    eq("concurrencyCap", guard.getLong("concurrencyCap")),
+                    eq("concurrencyInUse", guard.getLong("concurrencyInUse"))), inc("concurrencyInUse", -1L))
+                    .getModifiedCount() != 1) throw new StoreUnavailable();
+            if (collection(CONCURRENCY_SLOTS).updateOne(session, and(slotFilter,
+                    eq("policyRevision", slot.getLong("policyRevision")), eq("acquiredAt", slot.getDate("acquiredAt"))),
+                    combine(set("status", "RELEASED"), set("releasedAt", written),
+                            set("releasePolicyRevision", revision), set("releaseEvidenceKind", KIND)))
+                    .getModifiedCount() != 1) throw new StoreUnavailable();
+            // Write the exact validated occurrence so concurrent alteration produces a write conflict.
+            if (collection(OCCURRENCES).updateOne(session, and(eq("_id", attemptId(identity)),
+                    exact("organizationId", identity.organizationId()), exact("state", STAGED),
+                    eq("nativeCiphertext", ciphertext), eq("nativeCiphertextExpiresAt", expiry),
+                    exists("nativeTerminalAt", false)), set("nativeTerminalAt", written))
+                    .getModifiedCount() != 1) throw new StoreUnavailable();
+            if (collection(ROOTS).updateOne(session, and(rootFilter, active(lease, written),
+                    eq(PLAN, root.get(PLAN)), eq("concurrencySlotEpoch", epoch), eq("admissionId", root.getString("admissionId"))),
+                    combine(set("status", TERMINAL), set("concurrencySlotHeld", false), set("nativeCompletedAt", written),
+                            set("updatedAt", written), unset("workerLeaseUntil"), unset("workerOwner")))
+                    .getModifiedCount() != 1) throw new StoreUnavailable();
+            audit(session, root, lease, identity, "NATIVE_PROOF_TERMINAL_RELEASE", written, "ACCEPTED");
+            return true;
+        });
     }
 
     /** Freeze on unknown, retain slot and cursor; never issue a new prepare. */
