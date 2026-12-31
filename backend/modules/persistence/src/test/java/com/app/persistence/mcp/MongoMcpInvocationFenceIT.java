@@ -17,6 +17,10 @@ import com.mongodb.client.model.IndexOptions;
 import com.mongodb.event.CommandFailedEvent;
 import com.mongodb.event.CommandListener;
 import org.bson.Document;
+import org.bson.types.ObjectId;
+import com.app.persistence.admission.AdmissionTransactionRunner;
+import com.app.persistence.admission.ManualAdmissionStore;
+import com.app.persistence.admission.MongoManualAdmissionAuthorization;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
@@ -192,6 +196,93 @@ class MongoMcpInvocationFenceIT {
                 assertEquals(4,db.getCollection(JOURNAL).countDocuments());
                 assertEquals(4,db.getCollection(DELIVERY).countDocuments());
                 System.out.println("PASS: same-snapshot issued INVOKE fence, caller rollback, two actual server WriteConflict codes on stale revoke/republish CAS, fresh exact pin, tenant isolation");
+            } finally { db.drop(); }
+        }
+    }
+
+    @Test void servicePrincipalCannotBecomeManualUserEvenWithObjectIdShapedSubject() {
+        assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port); assertTrue(port.matches("[0-9]{1,5}"));
+        int number = Integer.parseInt(port); assertTrue(number > 0 && number <= 65535);
+        try (MongoClient client = MongoClients.create("mongodb://127.0.0.1:" + number
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000")) {
+            Document hello = client.getDatabase("admin").runCommand(new Document("hello",1));
+            assertEquals("wap-qa-rs",hello.getString("setName"));
+            assertEquals(List.of("qa-mongo-rs:27017"),hello.getList("hosts",String.class));
+            assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
+            MongoDatabase db = client.getDatabase("wap_qa_mcp_manual_" + UUID.randomUUID().toString().replace("-",""))
+                    .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
+            try {
+                for (String c : List.of(ADMINS,TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,JOURNAL,DELIVERY,ACTIVE,READY,
+                        CollectionNames.WORKFLOW_DEFINITIONS,CollectionNames.WORKFLOW_VERSIONS,
+                        CollectionNames.USER_ACCOUNTS,CollectionNames.ORGANIZATION_MEMBERSHIPS,
+                        CollectionNames.ORGANIZATIONS,CollectionNames.WORKFLOW_EXECUTIONS,
+                        "execution_admissions","execution_usage_buckets","execution_dispatch_outbox","execution_policy_guards"))
+                    db.createCollection(c);
+                db.getCollection(ACTIVE).createIndex(new Document("organizationId",1).append("toolName",1),unique(NAME_INDEX));
+                db.getCollection(ACTIVE).createIndex(new Document("organizationId",1).append("workflowDefinitionId",1),unique(WORKFLOW_INDEX));
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).createIndex(
+                        new Document("organizationId",1).append("workflowDefinitionId",1).append("version",1),unique(VERSION_INDEX));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).createIndex(
+                        new Document("userId",1).append("organizationId",1),unique("manual_admission_member_org_unique"));
+                String org="org-service";
+                ObjectId attemptedUserId=new ObjectId();
+                String subject=attemptedUserId.toHexString();
+                seedAuthority(db,org);
+                db.getCollection(SUBJECTS).insertOne(new Document("_id",org+":"+subject).append("schemaVersion",1)
+                        .append("organizationId",org).append("subjectId",subject).append("revision",3L)
+                        .append("enabled",true).append(INV_FENCE,0L).append("scopes",List.of("INVOKE")));
+                db.getCollection(READY).insertOne(new Document("_id",org).append("schemaVersion",1)
+                        .append("ready",true).append(FENCE_READY,true).append(INV_FENCE,0L));
+                db.getCollection(CollectionNames.ORGANIZATIONS).insertOne(new Document("_id",org));
+                String workflow=seedTool(db,new MongoTemplate(client,db.getName()),org,"shared",2);
+                var issuer=new MongoMcpCredentialStore(client,db,CLOCK,Duration.ofDays(1));
+                Result issued=issuer.issue(new Issue(new Admin(org,"admin",5),"issue-service","cred-service",subject,
+                        Set.of(Scope.INVOKE),Duration.ofHours(1)));
+                assertEquals(Decision.ISSUED,issued.decision());
+                for (String name : List.of(TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,ACTIVE,CollectionNames.WORKFLOW_DEFINITIONS))
+                    db.getCollection(name).updateMany(new Document(),set(INV_FENCE,0L));
+                db.getCollection("execution_policy_guards").insertOne(new Document("_id",org).append("state","ACTIVE")
+                        .append("revision",1L).append("zone","UTC").append("daily",1L).append("monthly",1L)
+                        .append("testDaily",0L).append("testMonthly",0L).append("admissionSequence",0L));
+                var fence=new MongoMcpInvocationFence(client,db,CLOCK);
+                String digest=McpServicePrincipalVerifier.digestForLookup(issued.token()).orElseThrow();
+                try (ClientSession s=tx(client)) {
+                    var proof=fence.verifyAndFence(s,issued.token(),"shared");
+                    assertEquals(org,proof.principal().organizationId());
+                    assertEquals(subject,proof.principal().subjectId());
+                    assertEquals("cred-service",proof.principal().credentialId());
+                    assertEquals(workflow,proof.workflow()); assertEquals(2,proof.pin());
+                    // Proof-only transaction MUST be aborted; it cannot confer manual identity.
+                    s.abortTransaction();
+                }
+                // Deliberately adversarial fixture: constructing a syntactically valid manual actor
+                // from a service subject is not legitimate ingress. True mapped account/membership
+                // authorization must still deny, despite a recent valid scoped MCP proof and cap.
+                var auth=MongoManualAdmissionAuthorization.openVerified(client,db.getName(),
+                        new MongoManualAdmissionAuthorization.VerifiedActor(attemptedUserId,org),Duration.ofSeconds(2)).orElseThrow();
+                byte[] fixtureKey=new byte[32]; Arrays.fill(fixtureKey,(byte)53);
+                var store=new ManualAdmissionStore(client,db.getName(),CLOCK,
+                        new AdmissionTransactionRunner.Limits(1,2,Duration.ofSeconds(5)),fixtureKey,auth);
+                var cmd=new ManualAdmissionStore.Command(org,subject,workflow,2,"synthetic-key");
+                for (int i=0;i<2;i++) {
+                    var result=store.admit(cmd);
+                    assertEquals(ManualAdmissionStore.Decision.DENIED,result.decision());
+                    assertNull(result.rootId()); assertNull(result.version());
+                }
+                assertEquals(0L,db.getCollection(CollectionNames.USER_ACCOUNTS).countDocuments());
+                assertEquals(0L,db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).countDocuments());
+                assertEquals(0L,db.getCollection("execution_policy_guards").find(eq("_id",org)).first().getLong("admissionSequence"));
+                for (String name : List.of(CollectionNames.WORKFLOW_EXECUTIONS,"execution_admissions","execution_usage_buckets",
+                        "execution_dispatch_outbox")) assertEquals(0L,db.getCollection(name).countDocuments());
+                for (String name : List.of(TOKENS,CREDENTIALS,ORGANIZATIONS,SUBJECTS,READY,ACTIVE,CollectionNames.WORKFLOW_DEFINITIONS))
+                    assertEquals(0L,db.getCollection(name).countDocuments(com.mongodb.client.model.Filters.ne(INV_FENCE,0L)));
+                assertNotNull(db.getCollection(TOKENS).find(eq("_id",digest)).first());
+                assertEquals(1L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(1L,db.getCollection(DELIVERY).countDocuments());
+                System.out.println("PASS: valid scoped service proof is not a manual user; no root, quota, dispatch or admission audit on two denials");
             } finally { db.drop(); }
         }
     }

@@ -1,8 +1,8 @@
-name: QA MCP same-transaction invocation fence
+name: QA ONLY MCP manual source boundary
 
 on:
   push:
-    branches: [dot/p0-mcp-invocation-fence-dec31]
+    branches: [dot/qa-mcp-manual-boundary-dec31]
     paths:
       - '.github/workflows/qa-mcp-invocation-fence.yml'
       - 'test-fixtures/mcp-grants/**'
@@ -53,16 +53,20 @@ jobs:
           fi
           export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
           cd backend
-          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=MongoMcpCredentialStoreIT,MongoMcpGrantLookupIT,MongoMcpTenantCatalogIT,MongoMcpInvocationIT,MongoMcpInvocationFenceIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=MongoMcpCredentialStoreIT,MongoMcpGrantLookupIT,MongoMcpTenantCatalogIT,MongoMcpInvocationIT,MongoMcpInvocationFenceIT,MongoManualAdmissionAuthorizationIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
           python3 - <<'PY'
           import pathlib
           import xml.etree.ElementTree as ET
           base=pathlib.Path("modules/persistence/target/surefire-reports")
           for suite in ("MongoMcpCredentialStoreIT","MongoMcpGrantLookupIT","MongoMcpTenantCatalogIT","MongoMcpInvocationIT","MongoMcpInvocationFenceIT"):
               root=ET.parse(base / ("TEST-com.app.persistence.mcp." + suite + ".xml")).getroot()
-              assert root.attrib["tests"] == "1", suite
+              assert root.attrib["tests"] == ("2" if suite == "MongoMcpInvocationFenceIT" else "1"), suite
               assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped")), suite
               print("Verified actual Mongo integration suite:",suite)
+          manual=ET.parse(base / "TEST-com.app.persistence.admission.MongoManualAdmissionAuthorizationIT.xml").getroot()
+          assert manual.attrib["tests"] == "1"
+          assert all(manual.attrib[k] == "0" for k in ("failures","errors","skipped"))
+          print("Verified actual manual source positive and negative suite")
           root=ET.parse("modules/common/target/surefire-reports/TEST-com.app.common.model.mcp.McpTenantInvocationTest.xml").getroot()
           assert root.attrib["tests"] == "6"
           assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped"))
