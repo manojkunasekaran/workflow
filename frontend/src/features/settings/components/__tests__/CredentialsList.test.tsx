@@ -1,5 +1,5 @@
 import { createRef } from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { useAuthStore } from '@/auth/authStore';
 import { credentialApi } from '@/api/credentialApi';
@@ -46,6 +46,8 @@ describe('credential list scope lifecycle', () => {
         vi.mocked(connectorApi.list).mockResolvedValue([]);
     });
     afterEach(() => {
+        // Unsubscribe mounted lists before resetting their external auth store.
+        cleanup();
         useAuthStore.setState({ me: null, hydrated: false });
     });
 
@@ -99,13 +101,17 @@ describe('credential list scope lifecycle', () => {
     });
 
     it('invalidates callbacks retained from the prior actor session', async () => {
-        vi.mocked(credentialApi.getAll).mockResolvedValue([credential('Current')]);
+        vi.mocked(credentialApi.getAll)
+            .mockResolvedValueOnce([credential('Current')])
+            .mockResolvedValueOnce([credential('New actor account')]);
         const ref = createRef<CredentialsListHandle>();
         render(<CredentialsList connectorId="slack" ref={ref} />);
         await screen.findByText('Current');
         const previousHandle = ref.current!;
         act(() => setScope('org-one', 'other-user'));
-        await waitFor(() => expect(credentialApi.getAll).toHaveBeenCalledTimes(2));
+        await screen.findByText('New actor account');
+        expect(screen.queryByText('Current')).not.toBeInTheDocument();
+        expect(credentialApi.getAll).toHaveBeenCalledTimes(2);
         await act(async () => {
             previousHandle.openCreate();
             await previousHandle.refresh();
