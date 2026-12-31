@@ -38,10 +38,10 @@ const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const NAMED_ZONE = /^[A-Za-z][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9._+-]+)*$/;
 const countFormat = new Intl.NumberFormat('en-US');
 
-function record(value: unknown): Record<string, unknown> | null {
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-        ? value as Record<string, unknown>
-        : null;
+function record(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (Object.keys(value).length !== keys.length || !keys.every(key => Object.prototype.hasOwnProperty.call(value, key))) return null;
+    return value as Record<string, unknown>;
 }
 
 function counter(value: unknown): string | null {
@@ -77,7 +77,7 @@ function zoneName(value: unknown): string | null {
 }
 
 function decodeWindow(value: unknown, evaluatedAtUtc: string): QuotaWindowUsage | null {
-    const fields = record(value);
+    const fields = record(value, ['cap', 'accepted', 'remaining', 'windowStartUtc', 'nextResetUtc']);
     if (!fields) return null;
     const cap = counter(fields.cap);
     const accepted = counter(fields.accepted);
@@ -93,7 +93,7 @@ function decodeWindow(value: unknown, evaluatedAtUtc: string): QuotaWindowUsage 
 }
 
 function decodePool(value: unknown, evaluatedAtUtc: string): QuotaPoolUsage | null {
-    const fields = record(value);
+    const fields = record(value, ['daily', 'monthly']);
     if (!fields) return null;
     const daily = decodeWindow(fields.daily, evaluatedAtUtc);
     const monthly = decodeWindow(fields.monthly, evaluatedAtUtc);
@@ -112,7 +112,7 @@ function sameInterval(a: QuotaWindowUsage, b: QuotaWindowUsage): boolean {
 
 /** Fail closed over the entire projection rather than display partial/guessed quota values. */
 export function decodeQuotaUsageProjection(value: unknown): QuotaUsageProjection | null {
-    const fields = record(value);
+    const fields = record(value, ['revision', 'zone', 'evaluatedAtUtc', 'production', 'test']);
     if (!fields) return null;
     const revision = counter(fields.revision);
     const zone = zoneName(fields.zone);
@@ -161,4 +161,20 @@ export function formatQuotaLocalTime(instant: string, zone: string): string {
         hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
         timeZoneName: 'short',
     }).format(new Date(instant));
+}
+
+/**
+ * Only accepts the closed server response for the same caller-owned request generation.
+ * The generation is a new in-memory symbol on actor/org/request change (never wire data).
+ * A stale completion returns null: caller must ignore it, not replace current state.
+ * Immediately clear the previous view on context change before starting a new read.
+ */
+export function acceptQuotaDashboardResponse(value: unknown, requested: symbol, current: symbol): QuotaDashboardState | null {
+    if (requested !== current) return null;
+    const deniedOrUnavailable = record(value, ['status']);
+    if (deniedOrUnavailable?.status === 'denied') return { status: 'denied' };
+    if (deniedOrUnavailable?.status === 'unavailable') return { status: 'unavailable' };
+    const available = record(value, ['status', 'snapshot']);
+    const snapshot = available?.status === 'available' ? decodeQuotaUsageProjection(available.snapshot) : null;
+    return snapshot ? { status: 'available', snapshot } : { status: 'unavailable' };
 }

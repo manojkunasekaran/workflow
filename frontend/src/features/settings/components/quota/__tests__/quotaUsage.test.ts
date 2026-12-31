@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeQuotaUsageProjection, formatQuotaCount, quotaMeter } from '../quotaUsage';
+import { acceptQuotaDashboardResponse, decodeQuotaUsageProjection, formatQuotaCount, quotaMeter } from '../quotaUsage';
 import { largeQuotaFixture, quotaFixture } from './quotaFixtures';
 
 describe('quota usage projection boundary', () => {
@@ -75,5 +75,26 @@ describe('quota usage projection boundary', () => {
         expect(quotaMeter(large.production.monthly)).toEqual({ capacity: 'exhausted', ratio: 100, label: '100%' });
         expect(quotaMeter({ ...large.production.daily, accepted: '1' }).label).toBe('<0.1%');
         expect(quotaMeter({ ...large.production.daily, accepted: '9223372036854775806' }).ratio).toBe(99.9);
+    });
+});
+
+describe('closed quota dashboard wire state', () => {
+    const generation = Symbol('request');
+    it('accepts only the current scoped generation and never leaks denied/unavailable counts', () => {
+        const response = { status: 'available', snapshot: quotaFixture() };
+        expect(acceptQuotaDashboardResponse(response, generation, Symbol('new request'))).toBeNull();
+        expect(acceptQuotaDashboardResponse(response, generation, generation)).toEqual(response);
+        expect(acceptQuotaDashboardResponse({ status: 'denied' }, generation, generation)).toEqual({ status: 'denied' });
+        expect(acceptQuotaDashboardResponse({ status: 'unavailable' }, generation, generation)).toEqual({ status: 'unavailable' });
+        expect(acceptQuotaDashboardResponse({ status: 'denied', snapshot: quotaFixture() }, generation, generation)).toEqual({ status: 'unavailable' });
+        expect(acceptQuotaDashboardResponse({ status: 'empty' }, generation, generation)).toEqual({ status: 'unavailable' });
+    });
+    it('rejects all extra fields at every layer instead of selecting a partial projection', () => {
+        const snapshot = quotaFixture();
+        for (const malformed of [
+            { ...snapshot, organizationId: 'not allowed' },
+            { ...snapshot, production: { ...snapshot.production, organizationId: 'not allowed' } },
+            { ...snapshot, test: { ...snapshot.test, daily: { ...snapshot.test.daily, secret: 'not allowed' } } },
+        ]) expect(decodeQuotaUsageProjection(malformed)).toBeNull();
     });
 });

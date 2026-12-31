@@ -38,6 +38,39 @@ jobs:
           E2E_API_BASE_URL: ""
         run: mvn -B -ntp verify
 
+      - name: Isolated Mongo replica-set transaction integration
+        shell: bash
+        env:
+          COMPOSE_PROJECT_NAME: wap-admission-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          compose=(docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml)
+          "${compose[@]}" config --quiet
+          timeout --kill-after=10s 240s "${compose[@]}" run --rm qa-mongo-transaction-smoke
+          address=$("${compose[@]}" port qa-mongo-rs 27017)
+          if [[ ! "$address" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]; then
+            echo 'Expected one ephemeral loopback-only Mongo port'; exit 1
+          fi
+          export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
+          cd backend
+          timeout --kill-after=10s 600s mvn -B -ntp -pl modules/persistence -am -Dtest=AdmissionTransactionRunnerMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('modules/persistence/target/surefire-reports/TEST-com.app.persistence.admission.AdmissionTransactionRunnerMongoIT.xml').getroot()
+          assert root.attrib['tests'] == '1'
+          assert all(root.attrib[k] == '0' for k in ('failures','errors','skipped'))
+          print('Verified real Java transaction integration test passed')
+          PY
+      - name: Bounded synthetic replica logs on failure
+        if: failure()
+        env:
+          COMPOSE_PROJECT_NAME: wap-admission-${{ github.run_id }}-${{ github.run_attempt }}
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml logs --no-color --tail 100
+      - name: Clean only this run's isolated replica set
+        if: always()
+        env:
+          COMPOSE_PROJECT_NAME: wap-admission-${{ github.run_id }}-${{ github.run_attempt }}
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml down --volumes --remove-orphans
+
   frontend:
     name: Frontend (lint, type-check, unit tests, browser smoke)
     runs-on: ubuntu-latest
@@ -68,6 +101,9 @@ jobs:
       # Incrementally enforce lint on the reviewed public-form safety boundary.
       - name: Strict lint (public form)
         run: yarn eslint src/features/forms/PublicFormPage.tsx src/features/forms/FormRenderer.tsx src/features/forms/lib/publicFormRedirect.ts src/features/forms/__tests__/PublicFormPage.test.tsx src/features/forms/__tests__/FormRenderer.test.tsx --max-warnings 0
+
+      - name: Strict lint (quota view contract)
+        run: yarn eslint src/features/settings/components/quota/quotaUsage.ts src/features/settings/components/quota/__tests__/quotaUsage.test.ts --max-warnings 0
 
       - name: Type-check and build
         run: yarn build
