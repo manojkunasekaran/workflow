@@ -1,0 +1,37 @@
+name: QA trigger HTTP diagnostic privacy
+on:
+  push:
+    branches: [dot/qa-trigger-http-privacy-dec31]
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Full backend verify (synthetic loopback HTTP)
+        working-directory: backend
+        run: mvn -B -ntp verify
+      - name: Assert actual targeted Surefire reports
+        working-directory: backend
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          root = Path('services/api/target/surefire-reports')
+          expected = {'PollHttpExecutorTest': 6, 'PollExecutionServiceTest': 6, 'WebhookSubscribeServiceTest': 7}
+          for name, minimum in expected.items():
+              files = list(root.glob(f'TEST-*{name}.xml'))
+              assert len(files) == 1, (name, files)
+              result = ET.parse(files[0]).getroot()
+              count = int(result.attrib['tests'])
+              assert count >= minimum, (name, count)
+              assert all(int(result.attrib.get(k, 0)) == 0 for k in ('errors','failures','skipped')), name
+              print(f'{name}: {count} passed (0 failures/errors/skips)')
+          PY
