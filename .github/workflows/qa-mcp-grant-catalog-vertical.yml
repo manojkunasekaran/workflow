@@ -1,0 +1,72 @@
+name: QA MCP persisted grant and catalog vertical
+
+on:
+  push:
+    branches: [dot/qa-mcp-grant-catalog-dec31]
+    paths:
+      - '.github/workflows/qa-mcp-grant-catalog-vertical.yml'
+      - 'test-fixtures/mcp-grants/**'
+      - 'backend/modules/persistence/**'
+
+permissions:
+  contents: read
+
+jobs:
+  java-driver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: wap-mcp-vertical-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout verified fixture
+        uses: actions/checkout@v4
+        with:
+          ref: 8e7c422c659fa5a6b4a4dd4bcc6969079910af40
+          path: qa-mongo-fixture
+          persist-credentials: false
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Validate fixture and run original smoke
+        shell: bash
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml config --quiet
+          timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml run --rm qa-mongo-transaction-smoke
+      - name: Run ordinary common and persistence tests
+        run: |
+          cd backend
+          timeout --kill-after=10s 300s mvn -B -pl modules/persistence -am test
+      - name: Verify actual grant and catalog vertical against isolated Mongo
+        shell: bash
+        run: |
+          address=$(docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml port qa-mongo-rs 27017)
+          if [[ ! "$address" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]; then
+            echo "Expected one ephemeral loopback-only Mongo port"
+            exit 1
+          fi
+          export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
+          cd backend
+          timeout --kill-after=10s 600s mvn -B -pl modules/persistence -am -Dtest=MongoMcpGrantLookupIT,MongoMcpTenantCatalogIT,MongoMcpGrantCatalogVerticalIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          # Require each exact integration suite to run. No silent no-tests/skips.
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          base=pathlib.Path("modules/persistence/target/surefire-reports")
+          for suite in ("MongoMcpGrantLookupIT", "MongoMcpTenantCatalogIT", "MongoMcpGrantCatalogVerticalIT"):
+              root=ET.parse(base / ("TEST-com.app.persistence.mcp." + suite + ".xml")).getroot()
+              assert root.attrib["tests"] == "1", suite
+              assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped")), suite
+              print("Verified actual Mongo integration suite:", suite)
+          PY
+      - name: Bounded synthetic fixture logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml logs --no-color --tail 100
+      - name: Remove only this job's fixture and volume
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml down --volumes --remove-orphans
