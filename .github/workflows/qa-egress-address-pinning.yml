@@ -1,4 +1,4 @@
-name: QA egress transport dependency evidence
+name: QA egress peer selection and transport inventory
 on:
   push:
     branches: [dot/p0-egress-address-pinning-dec31]
@@ -26,3 +26,18 @@ jobs:
             echo "=== Runtime dependency tree: $module ==="
             mvn -B -ntp -f "services/$module/pom.xml" org.apache.maven.plugins:maven-dependency-plugin:3.7.1:tree -Dscope=runtime
           done
+      - name: Verify common peer selection and existing egress guard tests
+        working-directory: backend
+        run: |
+          mvn -B -ntp -pl modules/common -am test
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          reports = Path("modules/common/target/surefire-reports")
+          for name, expected in (("PublicPeerPlanTest", 7), ("OutboundUrlGuardTest", 11)):
+              root = ET.parse(reports / f"TEST-com.app.common.net.{name}.xml").getroot()
+              assert int(root.attrib["tests"]) == expected
+              assert all(root.attrib[key] == "0" for key in ("failures", "errors", "skipped"))
+              assert len(root.findall("testcase")) == expected
+              print(f"Verified {name}: {expected}/{expected} real executed cases")
+          PY
