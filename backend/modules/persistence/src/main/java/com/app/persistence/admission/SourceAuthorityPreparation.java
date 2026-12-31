@@ -69,6 +69,15 @@ final class SourceAuthorityPreparation {
      * existing session/account/role writers are not yet cooperating.
      */
     boolean hasCurrentOrganizationAdmin(ClientSession session, BoundContext context, Instant now) {
+        return hasCurrentMembership(session, context, now, true);
+    }
+
+    /** Explicit MEMBER or ORGANIZATION_ADMIN role for narrow manual admission; never global fallback. */
+    boolean hasCurrentOrganizationMember(ClientSession session, BoundContext context, Instant now) {
+        return hasCurrentMembership(session, context, now, false);
+    }
+
+    private boolean hasCurrentMembership(ClientSession session, BoundContext context, Instant now, boolean adminOnly) {
         requireTransaction(session);
         Objects.requireNonNull(context);
         Objects.requireNonNull(now);
@@ -109,7 +118,8 @@ final class SourceAuthorityPreparation {
         var member = members.getFirst();
         return member.get("_id") instanceof ObjectId && context.actor().equals(member.get("userId"))
                 && organization.equals(member.get("organizationId"))
-                && OrganizationRole.ORGANIZATION_ADMIN.name().equals(member.get("role"));
+                && (OrganizationRole.ORGANIZATION_ADMIN.name().equals(member.get("role"))
+                    || (!adminOnly && OrganizationRole.MEMBER.name().equals(member.get("role"))));
     }
 
     /**
