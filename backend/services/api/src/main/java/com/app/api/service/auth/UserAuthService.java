@@ -64,7 +64,17 @@ public class UserAuthService {
      * Creates or updates the account for an OAuth identity. Platform-admin rights are granted only through
      * a verified email in {@code platformAdminEmails} or through the explicit first-user bootstrap flag.
      */
-    public UserAccount upsertOAuthUser(
+    public UserAccount upsertOAuthUser(OAuthSignInService.VerifiedOAuthIdentity identity) {
+        if (!authProperties.isOauthSignInAvailable() || identity == null) {
+            throw new UnauthorizedException("Sign in required.");
+        }
+        return upsertOAuthUser(identity.subject(), identity.email(), identity.emailVerified(),
+                identity.displayName(), identity.pictureUrl());
+    }
+
+    // Package-internal persistence operation; callers outside auth must present the typed
+    // provider-exchange result above rather than supply a request-controlled verification flag.
+    UserAccount upsertOAuthUser(
             String providerUserId, String email, boolean emailVerified, String displayName, String pictureUrl) {
         UserAccount user = userAccountRepository
                 .findBySignInMethodAndProviderUserId(SignInMethod.OAUTH, providerUserId)

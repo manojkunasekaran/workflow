@@ -8,6 +8,9 @@ import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -17,7 +20,11 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 class OAuthSignInServiceTest {
@@ -87,6 +94,50 @@ class OAuthSignInServiceTest {
 
         assertThat(missing.isEmailVerified()).isFalse();
         assertThat(verified.isEmailVerified()).isTrue();
+    }
+
+    @Test
+    void exchangeProducesImmutableIdentityFromProviderClaimsOnly() {
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setCookies(
+                new Cookie(authProperties.getOauthStateCookieName(), "expected-state"),
+                new Cookie(authProperties.getOauthPkceCookieName(), "verifier"));
+        var profile = new OAuthSignInService.OAuthUserProfile();
+        profile.setSub("provider-sub");
+        profile.setEmail("provider@example.invalid");
+        profile.setEmailVerified(true);
+        when(restTemplate.exchange(eq("https://oauth2.googleapis.com/token"), eq(HttpMethod.POST),
+                any(HttpEntity.class), eq(java.util.Map.class)))
+                .thenReturn(ResponseEntity.ok(java.util.Map.of("access_token", "synthetic-token")));
+        when(restTemplate.exchange(eq("https://www.googleapis.com/oauth2/v3/userinfo"), eq(HttpMethod.GET),
+                any(HttpEntity.class), eq(OAuthSignInService.OAuthUserProfile.class)))
+                .thenReturn(ResponseEntity.ok(profile));
+
+        var identity = service.exchangeCodeAndFetchProfile("code", "expected-state", request,
+                new MockHttpServletResponse());
+        profile.setSub("changed");
+        profile.setEmailVerified(false);
+        assertThat(identity.subject()).isEqualTo("provider-sub");
+        assertThat(identity.email()).isEqualTo("provider@example.invalid");
+        assertThat(identity.emailVerified()).isTrue();
+        assertThat(identity.toString()).doesNotContain("provider-sub", "provider@example.invalid");
+        verify(restTemplate).exchange(eq("https://oauth2.googleapis.com/token"), eq(HttpMethod.POST),
+                any(HttpEntity.class), eq(java.util.Map.class));
+        verify(restTemplate).exchange(eq("https://www.googleapis.com/oauth2/v3/userinfo"), eq(HttpMethod.GET),
+                any(HttpEntity.class), eq(OAuthSignInService.OAuthUserProfile.class));
+    }
+
+    @Test
+    void disabledModeRejectsExchangeEvenWithMatchingStateBeforeProvider() {
+        authProperties.setMode(AuthMode.DEMO);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setCookies(
+                new Cookie(authProperties.getOauthStateCookieName(), "expected-state"),
+                new Cookie(authProperties.getOauthPkceCookieName(), "verifier"));
+        assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile(
+                "code", "expected-state", request, new MockHttpServletResponse()))
+                .isInstanceOf(ValidationException.class);
+        verifyNoInteractions(restTemplate);
     }
 
     private static String cookieValue(MockHttpServletResponse response, String name) {

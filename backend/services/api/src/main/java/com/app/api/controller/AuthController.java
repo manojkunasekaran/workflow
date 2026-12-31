@@ -88,14 +88,9 @@ public class AuthController {
         if (code == null || code.isBlank()) {
             return errorRedirect("Sign-in was cancelled.");
         }
-        OAuthSignInService.OAuthUserProfile profile =
+        OAuthSignInService.VerifiedOAuthIdentity identity =
                 oauthSignInService.exchangeCodeAndFetchProfile(code, state, request, response);
-        UserAccount user = userAuthService.upsertOAuthUser(
-                profile.getSub(),
-                profile.getEmail(),
-                profile.isEmailVerified(),
-                profile.getName(),
-                profile.getPictureUrl());
+        UserAccount user = userAuthService.upsertOAuthUser(identity);
 
         return completeSignIn(request, response, user);
     }
