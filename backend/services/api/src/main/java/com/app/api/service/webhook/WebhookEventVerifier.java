@@ -10,6 +10,9 @@ import com.app.crypto.util.EncryptionService;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.fasterxml.jackson.core.io.JsonStringEncoder;
+import org.springframework.http.CacheControl;
+import org.springframework.http.MediaType;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
@@ -135,7 +138,12 @@ public class WebhookEventVerifier {
 
         String responseField = inbound.getChallengeResponseField();
         if (responseField == null || responseField.isBlank()) {
-            return ResponseEntity.ok(challengeValue);
+            // A challenge is untrusted reflected text, never browser-interpretable HTML.
+            return ResponseEntity.ok()
+                    .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
+                    .cacheControl(CacheControl.noStore())
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(challengeValue);
         }
 
         String json = "{\""
@@ -144,7 +152,9 @@ public class WebhookEventVerifier {
                 + escapeJson(challengeValue)
                 + "\"}";
         return ResponseEntity.ok()
-                .header("Content-Type", "application/json")
+                .contentType(MediaType.APPLICATION_JSON)
+                .cacheControl(CacheControl.noStore())
+                .header("X-Content-Type-Options", "nosniff")
                 .body(json);
     }
 
@@ -250,6 +260,7 @@ public class WebhookEventVerifier {
     }
 
     private String escapeJson(String value) {
-        return value.replace("\\", "\\\\").replace("\"", "\\\"");
+        // Correctly escape all JSON control characters (not only quotes/backslashes).
+        return new String(JsonStringEncoder.getInstance().quoteAsString(value));
     }
 }
