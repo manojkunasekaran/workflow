@@ -2,7 +2,7 @@ name: QA ONLY source writer coordination
 
 on:
   push:
-    branches: [dot/p0-admission-transaction, dot/p0-admission-store, dot/p0-org-quota-policy-dec31, dot/p0-quota-usage-projection-dec31, dot/qa-source-writer-coordination-dec31]
+    branches: [dot/qa-source-writer-coordination-dec31]
     paths:
       - '.github/workflows/qa-admission-java.yml'
       - 'test-fixtures/admission-java/**'

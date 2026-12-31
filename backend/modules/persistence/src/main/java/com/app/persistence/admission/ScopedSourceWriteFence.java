@@ -1,6 +1,7 @@
 package com.app.persistence.admission;
 
 import com.mongodb.ReadConcern;
+import com.mongodb.TransactionOptions;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
@@ -56,11 +57,16 @@ final class ScopedSourceWriteFence {
      * Call only after all source/policy checks and immediately before accepted admission
      * writes or an authorized replay return, using the SAME transaction. A successful
      * caller must commit its full decision, never commit only part of this gate.
-     * Do not catch NotReady/Mongo exceptions and commit the failed transaction.
+     * Any failure attempts abort and propagates; caller closes/discards the failed session.
      */
     void fenceAdmission(ClientSession session, MongoManualAdmissionAuthorization.VerifiedActor actor) {
-        Objects.requireNonNull(actor);
-        mutate(session, List.of(Scope.actor(actor.userId()), Scope.organization(actor.organizationId())), false);
+        try {
+            Objects.requireNonNull(actor);
+            mutate(session, List.of(Scope.actor(actor.userId()), Scope.organization(actor.organizationId())), false);
+        } catch (RuntimeException failed) {
+            abort(session);
+            throw failed; // preserve transient conflict labels for the shared runner
+        }
     }
 
     /**
@@ -69,15 +75,31 @@ final class ScopedSourceWriteFence {
      * This method alone does not authorize, mutate source, audit or certify readiness.
      */
     void fenceMutation(ClientSession session, List<Scope> affected) {
-        if (affected == null || affected.isEmpty() || affected.size() > 4
-                || affected.stream().anyMatch(Objects::isNull)
-                || affected.stream().distinct().count() != affected.size()) throw new NotReady();
-        // Deterministic actor-before-org lexicographic ordering; no unbounded list.
-        mutate(session, affected.stream().sorted(java.util.Comparator.comparing(Scope::guardId)).toList(), true);
+        try {
+            if (affected == null || affected.isEmpty() || affected.size() > 4
+                    || affected.stream().anyMatch(Objects::isNull)
+                    || affected.stream().distinct().count() != affected.size()) throw new NotReady();
+            // Deterministic actor-before-org lexicographic ordering; no unbounded list.
+            mutate(session, affected.stream().sorted(java.util.Comparator.comparing(Scope::guardId)).toList(), true);
+        } catch (RuntimeException failed) {
+            abort(session);
+            throw failed;
+        }
+    }
+
+    private static void abort(ClientSession session) {
+        // Discard the caller-owned session on failure even if abort itself is uncertain.
+        try { if (session != null && session.hasActiveTransaction()) session.abortTransaction(); }
+        catch (RuntimeException ignored) { /* preserve original failure; caller closes session */ }
     }
 
     private void mutate(ClientSession session, List<Scope> ordered, boolean authorityChange) {
         if (session == null || !session.hasActiveTransaction()) throw new NotReady();
+        TransactionOptions tx = session.getTransactionOptions();
+        if (!ReadPreference.primary().equals(tx.getReadPreference())
+                || !ReadConcern.SNAPSHOT.equals(tx.getReadConcern())
+                || !WriteConcern.MAJORITY.withJournal(true).equals(tx.getWriteConcern()))
+            throw new NotReady();
         // Validate ALL rows before modifying any. A later CAS failure throws, so the
         // entire transaction must abort instead of committing a partial guard set.
         var revisions = ordered.stream().map(scope -> read(session, scope)).toList();

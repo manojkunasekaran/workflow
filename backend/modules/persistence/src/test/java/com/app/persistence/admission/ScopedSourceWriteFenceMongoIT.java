@@ -107,7 +107,7 @@ class ScopedSourceWriteFenceMongoIT {
                 try(var absent=begin(clientA)) {
                     assertNotNull(authA.resolveNew(absent,cmdA));
                     assertThrows(ScopedSourceWriteFence.NotReady.class,()->fenceA.fenceAdmission(absent,verifiedA));
-                    absent.abortTransaction();
+                    assertFalse(absent.hasActiveTransaction());
                 }
                 assertEquals(0L,row(db,actorScope).getLong("serialization"));
                 guards.insertOne(fixtureRow(orgAScope));
@@ -115,10 +115,22 @@ class ScopedSourceWriteFenceMongoIT {
                 guards.updateOne(eq("_id",orgAScope.guardId()),set("authorityRevision",1));
                 try(var malformed=begin(clientA)) {
                     assertThrows(ScopedSourceWriteFence.NotReady.class,()->fenceA.fenceAdmission(malformed,verifiedA));
-                    malformed.abortTransaction();
+                    assertFalse(malformed.hasActiveTransaction());
                 }
                 guards.updateOne(eq("_id",orgAScope.guardId()),set("authorityRevision",1L));
                 assertEquals(0L,row(db,actorScope).getLong("serialization"));
+
+                // Reject active transactions with incorrect consistency guarantees, and
+                // abort even if a caller did a write before trying the invalid fence.
+                try(var weak=clientA.startSession()) {
+                    weak.startTransaction(TransactionOptions.builder().readConcern(ReadConcern.MAJORITY)
+                            .readPreference(ReadPreference.primary()).writeConcern(WriteConcern.MAJORITY.withJournal(true)).build());
+                    guards.updateOne(weak,eq("_id",orgBScope.guardId()),set("serialization",99L));
+                    assertThrows(ScopedSourceWriteFence.NotReady.class,()->fenceA.fenceAdmission(weak,verifiedA));
+                    assertFalse(weak.hasActiveTransaction());
+                }
+                assertEquals(0L,row(db,orgBScope).getLong("serialization"));
+                assertEquals(0L,row(db,orgAScope).getLong("serialization"));
 
                 // Source read alone starts a snapshot. Actual mapped publication source is
                 // changed on the other client in one transaction with the same org guard.
