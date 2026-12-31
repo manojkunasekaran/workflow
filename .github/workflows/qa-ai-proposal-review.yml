@@ -1,0 +1,42 @@
+name: QA AI proposal review component (not production)
+on:
+  push:
+    branches: [dot/qa-ai-proposal-review-dec31]
+permissions:
+  contents: read
+jobs:
+  qa-ai-proposal-review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - name: Build and type-check product
+        run: yarn build
+      - name: Lint new AI proposal feature
+        run: yarn eslint src/features/workflow/components/ai-proposal
+      - name: All frontend unit tests
+        run: yarn test:unit:run
+      - name: Install Chromium on standard Ubuntu runner
+        timeout-minutes: 4
+        run: yarn playwright install chromium
+      - name: Strict local mocked component browser
+        run: yarn playwright test --config=playwright.ai-proposal-qa.config.ts
+      - name: Verify all four actual browser tests ran, none skipped or retried
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse('test-results/ai-proposal-qa.xml').getroot()
+          cases = root.findall('.//testcase')
+          assert len(cases) == 4, len(cases)
+          assert all(not any(c.find(x) is not None for x in ('skipped','failure','error','flakyFailure','rerunFailure')) for c in cases)
+          print("PASS: four exact Chromium view cases, no skips, failures or retries")
+          PY
