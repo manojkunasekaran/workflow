@@ -299,8 +299,14 @@ public class WorkflowEngine {
             log.error("Workflow execution failed: {}", e.getMessage(), e);
             execution.setStatus(WorkflowExecutionStatus.FAILED);
         } finally {
-            execution.setEndTime(Instant.now());
-            executionRepository.save(execution);
+            // Serialize the root against summary appends from this worker's
+            // shared execution object, including a branch still completing.
+            // Normal branch paths are drained before this final save. This
+            // monitor is local only; it is not a distributed persistence fence.
+            synchronized (execution) {
+                execution.setEndTime(Instant.now());
+                executionRepository.save(execution);
+            }
             publishEvent(execution);
         }
 
@@ -342,7 +348,10 @@ public class WorkflowEngine {
 
         WorkflowTaskExecution taskExecution = new WorkflowTaskExecution();
         taskExecution.setWorkflowExecutionId(execution.getId());
-        taskExecution.setWorkflowDefinitionId(execution.getWorkflowId());
+        String definitionId = execution.getWorkflowDefinitionId();
+        taskExecution.setWorkflowDefinitionId(definitionId != null && !definitionId.isBlank()
+                ? definitionId
+                : execution.getWorkflowId());
         taskExecution.setTaskDefinitionId(task.getTaskId());
         taskExecution.setTaskType(task.getType().name());
         taskExecution.setStatus(TaskExecutionStatus.valueOf(result.getStatus().name()));
@@ -361,10 +370,16 @@ public class WorkflowEngine {
         summary.setTaskExecutionId(taskExecution.getId());
         summary.setTaskDefinitionId(task.getTaskId());
         summary.setStatus(TaskExecutionStatus.valueOf(result.getStatus().name()));
-        if (execution.getTaskExecutionSummaries() == null) {
-            execution.setTaskExecutionSummaries(new ArrayList<>());
+        // Branches and the spine append to this same root concurrently. A
+        // persisted/reloaded list need not retain the API's synchronized-list
+        // implementation. Guard both initialization and append, without
+        // locking independent task record persistence.
+        synchronized (execution) {
+            if (execution.getTaskExecutionSummaries() == null) {
+                execution.setTaskExecutionSummaries(new ArrayList<>());
+            }
+            execution.getTaskExecutionSummaries().add(summary);
         }
-        execution.getTaskExecutionSummaries().add(summary);
     }
 
     private boolean hasTerminalTaskExecution(String executionId, String taskDefinitionId) {
