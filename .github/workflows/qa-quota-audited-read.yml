@@ -1,0 +1,66 @@
+name: QA audited quota disclosure (never merge)
+on:
+  push:
+    branches: [dot/qa-quota-audited-read-dec31]
+permissions:
+  contents: read
+jobs:
+  source-wire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: wap-quota-wire-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 8e7c422c659fa5a6b4a4dd4bcc6969079910af40
+          path: qa-mongo-fixture
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Validate pinned Mongo fixture
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml config --quiet
+          timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml run --rm qa-mongo-transaction-smoke
+      - name: Actual Mongo source to real Java transport projection
+        shell: bash
+        run: |
+          address=$(docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml port qa-mongo-rs 27017)
+          if [[ ! "$address" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]; then exit 1; fi
+          export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
+          cd backend
+          timeout --kill-after=10s 480s mvn -B -pl services/api -am -Dtest=QuotaDashboardSourceMongoIT,QuotaDashboardProjectionTest -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          for cls, count in [('com.app.persistence.admission.QuotaDashboardSourceMongoIT', '2'), ('com.app.api.dto.QuotaDashboardProjectionTest', '3')]:
+              root = ET.parse('services/api/target/surefire-reports/TEST-' + cls + '.xml').getroot()
+              assert root.attrib['tests'] == count
+              assert all(root.attrib[k] == '0' for k in ('failures','errors','skipped'))
+          print('PASS: two actual mapped source Mongo integration tests and three DTO tests')
+          PY
+          test -s services/api/target/quota-dashboard-real-source-wire.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+        working-directory: frontend
+      - run: yarn build
+        working-directory: frontend
+      - name: Exact real source JSON to actual decoder
+        run: yarn vitest run src/features/settings/components/quota/__tests__/quotaRealSource.qa.test.ts
+        working-directory: frontend
+      - run: yarn test:unit:run
+        working-directory: frontend
+      - name: Bounded synthetic fixture logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml logs --no-color --tail 100
+      - name: Remove only this job's fixture and volume
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/admission-java/loopback.yml down --volumes --remove-orphans

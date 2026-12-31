@@ -15,10 +15,15 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Objects;
+import java.util.Date;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static com.app.persistence.admission.ManualAdmissionStore.GUARDS;
 import static com.app.persistence.admission.ManualAdmissionStore.USAGE;
+import static com.app.persistence.admission.ManualAdmissionStore.JOURNAL;
+import static com.app.persistence.admission.ManualAdmissionStore.DELIVERY;
+import static com.mongodb.client.model.Updates.inc;
 import static com.app.persistence.admission.UsageBucketIdentity.Metric.DAILY;
 import static com.app.persistence.admission.UsageBucketIdentity.Metric.MONTHLY;
 import static com.mongodb.client.model.Filters.*;
@@ -85,6 +90,64 @@ public final class OrganizationQuotaUsageStore {
         } catch (RuntimeException unavailable) {
             return outcome(Decision.UNAVAILABLE);
         }
+    }
+
+    /**
+     * Dormant disclosure gate. The trusted caller chooses a fresh server-generated operation
+     * UUID per disclosure. An already committed operation cannot disclose again; caller must
+     * reauthorize a new operation. Never persist or return a historical projection on replay.
+     * All grant/revocation writers must modify this exact guard in their source transaction.
+     */
+    public Outcome readAudited(Query query, UUID operation) {
+        Objects.requireNonNull(query);
+        Objects.requireNonNull(operation);
+        try {
+            if (!usageIndexReady()) return outcome(Decision.UNAVAILABLE);
+            var result = runner.run((session, now) -> auditedProject(session, query, operation, now));
+            if (!(result instanceof AdmissionTransactionRunner.Committed<Outcome> committed)
+                    || !usageIndexReady()) return outcome(Decision.UNAVAILABLE);
+            return committed.value();
+        } catch (RuntimeException unavailable) {
+            return outcome(Decision.UNAVAILABLE);
+        }
+    }
+
+    private Outcome auditedProject(ClientSession session, Query query, UUID operation, Instant now) {
+        Outcome projected = project(session, query, now);
+        if (projected.decision() != Decision.AVAILABLE) return projected;
+        String org = query.organizationId();
+        String actor = query.actorRef();
+        String event = hmac.digest("quota-read-v1", org, actor, operation.toString());
+        if (db.getCollection(JOURNAL).find(session, eq("_id", event)).projection(include("_id")).first() != null)
+            return outcome(Decision.UNAVAILABLE);
+
+        // Explicit migrated readiness, not an upsert. Dedicated sequence serializes
+        // disclosure with policy/admission updates and coordinated scope revocations.
+        var guards = db.getCollection(GUARDS);
+        var guard = guards.find(session, eq("_id", org)).first();
+        if (guard == null || !(guard.get("quotaReadSequence") instanceof Long sequence)
+                || sequence < 0 || sequence == Long.MAX_VALUE) return outcome(Decision.UNAVAILABLE);
+        long revision = projected.usage().revision();
+        if (guards.updateOne(session, and(eq("_id", org), eq("state", "ACTIVE"),
+                        eq("revision", revision), eq("quotaReadSequence", sequence),
+                        exists("stagedTransition", false), exists("pendingEntitlement", false)),
+                inc("quotaReadSequence", 1L)).getModifiedCount() != 1)
+            throw new IllegalStateException("Quota disclosure guard changed");
+        Date time = Date.from(now);
+        db.getCollection(JOURNAL).insertOne(session, new Document("_id", event).append("eventId", event)
+                .append("schemaVersion", 1).append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                .append("organizationId", org).append("operationEventKey", "quota-read:" + event)
+                .append("operationId", event).append("correlationId", event).append("domain", "POLICY")
+                .append("action", "QUOTA_USAGE_VIEWED").append("source", "ADMIN").append("producer", "quota-usage")
+                .append("actorKind", "USER").append("actorRef", actor)
+                .append("resourceType", "ORGANIZATION_QUOTA_USAGE").append("resourceId", org)
+                .append("outcome", "COMPLETED").append("policyVersion", revision)
+                .append("occurredAt", time).append("recordedAt", time));
+        db.getCollection(DELIVERY).insertOne(session, new Document("_id", event).append("schemaVersion", 1)
+                .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                .append("eventId", event).append("sinkId", "CANONICAL_PROJECTION")
+                .append("status", "PENDING").append("dueAt", time).append("attempts", 0L).append("publisherFence", 0L));
+        return projected;
     }
 
     private Outcome project(ClientSession session, Query query, Instant now) {

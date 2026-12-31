@@ -191,6 +191,130 @@ class QuotaDashboardSourceMongoIT {
         }
     }
 
+    @Test
+    void auditedDisclosureIsScopedAtomicAndSingleUse() throws Exception {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port);
+        assertTrue(port.matches("[0-9]{1,5}") && Integer.parseInt(port) > 0 && Integer.parseInt(port) <= 65535);
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + port
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000&socketTimeoutMS=10000");
+        try (var client = MongoClients.create(uri); var reader = MongoClients.create(uri)) {
+            var hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"), hello.getList("hosts", String.class));
+            String name = "wap_qa_quota_audit_" + UUID.randomUUID().toString().replace("-", "");
+            var db = client.getDatabase(name);
+            var readDb = reader.getDatabase(name);
+            var template = new MongoTemplate(client, name);
+            String org = new ObjectId().toHexString(), foreign = new ObjectId().toHexString();
+            var admin = user(SignInMethod.OAUTH, false);
+            try {
+                var organization = new Organization(); organization.setId(org); organization.setName("Synthetic QA org");
+                template.insert(organization); template.insert(admin);
+                template.insert(membership(admin, org, OrganizationRole.ORGANIZATION_ADMIN));
+                db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS).createIndex(memberKeys(),
+                        new IndexOptions().unique(true).name(MEMBER_INDEX));
+                String workflow = published(template, org, admin);
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).createIndex(versionKeys(),
+                        new IndexOptions().unique(true).name(VERSION_INDEX));
+                var admit = admissions(client, db, admin, org);
+                admit.createSchemaForVerifiedEmptyFixture();
+                db.getCollection(GUARDS).insertOne(guard(org, "UTC"));
+                db.createCollection(GRANTS); grant(db, admin, org, "VIEW");
+                var read = usage(reader, readDb, admin, org, CLOCK);
+                var query = new OrganizationQuotaUsageStore.Query(org, admin.getId().toHexString());
+                assertEquals(ManualAdmissionStore.Decision.ACCEPTED, admit.admit(command(admin, org, workflow, "first")).decision());
+                long before = db.getCollection(JOURNAL).countDocuments();
+                long deliveryBefore = db.getCollection(DELIVERY).countDocuments();
+                assertEquals(OrganizationQuotaUsageStore.Decision.UNAVAILABLE, read.readAudited(query, UUID.randomUUID()).decision());
+                db.getCollection(GUARDS).updateOne(eq("_id", org), set("quotaReadSequence", 0L));
+                var operation = UUID.randomUUID();
+                var first = read.readAudited(query, operation);
+                assertEquals(OrganizationQuotaUsageStore.Decision.AVAILABLE, first.decision());
+                assertEquals(1L, first.usage().production().daily().accepted());
+                var projection = QuotaDashboardProjection.fromOutcome(first);
+                assertEquals("1", projection.snapshot().production().daily().accepted());
+                var event = db.getCollection(JOURNAL).find(eq("action", "QUOTA_USAGE_VIEWED")).first();
+                assertNotNull(event);
+                assertEquals(org, event.get("organizationId"));
+                assertEquals(admin.getId().toHexString(), event.get("actorRef"));
+                assertFalse(event.containsKey("metadata"));
+                assertFalse(event.toJson().contains(operation.toString()));
+                assertFalse(event.toJson().contains("accepted"));
+                assertNotNull(db.getCollection(DELIVERY).find(eq("_id", event.get("_id"))).first());
+                assertEquals(OrganizationQuotaUsageStore.Decision.UNAVAILABLE, read.readAudited(query, operation).decision());
+                assertEquals(OrganizationQuotaUsageStore.Decision.DENIED,
+                        read.readAudited(new OrganizationQuotaUsageStore.Query(foreign, query.actorRef()), UUID.randomUUID()).decision());
+
+                // Both real clients race for one disclosure operation. No historical values are replayed.
+                var secondReader = usage(client, db, admin, org, CLOCK);
+                var race = UUID.randomUUID();
+                try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+                    var ready = new java.util.concurrent.CountDownLatch(2);
+                    var start = new java.util.concurrent.CountDownLatch(1);
+                    var a = pool.submit(() -> { ready.countDown(); assertTrue(start.await(5, java.util.concurrent.TimeUnit.SECONDS)); return read.readAudited(query, race); });
+                    var b = pool.submit(() -> { ready.countDown(); assertTrue(start.await(5, java.util.concurrent.TimeUnit.SECONDS)); return secondReader.readAudited(query, race); });
+                    assertTrue(ready.await(5, java.util.concurrent.TimeUnit.SECONDS)); start.countDown();
+                    var outcomes = List.of(a.get(20, java.util.concurrent.TimeUnit.SECONDS), b.get(20, java.util.concurrent.TimeUnit.SECONDS));
+                    assertEquals(1, outcomes.stream().filter(o -> o.decision() == OrganizationQuotaUsageStore.Decision.AVAILABLE).count());
+                    assertEquals(1, outcomes.stream().filter(o -> o.decision() == OrganizationQuotaUsageStore.Decision.UNAVAILABLE && o.usage() == null).count());
+                }
+                assertEquals(before + 2, db.getCollection(JOURNAL).countDocuments());
+                assertEquals(deliveryBefore + 2, db.getCollection(DELIVERY).countDocuments());
+
+                for (String collection : List.of(JOURNAL, DELIVERY)) {
+                    db.runCommand(new Document("collMod", collection).append("validator", new Document("blocked", true)));
+                    var failed = read.readAudited(query, UUID.randomUUID());
+                    assertEquals(OrganizationQuotaUsageStore.Decision.UNAVAILABLE, failed.decision());
+                    assertNull(failed.usage());
+                    assertEquals(before + 2, db.getCollection(JOURNAL).countDocuments());
+                    assertEquals(deliveryBefore + 2, db.getCollection(DELIVERY).countDocuments());
+                    assertEquals(2L, db.getCollection(GUARDS).find(eq("_id", org)).first().getLong("quotaReadSequence"));
+                    db.runCommand(new Document("collMod", collection).append("validator", new Document()));
+                }
+                // Force a read snapshot after authorization, then revoke grant and touch
+                // the identical guard atomically. Whole transaction retries must deny.
+                var readAuthorized = new java.util.concurrent.CountDownLatch(1);
+                var revoked = new java.util.concurrent.CountDownLatch(1);
+                var firstCall = new java.util.concurrent.atomic.AtomicBoolean(true);
+                var paused = new OrganizationQuotaUsageStore(reader, name, CLOCK, LIMITS, KEY,
+                        (session, requestedOrg, actor) -> {
+                            boolean allowed = hasAllowedCapability(readDb, session, admin, org, requestedOrg, actor, "VIEW");
+                            if (firstCall.getAndSet(false)) {
+                                readAuthorized.countDown();
+                                try { if (!revoked.await(10, java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("QA timeout"); }
+                                catch (InterruptedException error) { Thread.currentThread().interrupt(); throw new IllegalStateException("QA interrupted"); }
+                            }
+                            return allowed;
+                        });
+                try (var pool = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+                    var pending = pool.submit(() -> paused.readAudited(query, UUID.randomUUID()));
+                    assertTrue(readAuthorized.await(10, java.util.concurrent.TimeUnit.SECONDS));
+                    var writer = new AdmissionTransactionRunner(client, CLOCK, LIMITS);
+                    try {
+                        var result = writer.run((session, now) -> {
+                            assertEquals(1, db.getCollection(GRANTS).deleteOne(session, eq("_id", grantKey(admin, org, "VIEW"))).getDeletedCount());
+                            assertEquals(1, db.getCollection(GUARDS).updateOne(session, eq("_id", org),
+                                    com.mongodb.client.model.Updates.inc("quotaReadSequence", 1L)).getModifiedCount());
+                            return true;
+                        });
+                        assertInstanceOf(AdmissionTransactionRunner.Committed.class, result);
+                    } finally { revoked.countDown(); }
+                    var denied = pending.get(20, java.util.concurrent.TimeUnit.SECONDS);
+                    assertEquals(OrganizationQuotaUsageStore.Decision.DENIED, denied.decision());
+                    assertNull(denied.usage());
+                }
+                assertEquals(before + 2, db.getCollection(JOURNAL).countDocuments());
+                assertEquals(deliveryBefore + 2, db.getCollection(DELIVERY).countDocuments());
+                assertEquals(3L, db.getCollection(GUARDS).find(eq("_id", org)).first().getLong("quotaReadSequence"));
+                System.out.println("PASS: scoped audited quota disclosure, exact duplicate race, journal/delivery rollback, coordinated grant revoke denies stale snapshot");
+            } finally { db.drop(); }
+        }
+    }
+
     private static UserAccount user(SignInMethod method, boolean platform) {
         var user = new UserAccount();
         user.setId(new ObjectId()); user.setSignInMethod(method); user.setPlatformAdmin(platform);
