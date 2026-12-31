@@ -15,6 +15,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -23,8 +24,11 @@ import static com.app.persistence.admission.ManualAdmissionStore.*;
 import static com.mongodb.client.model.Filters.*;
 import static com.mongodb.client.model.Updates.*;
 
-/** Dormant initial worker lease only. No recovery, execution, Spring bean or ingress. */
+/** Dormant initial worker lease and optional strict staged tenant slot claim. No recovery, execution or ingress. */
 public final class WorkerLeaseStore {
+    static final String CONCURRENCY_SLOTS = "execution_concurrency_slots";
+    private static final List<String> CONCURRENCY_FIELDS = List.of(
+            "concurrencyState", "concurrencyEpoch", "concurrencyCap", "concurrencyInUse");
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
     private final Clock clock;
@@ -53,29 +57,47 @@ public final class WorkerLeaseStore {
         StoreUnavailable() { super("Worker ownership unavailable"); }
     }
 
-    /** Only generation-zero admitted and dispatched roots; caller must be a trusted broker consumer. */
+    /** Legacy marker-free fixture only. Never enable this path on live traffic. */
     public Optional<Lease> claim(DispatchOutboxStore.Intent intent, String owner) {
+        return claimInitial(intent, owner, false);
+    }
+
+    /** Enforces a ready tenant inventory and one held slot in the same transaction as the claim. */
+    public Optional<Lease> claimWithTenantConcurrencySlot(DispatchOutboxStore.Intent intent, String owner) {
+        return claimInitial(intent, owner, true);
+    }
+
+    private Optional<Lease> claimInitial(DispatchOutboxStore.Intent intent, String owner, boolean requireSlot) {
         Objects.requireNonNull(intent);
         validateOwner(owner);
         if (intent.wakeGeneration() != 0) return Optional.empty();
         var result = runner.run((session, evaluatedAt) -> {
             Date now = Date.from(evaluatedAt);
             Date expires = Date.from(evaluatedAt.plus(duration));
-            var rootFilter = and(identity(intent), eq("status", "QUEUED"),
+            Bson rootFilter = and(identity(intent), eq("status", "QUEUED"),
                     scalar("workerFence", BsonType.INT64), eq("workerFence", 0L),
                     exists("workerOwner", false), exists("workerLeaseUntil", false),
+                    exists("concurrencySlotHeld", false), exists("concurrencySlotEpoch", false),
                     scalar("admissionId", BsonType.STRING), scalar("workflowId",BsonType.STRING),
                     scalar("workflowDefinitionId",BsonType.STRING), scalar("workflowVersion",BsonType.INT32));
+            if (requireSlot) {
+                rootFilter = and(rootFilter, scalar("pool", BsonType.STRING), eq("pool", "PRODUCTION"),
+                        gt("workflowVersion", 0));
+            }
             Document root = collection(ROOTS).find(session, rootFilter).first();
             if (root == null) return Optional.<Lease>empty();
-            Document admission = collection(ADMISSIONS).find(session, and(
+            Bson admissionFilter = and(
                     eq("_id", root.getString("admissionId")), scalar("organizationId",BsonType.STRING), eq("organizationId", intent.organizationId()),
                     scalar("rootExecutionId",BsonType.STRING),scalar("workflowId",BsonType.STRING),
                     scalar("workflowDefinitionId",BsonType.STRING),scalar("workflowVersion",BsonType.INT32),
                     eq("rootExecutionId", intent.executionId()), eq("workflowId", root.getString("workflowId")),
                     eq("workflowDefinitionId", root.getString("workflowDefinitionId")),
-                    eq("workflowVersion", root.getInteger("workflowVersion")))).first();
-            if (admission == null) return Optional.<Lease>empty();
+                    eq("workflowVersion", root.getInteger("workflowVersion")));
+            if (requireSlot) {
+                admissionFilter = and(admissionFilter, scalar("pool", BsonType.STRING), eq("pool", "PRODUCTION"));
+            }
+            if (collection(ADMISSIONS).find(session, admissionFilter).first() == null)
+                return Optional.<Lease>empty();
             // LEASED permits a real broker delivery before publisher confirmation is persisted.
             Document dispatch = collection(OUTBOX).find(session, and(
                     eq("_id", intent.executionId() + ":0"), scalar("organizationId",BsonType.STRING), eq("organizationId", intent.organizationId()),
@@ -85,12 +107,52 @@ public final class WorkerLeaseStore {
                     scalar("status", BsonType.STRING), in("status", "LEASED", "SENT"),
                     scalar("dueAt", BsonType.DATE_TIME), lte("dueAt", now))).first();
             if (dispatch == null) return Optional.<Lease>empty();
-            if (collection(ROOTS).updateOne(session, rootFilter, combine(set("status","RUNNING"),
-                    set("workerOwner",owner),set("workerLeaseUntil",expires), inc("workerFence",1L),
-                    set("updatedAt",now))).getModifiedCount() != 1)
+
+            Document guard;
+            if (requireSlot) {
+                guard = collection(GUARDS).find(session, readyConcurrencyGuard(intent.organizationId())).first();
+                if (guard == null || guard.getLong("concurrencyInUse") >= guard.getLong("concurrencyCap"))
+                    return Optional.<Lease>empty();
+                // Any pre-existing slot row for this root, including malformed/foreign inventory, denies.
+                if (collection(CONCURRENCY_SLOTS).find(session, eq("_id", intent.executionId())).first() != null)
+                    return Optional.<Lease>empty();
+                if (collection(GUARDS).updateOne(session, and(readyConcurrencyGuard(intent.organizationId()),
+                        eq("revision", guard.getLong("revision")),
+                        eq("concurrencyEpoch", guard.getLong("concurrencyEpoch")),
+                        eq("concurrencyCap", guard.getLong("concurrencyCap")),
+                        eq("concurrencyInUse", guard.getLong("concurrencyInUse"))),
+                        inc("concurrencyInUse", 1L)).getModifiedCount() != 1)
+                    throw new IllegalStateException("Concurrency guard changed");
+                collection(CONCURRENCY_SLOTS).insertOne(session, new Document("_id", intent.executionId())
+                        .append("schemaVersion", 1).append("organizationId", intent.organizationId())
+                        .append("rootExecutionId", intent.executionId()).append("wakeGeneration", 0L)
+                        .append("workerFence", 1L).append("status", "HELD")
+                        .append("policyRevision", guard.getLong("revision"))
+                        .append("inventoryEpoch", guard.getLong("concurrencyEpoch")).append("acquiredAt", now));
+            } else {
+                // Even the marker-free QA path serializes on the guard, so it cannot race
+                // provisioning the strict marker on that same document. It is not a live route.
+                Bson legacy = legacyFixtureGuard(intent.organizationId());
+                guard = collection(GUARDS).find(session, legacy).first();
+                if (guard == null) return Optional.<Lease>empty();
+                Bson observed = guard.containsKey("fixtureLegacyClaimSequence")
+                        ? eq("fixtureLegacyClaimSequence", guard.getLong("fixtureLegacyClaimSequence"))
+                        : exists("fixtureLegacyClaimSequence", false);
+                if (collection(GUARDS).updateOne(session, and(legacy, eq("revision", guard.getLong("revision")),
+                        observed), inc("fixtureLegacyClaimSequence", 1L)).getModifiedCount() != 1)
+                    throw new IllegalStateException("Fixture guard changed");
+            }
+
+            Bson update = combine(set("status","RUNNING"), set("workerOwner",owner),
+                    set("workerLeaseUntil",expires), inc("workerFence",1L), set("updatedAt",now));
+            if (requireSlot) {
+                update = combine(update, set("concurrencySlotHeld", true),
+                        set("concurrencySlotEpoch", guard.getLong("concurrencyEpoch")));
+            }
+            if (collection(ROOTS).updateOne(session, rootFilter, update).getModifiedCount() != 1)
                 throw new IllegalStateException("Root claim changed");
             String event = UUID.randomUUID().toString();
-            collection(JOURNAL).insertOne(session, new Document("_id",event).append("eventId",event)
+            Document claimEvent = new Document("_id",event).append("eventId",event)
                     .append("schemaVersion",1).append("partitionType","VERIFIED_ORG")
                     .append("partitionScopeId",intent.organizationId()).append("organizationId",intent.organizationId())
                     .append("operationEventKey","worker-claim:"+intent.executionId()+":0:1")
@@ -100,7 +162,9 @@ public final class WorkerLeaseStore {
                     .append("resourceType","WORKFLOW_EXECUTION").append("resourceId",intent.executionId())
                     .append("rootRunId",intent.executionId()).append("workflowId",root.getString("workflowId"))
                     .append("workflowVersion",root.getInteger("workflowVersion")).append("wakeGeneration",0L)
-                    .append("workerFence",1L).append("outcome","ACCEPTED").append("occurredAt",now).append("recordedAt",now));
+                    .append("workerFence",1L).append("outcome","ACCEPTED").append("occurredAt",now).append("recordedAt",now);
+            if (requireSlot) claimEvent.append("policyVersion", guard.getLong("revision"));
+            collection(JOURNAL).insertOne(session, claimEvent);
             collection(DELIVERY).insertOne(session, new Document("_id",event).append("schemaVersion",1)
                     .append("partitionType","VERIFIED_ORG").append("partitionScopeId",intent.organizationId())
                     .append("eventId",event).append("sinkId","CANONICAL_PROJECTION").append("status","PENDING")
@@ -137,6 +201,27 @@ public final class WorkerLeaseStore {
                     .projection(new Document("_id",1)).first() != null
                     && lease.expiresAt().isAfter(clock.instant());
         } catch (MongoException error) { throw new StoreUnavailable(); }
+    }
+
+    private static Bson legacyFixtureGuard(String organizationId) {
+        return and(eq("_id", organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
+                scalar("revision", BsonType.INT64), gt("revision", 0L),
+                exists("stagedTransition", false), exists("pendingEntitlement", false),
+                and(CONCURRENCY_FIELDS.stream().map(field -> exists(field, false)).toList()),
+                or(exists("fixtureLegacyClaimSequence", false),
+                        and(scalar("fixtureLegacyClaimSequence", BsonType.INT64),
+                                gte("fixtureLegacyClaimSequence", 0L),
+                                lt("fixtureLegacyClaimSequence", Long.MAX_VALUE))));
+    }
+
+    private static Bson readyConcurrencyGuard(String organizationId) {
+        return and(eq("_id", organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
+                scalar("revision", BsonType.INT64), gt("revision", 0L),
+                exists("stagedTransition", false), exists("pendingEntitlement", false),
+                scalar("concurrencyState", BsonType.STRING), eq("concurrencyState", "READY"),
+                scalar("concurrencyEpoch", BsonType.INT64), gt("concurrencyEpoch", 0L),
+                scalar("concurrencyCap", BsonType.INT64), gte("concurrencyCap", 0L),
+                scalar("concurrencyInUse", BsonType.INT64), gte("concurrencyInUse", 0L));
     }
 
     private Bson active(Lease lease, Date now) {
