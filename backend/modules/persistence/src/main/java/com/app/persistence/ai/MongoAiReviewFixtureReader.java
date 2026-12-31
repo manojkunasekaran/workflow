@@ -58,15 +58,13 @@ final class MongoAiReviewFixtureReader implements AiReviewAuthority.Reader {
     }
 
     @Override public Optional<AiReviewAuthority.Snapshot> read(AiReviewAuthority.Actor actor, AiReviewAuthority.Request request) {
-        if (!verified.equals(actor) || request == null || !canonical(actor.userId())
-                || !ObjectId.isValid(actor.userId()) || !canonical(actor.organizationId())
-                || !canonical(request.workflowId()) || !canonical(request.credentialId())) return Optional.empty();
+        if (!bound(actor,request)) return Optional.empty();
         try {
             if (!memberIndexReady()) return Optional.empty();
             try (ClientSession session = client.startSession()) {
                 session.startTransaction(SNAPSHOT);
                 try {
-                    var read = snapshot(session, actor, request);
+                    var read = readWithin(session, actor, request);
                     session.commitTransaction();
                     return read;
                 } finally {
@@ -76,6 +74,24 @@ final class MongoAiReviewFixtureReader implements AiReviewAuthority.Reader {
         } catch (RuntimeException denied) {
             return Optional.empty();
         }
+    }
+
+    private boolean bound(AiReviewAuthority.Actor actor, AiReviewAuthority.Request request) {
+        return verified.equals(actor) && request != null && canonical(actor.userId())
+                && ObjectId.isValid(actor.userId()) && canonical(actor.organizationId())
+                && canonical(request.workflowId()) && canonical(request.credentialId());
+    }
+
+    /** Caller must own the same-client transaction; no writes or commit here. */
+    Optional<AiReviewAuthority.Snapshot> readWithin(ClientSession session, AiReviewAuthority.Actor actor,
+                                                      AiReviewAuthority.Request request) {
+        if (!bound(actor,request) || session == null || !session.hasActiveTransaction()) return Optional.empty();
+        var options=session.getTransactionOptions();
+        if (!ReadPreference.primary().equals(options.getReadPreference())
+                || !ReadConcern.SNAPSHOT.equals(options.getReadConcern())
+                || !WriteConcern.MAJORITY.withJournal(true).equals(options.getWriteConcern())
+                || !memberIndexReady()) return Optional.empty();
+        return snapshot(session,actor,request);
     }
 
     private Optional<AiReviewAuthority.Snapshot> snapshot(ClientSession session, AiReviewAuthority.Actor actor,
