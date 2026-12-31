@@ -1,0 +1,60 @@
+name: QA only - exact isolated product review
+on:
+  push:
+    branches: ['dot/qa-product-review-candidate-dec31']
+permissions:
+  contents: read
+jobs:
+  verify-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify candidate ancestry and only QA wrapper difference
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '3a6687190178e339c33a8bb7b3226750762acdc1'
+          test "$(git rev-parse HEAD^{tree})" != '9e0116924d83c53100435500f908eee83eb98de1'
+          test "$(git rev-parse HEAD^^{tree})" = '9e0116924d83c53100435500f908eee83eb98de1'
+          test "$(git diff --name-status HEAD^ HEAD)" = "$(printf 'A\t.github/workflows/qa-product-review-candidate.yml')"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/qa-product-review-candidate.yml'
+          echo 'Exact product source equivalence verified; QA wrapper is sole difference.'
+  full-product-ci:
+    needs: verify-candidate
+    uses: ./.github/workflows/ci.yml
+  standalone-browser:
+    needs: verify-candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '3a6687190178e339c33a8bb7b3226750762acdc1'
+          persist-credentials: false
+      - name: Verify exact clean candidate checked out
+        run: |
+          test "$(git rev-parse HEAD)" = '3a6687190178e339c33a8bb7b3226750762acdc1'
+          test "$(git rev-parse HEAD^{tree})" = '9e0116924d83c53100435500f908eee83eb98de1'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: yarn
+          cache-dependency-path: frontend/yarn.lock
+      - run: yarn install --frozen-lockfile
+      - run: yarn playwright install --with-deps chromium
+      - name: Run product standalone loopback-only browser gates
+        env:
+          VITE_API_URL: /rest
+        run: |
+          set -euo pipefail
+          yarn playwright test --config playwright.byok.config.ts --reporter=line
+          yarn playwright test --config playwright.inspector.config.ts --reporter=line
+          yarn playwright test --config playwright.canvas.config.ts --reporter=line
+          yarn playwright test --config playwright.execution-list.config.ts --reporter=line
+          yarn playwright test --config playwright.historical-detail.config.ts --reporter=line
