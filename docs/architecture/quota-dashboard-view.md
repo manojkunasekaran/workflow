@@ -41,7 +41,7 @@ The caller supplies a discriminated status: loading, denied, unavailable, empty
 (no authoritative snapshot), or available with snapshot. Empty is not zero usage;
 denied/unavailable disclose no quota values. No arbitrary error messages are
 accepted. Optional refresh is a caller-provided read action only. Distinct
-daily/monthly meters clamp an exceeded cap visually to 100%; a zero cap has no
+daily/monthly native meters uniquely labelled by pool and window clamp an exceeded cap visually to 100%; a zero cap has no
 percentage and earlier accepted usage stays visible. Counts use BigInt and exact
 formatting. The UI explains pool and policy semantics and shows UTC and named
 local reset times. Policy is strictly read-only until backend capability and

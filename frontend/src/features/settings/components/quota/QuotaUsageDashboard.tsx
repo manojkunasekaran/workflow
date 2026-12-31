@@ -22,7 +22,9 @@ export interface QuotaUsageDashboardProps {
     onRefresh?: () => void;
 }
 
-function QuotaWindow({ title, window, zone }: { title: string; window: QuotaWindowUsage; zone: string }) {
+function QuotaWindow({ title, poolLabel, window, zone }: {
+    title: 'Daily' | 'Monthly'; poolLabel: 'Production' | 'Test'; window: QuotaWindowUsage; zone: string;
+}) {
     const heading = useId();
     const reset = useId();
     const { capacity, ratio, label } = quotaMeter(window);
@@ -57,17 +59,21 @@ function QuotaWindow({ title, window, zone }: { title: string; window: QuotaWind
                         <span>{capacity === 'above-cap' ? 'Utilization above 100%' : `${label} utilized`}</span>
                         <span className="text-right">Finite cap</span>
                     </div>
-                    <div
-                        role="meter"
-                        aria-labelledby={heading}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={ratio}
+                    <meter
+                        aria-label={`${poolLabel} ${title.toLowerCase()} quota utilization`}
+                        min={0}
+                        max={100}
+                        value={ratio}
                         aria-valuetext={`${used} accepted of ${cap} cap; ${remaining} remaining; ${capacityLabel}`}
-                        className="h-2 rounded-full bg-muted overflow-hidden"
+                        className={cn(
+                            'block h-2 w-full appearance-none overflow-hidden rounded-full bg-muted [&::-webkit-meter-bar]:rounded-full [&::-webkit-meter-bar]:border-0 [&::-webkit-meter-bar]:bg-muted',
+                            blocking
+                                ? '[&::-webkit-meter-optimum-value]:bg-danger [&::-webkit-meter-suboptimum-value]:bg-danger [&::-webkit-meter-even-less-good-value]:bg-danger [&::-moz-meter-bar]:bg-danger'
+                                : '[&::-webkit-meter-optimum-value]:bg-primary [&::-webkit-meter-suboptimum-value]:bg-primary [&::-webkit-meter-even-less-good-value]:bg-primary [&::-moz-meter-bar]:bg-primary'
+                        )}
                     >
-                        <div className={cn('h-full rounded-full', blocking ? 'bg-danger' : 'bg-primary')} style={{ width: `${ratio}%` }} />
-                    </div>
+                        {ratio}%
+                    </meter>
                 </div>
             ) : (
                 <p className="rounded-md border border-danger/30 bg-danger-muted px-3 py-2 text-sm text-foreground">
@@ -105,6 +111,13 @@ function QuotaWindow({ title, window, zone }: { title: string; window: QuotaWind
 function PoolSection({ pool, usage, zone }: { pool: 'production' | 'test'; usage: QuotaPoolUsage; zone: string }) {
     const heading = useId();
     const iconClass = 'h-5 w-5 text-muted-foreground';
+    const poolLabel = pool === 'production' ? 'Production' : 'Test';
+    const dailyBlocked = usage.daily.remaining === '0';
+    const monthlyBlocked = usage.monthly.remaining === '0';
+    const summary = dailyBlocked && monthlyBlocked ? 'Both windows have no remaining quota'
+        : dailyBlocked ? 'Daily window has no remaining quota'
+        : monthlyBlocked ? 'Monthly window has no remaining quota'
+        : 'Both windows have quota remaining';
     return (
         <section aria-labelledby={heading} className="min-w-0 rounded-xl border bg-muted/20 p-[var(--density-card-p)] space-y-3">
             <div className="flex items-start gap-3">
@@ -112,15 +125,16 @@ function PoolSection({ pool, usage, zone }: { pool: 'production' | 'test'; usage
                     {pool === 'production' ? <Workflow className={iconClass} aria-hidden /> : <FlaskConical className={iconClass} aria-hidden />}
                 </span>
                 <div>
-                    <h3 id={heading} className="text-base font-semibold">{pool === 'production' ? 'Production pool' : 'Test pool'}</h3>
+                    <h3 id={heading} className="text-base font-semibold">{poolLabel} pool</h3>
                     <p className="text-xs text-muted-foreground mt-0.5">
                         {pool === 'production' ? 'Accepted production roots' : 'Accepted test roots; separate accounting'}
                     </p>
+                    <p className="mt-1 text-xs font-medium text-foreground">{summary}.</p>
                 </div>
             </div>
             <div className="grid gap-3 sm:grid-cols-2 min-w-0">
-                <QuotaWindow title="Daily" window={usage.daily} zone={zone} />
-                <QuotaWindow title="Monthly" window={usage.monthly} zone={zone} />
+                <QuotaWindow title="Daily" poolLabel={poolLabel} window={usage.daily} zone={zone} />
+                <QuotaWindow title="Monthly" poolLabel={poolLabel} window={usage.monthly} zone={zone} />
             </div>
         </section>
     );
@@ -137,7 +151,7 @@ export function QuotaUsageDashboard({ state, onRefresh }: QuotaUsageDashboardPro
     const snapshot = state.status === 'available' ? decodeQuotaUsageProjection(state.snapshot) : null;
     const unavailable = state.status === 'unavailable' || (state.status === 'available' && !snapshot);
     return (
-        <section aria-labelledby={title} aria-busy={loading} className="space-y-5 min-w-0">
+        <section aria-labelledby={title} className="space-y-5 min-w-0">
             <header className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                 <div className="min-w-0">
                     <h2 id={title} className="text-xl font-semibold tracking-tight">Organization execution quotas</h2>
@@ -155,7 +169,7 @@ export function QuotaUsageDashboard({ state, onRefresh }: QuotaUsageDashboardPro
             {loading && (
                 <div role="status" className="space-y-3">
                     <p className="text-sm text-muted-foreground">Loading quota snapshot…</p>
-                    <div className="grid gap-3 sm:grid-cols-2" aria-hidden>
+                    <div className="grid gap-3 sm:grid-cols-2" aria-hidden aria-busy="true">
                         <Skeleton className="h-48 motion-reduce:animate-none" />
                         <Skeleton className="h-48 motion-reduce:animate-none" />
                     </div>

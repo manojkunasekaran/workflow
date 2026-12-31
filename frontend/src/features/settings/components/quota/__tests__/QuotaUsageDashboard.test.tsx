@@ -14,7 +14,8 @@ describe('QuotaUsageDashboard', () => {
         expect(within(productionDaily).getByText('1,200')).toBeVisible();
         expect(within(productionDaily).getByText('1,000')).toBeVisible();
         expect(within(productionDaily).getByText('Above cap', { exact: true })).toBeVisible();
-        expect(within(productionDaily).getByRole('meter')).toHaveAttribute('aria-valuenow', '100');
+        expect(within(productionDaily).getByRole('meter', { name: 'Production daily quota utilization' })).toHaveAttribute('value', '100');
+        expect(within(prod).getByText('Daily window has no remaining quota.')).toBeVisible();
         expect(within(productionDaily).getByText('2026-12-31T18:30:00Z')).toBeVisible();
         expect(screen.getByText('Asia/Kolkata')).toBeVisible();
         const testDaily = within(screen.getByRole('region', { name: 'Test pool' })).getByRole('region', { name: 'Daily' });
