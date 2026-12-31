@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -262,6 +263,42 @@ class PollExecutionServiceTest {
         assertEquals(1, result.getUnmatchedKeys().size());
         verify(executionService).triggerExecutionForOrganization(
                 eq(workflowId), eq("org-poll"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.POLL), eq(1));
+    }
+
+    @Test
+    void failedTransportWritesOnlyClassifiedDiagnosticAndPreviewDoesNotPersist() {
+        String workflowId = "wf-poll-failure";
+        WorkflowDefinition definition = buildDefinition(workflowId);
+        definition.setOrganizationId("org-poll");
+        TriggerRegistration registration = TriggerRegistration.builder()
+                .id("reg-failure").workflowDefinitionId(workflowId).build();
+        TriggerPollState state = TriggerPollState.builder()
+                .seenKeys(new ArrayList<>()).build();
+        // Actual producer rejects a missing URI-template variable before opening a connection.
+        PollHttpExecutor actual = new PollHttpExecutor(
+                org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
+                new com.fasterxml.jackson.databind.ObjectMapper());
+        PollHttpResult failed = actual.execute(PollHttpConfig.builder()
+                .url("http://127.0.0.1:1/{synthetic-secret-query}").method("GET").build(), "org-poll");
+        assertFalse(failed.isSuccess());
+        assertEquals("HTTP request failed", failed.getError());
+
+        when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(definition));
+        when(registrationService.findByWorkflowDefinitionId(workflowId)).thenReturn(Optional.of(registration));
+        when(registrationService.loadOrCreateState(registration, definition.getTrigger().getPoll())).thenReturn(state);
+        when(httpExecutor.execute(any(PollHttpConfig.class), eq("org-poll"), any())).thenReturn(failed);
+
+        PollTestResult preview = pollExecutionService.testPoll(workflowId);
+        assertFalse(preview.isSuccess());
+        assertEquals("HTTP request failed", preview.getError());
+        verify(registrationService, never()).recordPollFailure(any(), any());
+        verify(registrationService, never()).writePollLog(any(), anyLong(), anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean(), any());
+
+        pollExecutionService.executePoll(workflowId);
+        verify(registrationService).recordPollFailure(registration, "HTTP request failed");
+        verify(registrationService).writePollLog(eq(registration), anyLong(), eq(0), eq(0),
+                eq(0), eq(0), eq(false), eq("HTTP request failed"));
+        verify(executionService, never()).triggerExecutionForOrganization(anyString(), any(), any(), any(), any(), any());
     }
 
     private WorkflowDefinition buildDefinition(String id) {
