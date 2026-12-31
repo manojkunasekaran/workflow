@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BarChart3, Download, ExternalLink, Loader2, RefreshCw, RotateCcw } from 'lucide-react';
+import { useAuthStore } from '@/auth/authStore';
 import { integrationApi } from '@/api/integrationApi';
 import type { UseCaseInsightsDetail } from '@/types/api';
 import { Button } from '@/components/ui/button';
@@ -9,6 +10,7 @@ import { ErrorBanner } from '@/components/ui/error-banner';
 import {
     Sheet,
     SheetContent,
+    SheetDescription,
     SheetHeader,
     SheetTitle,
 } from '@/components/ui/sheet';
@@ -24,7 +26,7 @@ import { ExecutionStatusBadge } from '@/features/executions/ExecutionStatusBadge
 import { downloadBlob } from '@/features/integrations/lib/downloadBlob';
 import {
     formatInsightTimestamp,
-    useCaseDisplayLabel,
+    useCaseDisplayLabel as formatUseCaseDisplayLabel,
 } from '@/features/integrations/lib/useCaseInsightsFormatters';
 import { InsightsMetricsOverview } from './insights/InsightsMetricsOverview';
 import { InsightsPanelSkeleton } from './insights/InsightsPanelSkeleton';
@@ -39,15 +41,67 @@ interface UseCaseInsightsSheetProps {
     onIntegrationInsightsRefresh?: () => void;
 }
 
-export function UseCaseInsightsSheet({
+export function UseCaseInsightsSheet(props: UseCaseInsightsSheetProps) {
+    const userId = useAuthStore((state) => state.me?.userId ?? null);
+    const organizationId = useAuthStore((state) => state.me?.activeOrganizationId ?? null);
+    const scope = JSON.stringify([userId, organizationId, props.integrationId, props.workflowDefinitionId]);
+    // Keep the retry lock outside the open session so closing/reopening this
+    // sheet while a retry is in flight cannot dispatch a second request.
+    const retryLocks = useRef(new Set<string>());
+    const active = useRef(false);
+    const [pendingScopes, setPendingScopes] = useState<ReadonlySet<string>>(() => new Set());
+    const [refreshVersions, setRefreshVersions] = useState<Record<string, number>>({});
+    useLayoutEffect(() => {
+        active.current = true;
+        return () => { active.current = false; };
+    }, []);
+    const acquireRetry = (key: string) => {
+        if (!active.current || retryLocks.current.has(key)) return false;
+        retryLocks.current.add(key);
+        setPendingScopes(new Set(retryLocks.current));
+        return true;
+    };
+    const releaseRetry = (key: string, refreshReopenedSession: boolean) => {
+        retryLocks.current.delete(key);
+        if (!active.current) return;
+        setPendingScopes(new Set(retryLocks.current));
+        // If the original session closed, any reopened view must fetch again
+        // before enabling another retry against potentially outdated metrics.
+        if (refreshReopenedSession) {
+            setRefreshVersions((previous) => ({ ...previous, [key]: (previous[key] ?? 0) + 1 }));
+        }
+    };
+
+    if (!props.open || !props.integrationId || !props.workflowDefinitionId) return null;
+    return <ScopedUseCaseInsightsSheet key={JSON.stringify([scope, refreshVersions[scope] ?? 0])} {...props}
+        userId={userId} organizationId={organizationId}
+        retryPending={pendingScopes.has(scope)}
+        acquireRetry={() => acquireRetry(scope)}
+        releaseRetry={(refresh) => releaseRetry(scope, refresh)} />;
+}
+
+type ScopedUseCaseInsightsSheetProps = UseCaseInsightsSheetProps & {
+    userId: string | null;
+    organizationId: string | null;
+    retryPending: boolean;
+    acquireRetry: () => boolean;
+    releaseRetry: (refreshReopenedSession: boolean) => void;
+};
+
+function ScopedUseCaseInsightsSheet({
     integrationId,
     workflowDefinitionId,
     open,
     onOpenChange,
     onIntegrationInsightsRefresh,
-}: UseCaseInsightsSheetProps) {
+    userId,
+    organizationId,
+    retryPending,
+    acquireRetry,
+    releaseRetry,
+}: ScopedUseCaseInsightsSheetProps) {
     const [detail, setDetail] = useState<UseCaseInsightsDetail | null>(null);
-    const [isLoading, setIsLoading] = useState(false);
+    const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [actionMessage, setActionMessage] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
@@ -55,57 +109,89 @@ export function UseCaseInsightsSheet({
     const [retryOpen, setRetryOpen] = useState(false);
     const [isRetrying, setIsRetrying] = useState(false);
 
-    const loadDetail = useCallback(async () => {
-        if (!integrationId || !workflowDefinitionId) return;
+    const active = useRef(false);
+    const generation = useRef(0);
+    const exporting = useRef(false);
+    const isCurrentSession = useCallback(() => {
+        const me = useAuthStore.getState().me;
+        return active.current && (me?.userId ?? null) === userId
+            && (me?.activeOrganizationId ?? null) === organizationId;
+    }, [userId, organizationId]);
+
+    useLayoutEffect(() => {
+        active.current = true;
+        return () => {
+            active.current = false;
+            generation.current += 1;
+        };
+    }, []);
+
+    const requestDetail = useCallback(async () => {
+        if (!isCurrentSession()) return;
+        const request = ++generation.current;
+        const isCurrent = () => isCurrentSession() && generation.current === request;
         try {
-            setIsLoading(true);
-            setError(null);
             const data = await integrationApi.getUseCaseInsights(integrationId, workflowDefinitionId);
+            if (!isCurrent()) return;
+            if (data.integrationId !== integrationId || data.workflowDefinitionId !== workflowDefinitionId) {
+                setError("We couldn't load use case insights right now.");
+                setDetail(null);
+                return;
+            }
             setDetail(data);
         } catch {
+            if (!isCurrent()) return;
             setError("We couldn't load use case insights right now.");
             setDetail(null);
         } finally {
-            setIsLoading(false);
+            if (isCurrent()) setIsLoading(false);
         }
-    }, [integrationId, workflowDefinitionId]);
+    }, [integrationId, workflowDefinitionId, isCurrentSession]);
 
     useEffect(() => {
-        if (open) {
-            void loadDetail();
-        } else {
-            setDetail(null);
-            setError(null);
-            setActionMessage(null);
-            setActionError(null);
-        }
-    }, [open, loadDetail]);
+        void requestDetail();
+    }, [requestDetail]);
+
+    const loadDetail = useCallback(async () => {
+        if (!isCurrentSession()) return;
+        setIsLoading(true);
+        setError(null);
+        await requestDetail();
+    }, [isCurrentSession, requestDetail]);
 
     const handleExport = async () => {
+        if (!isCurrentSession() || !detail || isLoading || exporting.current) return;
+        exporting.current = true;
         setIsExporting(true);
         setActionError(null);
+        setActionMessage(null);
         try {
             const { blob, filename } = await integrationApi.exportUseCaseInsightsCsv(
                 integrationId,
                 workflowDefinitionId,
             );
+            if (!isCurrentSession()) return;
             downloadBlob(blob, filename);
             setActionMessage('Use case insights exported as CSV.');
         } catch {
-            setActionError("We couldn't export this use case right now.");
+            if (isCurrentSession()) setActionError("We couldn't export this use case right now.");
         } finally {
-            setIsExporting(false);
+            exporting.current = false;
+            if (isCurrentSession()) setIsExporting(false);
         }
     };
 
     const confirmRetryFailed = async () => {
+        if (!isCurrentSession() || !detail || detail.failedRuns === 0 || isLoading || !acquireRetry()) return;
         setIsRetrying(true);
         setActionError(null);
+        setActionMessage(null);
         try {
             const result = await integrationApi.retryFailedExecutions(
                 integrationId,
                 workflowDefinitionId,
             );
+            if (!isCurrentSession()) return;
             if (result.queuedCount === 0 && result.eligibleFailedExecutions === 0) {
                 setActionMessage('No failed runs to retry for this use case.');
             } else if (result.queuedCount === 0) {
@@ -116,17 +202,21 @@ export function UseCaseInsightsSheet({
                 );
             }
             await loadDetail();
-            onIntegrationInsightsRefresh?.();
+            if (isCurrentSession()) onIntegrationInsightsRefresh?.();
         } catch {
-            setActionError("We couldn't retry failed runs for this use case right now.");
+            if (isCurrentSession()) setActionError("We couldn't confirm whether failed runs were re-queued. Refresh and check the runs before trying again.");
         } finally {
-            setIsRetrying(false);
-            setRetryOpen(false);
+            const current = isCurrentSession();
+            releaseRetry(!current);
+            if (current) {
+                setIsRetrying(false);
+                setRetryOpen(false);
+            }
         }
     };
 
     const title = detail
-        ? useCaseDisplayLabel(detail)
+        ? formatUseCaseDisplayLabel(detail)
         : 'Use case insights';
 
     return (
@@ -144,8 +234,8 @@ export function UseCaseInsightsSheet({
                                 <span className="break-words">{title}</span>
                             </SheetTitle>
                             {detail?.useCaseDescription ? (
-                                <p className="text-sm text-muted-foreground">{detail.useCaseDescription}</p>
-                            ) : null}
+                                <SheetDescription>{detail.useCaseDescription}</SheetDescription>
+                            ) : <SheetDescription className="sr-only">Review recent runs and execution metrics for this use case.</SheetDescription>}
                         </SheetHeader>
                         <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
                             <Button
@@ -172,6 +262,7 @@ export function UseCaseInsightsSheet({
                                 disabled={
                                     isLoading
                                     || isRetrying
+                                    || retryPending
                                     || !detail
                                     || detail.failedRuns === 0
                                 }
@@ -200,12 +291,13 @@ export function UseCaseInsightsSheet({
                     <div className="mt-6 space-y-6 flex-1">
                         {actionError ? <ErrorBanner message={actionError} /> : null}
                         {actionMessage ? (
-                            <p className="text-sm text-muted-foreground" data-testid="use-case-insights-action-message">
+                            <p role="status" className="text-sm text-muted-foreground" data-testid="use-case-insights-action-message">
                                 {actionMessage}
                             </p>
                         ) : null}
 
-                        {isLoading && !detail ? <InsightsPanelSkeleton /> : null}
+                        {retryPending && !isRetrying ? <p role="status" className="text-sm text-muted-foreground">A retry request is still processing. Refresh the runs once it finishes.</p> : null}
+                        {isLoading && !detail ? <div role="status" aria-label="Loading use case insights"><InsightsPanelSkeleton /></div> : null}
 
                         {error ? (
                             <div className="space-y-3">
@@ -279,6 +371,7 @@ export function UseCaseInsightsSheet({
                                                             <TableCell>
                                                                 <Button variant="ghost" size="sm" className="h-8 px-2" asChild>
                                                                     <Link
+                                                                        aria-label={`View execution ${run.executionId}`}
                                                                         to={`/executions/${run.executionId}`}
                                                                         data-testid={`use-case-insights-exec-link-${run.executionId}`}
                                                                     >
