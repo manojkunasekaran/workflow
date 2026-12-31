@@ -1,0 +1,31 @@
+name: QA AI proposal preview projection
+on:
+  push:
+    branches: [dot/qa-ai-proposal-projection-dec31]
+permissions:
+  contents: read
+jobs:
+  common:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify common model and preview contract
+        shell: bash
+        run: |
+          cd backend
+          timeout --kill-after=10s 360s mvn -B -pl modules/common -am test
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          for cls, count in [('AiDraftProposalParserTest', '6'), ('AiProposalPreviewProjectionTest', '2')]:
+              root = ET.parse("modules/common/target/surefire-reports/TEST-com.app.common.model.ai." + cls + ".xml").getroot()
+              assert root.attrib["tests"] == count
+              assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped"))
+          print("Verified exact eight parser and outbound projection contract tests")
+          PY
