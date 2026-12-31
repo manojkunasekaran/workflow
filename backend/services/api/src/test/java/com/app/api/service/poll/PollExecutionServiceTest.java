@@ -13,6 +13,7 @@ import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowStatus;
 import com.app.common.enums.WorkflowVersionSnapshotType;
 import com.app.common.exception.ValidationException;
+import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.trigger.ChangeDetectionConfig;
 import com.app.common.model.trigger.PollConfig;
 import com.app.common.model.trigger.PollEpoch;
@@ -46,6 +47,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -262,6 +264,31 @@ class PollExecutionServiceTest {
         assertEquals(1, result.getUnmatchedKeys().size());
         verify(executionService).triggerExecutionForOrganization(
                 eq(workflowId), eq("org-poll"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.POLL), eq(1));
+    }
+
+    @Test
+    void invalidPublishedPinIsRejectedBeforePollHttpOrReprocess() {
+        String workflowId = "wf-poll";
+        WorkflowDefinition draft = buildDefinition(workflowId);
+        draft.setOrganizationId("org-poll");
+        draft.setStatus(WorkflowStatus.PUBLISHED);
+        draft.setPublishedVersion(2);
+        WorkflowVersion backup = WorkflowVersion.builder()
+                .organizationId("org-poll").workflowDefinitionId(workflowId).version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PRE_RESTORE_BACKUP)
+                .trigger(draft.getTrigger()).build();
+        WorkflowVersion foreign = WorkflowVersion.builder()
+                .organizationId("org-other").workflowDefinitionId(workflowId).version(2)
+                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
+                .trigger(draft.getTrigger()).build();
+        when(definitionRepository.findById(workflowId)).thenReturn(Optional.of(draft));
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-poll", workflowId, 2))
+                .thenReturn(Optional.of(backup), Optional.of(foreign));
+
+        assertThrows(ResourceNotFoundException.class, () -> pollExecutionService.executePoll(workflowId));
+        assertThrows(ResourceNotFoundException.class, () -> pollExecutionService.reprocessItems(workflowId,
+                PollReprocessRequest.builder().itemKeys(List.of("item")).build()));
+        verifyNoInteractions(httpExecutor, registrationService, executionService, pollMetrics);
     }
 
     private WorkflowDefinition buildDefinition(String id) {
