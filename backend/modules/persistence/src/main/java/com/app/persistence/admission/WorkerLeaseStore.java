@@ -221,7 +221,7 @@ public final class WorkerLeaseStore {
                                 lt("fixtureLegacyClaimSequence", Long.MAX_VALUE))));
     }
 
-    private static Bson readyConcurrencyGuard(String organizationId) {
+    static Bson readyConcurrencyGuard(String organizationId) {
         return and(guardIdentity(organizationId), scalar("state", BsonType.STRING), eq("state", "ACTIVE"),
                 scalar("revision", BsonType.INT64), gt("revision", 0L), lt("revision", Long.MAX_VALUE),
                 exists("stagedTransition", false), exists("pendingEntitlement", false),
@@ -231,7 +231,7 @@ public final class WorkerLeaseStore {
                 scalar("concurrencyInUse", BsonType.INT64), gte("concurrencyInUse", 0L));
     }
 
-    private Bson active(Lease lease, Date now) {
+    static Bson active(Lease lease, Date now) {
         return and(identity(lease.intent()), eq("status","RUNNING"), scalar("workerFence",BsonType.INT64),
                 eq("workerFence",lease.fence()), scalar("workerOwner",BsonType.STRING), eq("workerOwner",lease.owner()),
                 scalar("workerLeaseUntil",BsonType.DATE_TIME),eq("workerLeaseUntil",Date.from(lease.expiresAt())),
@@ -242,7 +242,7 @@ public final class WorkerLeaseStore {
                 eq("organizationId",intent.organizationId()),scalar("wakeGeneration",BsonType.INT64),
                 eq("wakeGeneration",intent.wakeGeneration()),scalar("status",BsonType.STRING));
     }
-    private static Bson scalar(String field, BsonType type) {
+    static Bson scalar(String field, BsonType type) {
         return and(type(field,type),not(type(field,BsonType.ARRAY)));
     }
     private MongoCollection<Document> collection(String name) { return db.getCollection(name); }
