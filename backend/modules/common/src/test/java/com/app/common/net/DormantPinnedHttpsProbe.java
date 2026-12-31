@@ -38,6 +38,7 @@ final class DormantPinnedHttpsProbe {
         if (deadline == null || deadline.isNegative() || deadline.isZero()
                 || deadline.compareTo(Duration.ofSeconds(30)) > 0 || cap < 1 || cap > 65536)
             throw denied();
+        long started = System.nanoTime();
         ConnectionPool pool = new ConnectionPool(0, 1, TimeUnit.SECONDS);
         OkHttpClient client = null;
         try {
@@ -51,6 +52,17 @@ final class DormantPinnedHttpsProbe {
             var builder = new OkHttpClient.Builder()
                     .connectionPool(pool)
                     .proxy(Proxy.NO_PROXY)
+                    .proxySelector(new ProxySelector() {
+                        @Override public List<Proxy> select(URI requested) {
+                            if (requested == null || !target.getHost().equalsIgnoreCase(requested.getHost()))
+                                throw new IllegalArgumentException("Proxy selection denied");
+                            return List.of(Proxy.NO_PROXY);
+                        }
+                        @Override public void connectFailed(URI u, SocketAddress a, IOException e) { }
+                    })
+                    // NO_PROXY on the HTTP client alone does not prevent JDK default Socket
+                    // from consulting the system SOCKS selector. Explicit unproxied plain socket.
+                    .socketFactory(new DirectOnlySocketFactory())
                     .protocols(List.of(Protocol.HTTP_1_1))
                     .followRedirects(false).followSslRedirects(false)
                     .retryOnConnectionFailure(false)
@@ -86,7 +98,7 @@ final class DormantPinnedHttpsProbe {
             client = builder.build();
             var call = client.newCall(new Request.Builder().url(url).get()
                     .header("Accept-Encoding", "identity").header("Connection", "close").build());
-            long sendBudget = Math.min(deadline.toNanos(), binding.remainingNanos());
+            long sendBudget = Math.min(deadline.toNanos() - (System.nanoTime() - started), binding.remainingNanos());
             if (sendBudget <= 0) throw denied();
             call.timeout().timeout(sendBudget, TimeUnit.NANOSECONDS);
             try (Response response = call.execute()) {
@@ -106,6 +118,16 @@ final class DormantPinnedHttpsProbe {
             pool.evictAll();
             if (client != null) client.dispatcher().executorService().shutdownNow();
         }
+    }
+
+    private static final class DirectOnlySocketFactory extends javax.net.SocketFactory {
+        @Override public Socket createSocket() { return new Socket(Proxy.NO_PROXY); }
+        // Only the client's already captured numeric InetSocketAddress may connect
+        // the unconnected socket above. Never resolve arguments through factory methods.
+        @Override public Socket createSocket(String h, int p) throws IOException { throw denied(); }
+        @Override public Socket createSocket(String h, int p, InetAddress a, int l) throws IOException { throw denied(); }
+        @Override public Socket createSocket(InetAddress a, int p) throws IOException { throw denied(); }
+        @Override public Socket createSocket(InetAddress a, int p, InetAddress l, int n) throws IOException { throw denied(); }
     }
 
     private static IOException denied() { return new IOException("Outbound probe denied"); }
