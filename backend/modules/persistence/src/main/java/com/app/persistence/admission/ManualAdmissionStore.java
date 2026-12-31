@@ -15,11 +15,13 @@ import org.bson.Document;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Date;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 import static com.mongodb.client.model.Filters.*;
@@ -43,10 +45,20 @@ public final class ManualAdmissionStore {
     private final AdmissionTransactionRunner runner;
     private final AdmissionHmac hmac;
     private final Authorization authorization;
+    private final SourceFenceBinding sourceFence;
+
+    private record SourceFenceBinding(ScopedSourceWriteFence fence,
+                                      MongoManualAdmissionAuthorization.VerifiedActor actor) {}
 
     public ManualAdmissionStore(MongoClient client, String database, Clock clock,
                                 AdmissionTransactionRunner.Limits limits,
                                 byte[] stableHmacKey, Authorization authorization) {
+        this(client, database, clock, limits, stableHmacKey, authorization, null);
+    }
+
+    private ManualAdmissionStore(MongoClient client, String database, Clock clock,
+                                 AdmissionTransactionRunner.Limits limits, byte[] stableHmacKey,
+                                 Authorization authorization, SourceFenceBinding sourceFence) {
         Objects.requireNonNull(client);
         this.db = client.getDatabase(database).withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY)
@@ -54,6 +66,27 @@ public final class ManualAdmissionStore {
         this.runner = new AdmissionTransactionRunner(client, clock, limits);
         this.hmac = new AdmissionHmac(stableHmacKey);
         this.authorization = Objects.requireNonNull(authorization);
+        this.sourceFence = sourceFence;
+    }
+
+    /**
+     * Explicit dormant source-fenced construction only. Trusted ingress must have verified
+     * actor/org, all real source writers and guard readiness before enabling this mode.
+     * Source adapter and fence share the store's client/database; no custom callback or
+     * implicit unguarded fallback. Existing constructor is a separate unfenced QA primitive.
+     * Readiness rows are rechecked inside every accepted/replayed transaction, not provisioned here.
+     */
+    static Optional<ManualAdmissionStore> openSourceFenced(MongoClient client, String database, Clock clock,
+            AdmissionTransactionRunner.Limits limits, byte[] stableHmacKey,
+            MongoManualAdmissionAuthorization.VerifiedActor actor, Duration queryTimeout) {
+        Objects.requireNonNull(actor);
+        return MongoManualAdmissionAuthorization.openVerified(client, database, actor, queryTimeout)
+                .map(authorization -> new ManualAdmissionStore(client, database, clock, limits, stableHmacKey,
+                        authorization, new SourceFenceBinding(new ScopedSourceWriteFence(client, database), actor)));
+    }
+
+    private void fenceAcceptedSource(ClientSession session) {
+        if (sourceFence != null) sourceFence.fence().fenceAdmission(session, sourceFence.actor());
     }
 
     /** Trusted ingress supplies verified actor/organization, never raw request claims. */
@@ -133,6 +166,8 @@ public final class ManualAdmissionStore {
                     || !authorization.canReadExisting(session, command, rootId, pin))
                 return outcome(Decision.DENIED);
             if (!fingerprint.equals(storedFingerprint)) return outcome(Decision.CONFLICT);
+            // Reauthorize historical replay, then serialize with source writers without charging again.
+            fenceAcceptedSource(session);
             return new Outcome(Decision.REPLAYED, rootId, pin.version());
         }
         Pin pin = authorization.resolveNew(session, command);
@@ -160,6 +195,10 @@ public final class ManualAdmissionStore {
         long monthlyCount = count(session, monthly);
         if (dailyCount >= policy.production().daily()) return outcome(Decision.DAILY_QUOTA);
         if (monthlyCount >= policy.production().monthly()) return outcome(Decision.MONTHLY_QUOTA);
+
+        // Every denial above is mutation-free. Accepted source and quota guards are
+        // part of the same transaction as usage, root, ledger, journal and outboxes.
+        fenceAcceptedSource(session);
 
         // Every authorized policy writer MUST update this same guard under CAS; no mixed writer enablement.
         if (collection(GUARDS).updateOne(session, and(eq("_id", org), eq("revision", revision),
