@@ -57,6 +57,16 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
         return readSnapshot(org,range,afterName,limit);
     }
 
+    /** QA-only discovery variant. Whole bounded page is denied if any tool is not a supported
+     * explicit empty-input EXECUTION_ID snapshot; no partial pagination or false schema. */
+    public CatalogSnapshot findEmptyInputPage(Principal principal, String afterName, int limit) {
+        if (!validPrincipal(principal,Scope.DISCOVER) || limit < 1 || limit > 101
+                || (afterName != null && !TOOL.matcher(afterName).matches())) throw invalid();
+        String org = principal.organizationId();
+        Bson range = afterName == null ? eq(ORG, org) : and(eq(ORG, org), gt(NAME, afterName));
+        return readSnapshot(org,range,afterName,limit,true);
+    }
+
     @Override public CatalogSnapshot findExact(Principal principal,String toolName) {
         if (!validPrincipal(principal,Scope.INVOKE) || toolName == null || !TOOL.matcher(toolName).matches())
             throw invalid();
@@ -83,6 +93,10 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
     }
 
     private CatalogSnapshot readSnapshot(String org,Bson filter,String afterName,int limit) {
+        return readSnapshot(org,filter,afterName,limit,false);
+    }
+
+    private CatalogSnapshot readSnapshot(String org,Bson filter,String afterName,int limit,boolean emptyContract) {
         try {
             // listIndexes is not supported in a transaction. Require verified indexes before and
             // after data reads; operational cutover must prohibit concurrent DDL while enabled.
@@ -91,7 +105,7 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
             try (ClientSession session = client.startSession(ClientSessionOptions.builder().causallyConsistent(false).build())) {
                 session.startTransaction(SNAPSHOT);
                 try {
-                    result = resolve(session, org, filter, afterName, limit);
+                    result = resolve(session, org, filter, afterName, limit,emptyContract);
                     session.commitTransaction();
                 } finally {
                     if (session.hasActiveTransaction()) session.abortTransaction();
@@ -139,7 +153,10 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
         }).count() == 1;
     }
 
-    private CatalogSnapshot resolve(ClientSession session, String org, Bson filter, String afterName, int limit) {
+    private CatalogSnapshot resolve(ClientSession session,String org,Bson filter,String afterName,int limit) {
+        return resolve(session,org,filter,afterName,limit,false);
+    }
+    private CatalogSnapshot resolve(ClientSession session, String org, Bson filter, String afterName, int limit,boolean emptyContract) {
         // A missing marker is not an empty authorized catalog. Only a future verified migration
         // transaction may write readiness, after checking exact canonical publication provenance.
         var markers = database.getCollection(READY).find(session, eq("_id", org))
@@ -190,10 +207,14 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
 
         List<Bson> points = byWorkflow.entrySet().stream()
                 .map(e -> and(eq(WORKFLOW, e.getKey()), eq("version", e.getValue().pin()))).toList();
+        Bson versionFilter=and(eq(ORG, org), or(points));
+        if (emptyContract) versionFilter=and(versionFilter,size("inputs",0),
+                eq("trigger.mcp.responseMode","EXECUTION_ID"),exists("trigger.mcp.inputSchema",false));
         List<Document> versions = database.getCollection(CollectionNames.WORKFLOW_VERSIONS)
-                .find(session, and(eq(ORG, org), or(points)))
+                .find(session, versionFilter)
                 .projection(fields(excludeId(), include(ORG, WORKFLOW, "version", "snapshotType",
-                        "trigger.type", "trigger.mcp.active", "trigger.mcp.toolName")))
+                        "trigger.type", "trigger.mcp.active", "trigger.mcp.toolName",
+                        "trigger.mcp.responseMode","trigger.mcp.responseTaskId")))
                 .collation(BINARY).hintString(VERSION_INDEX).limit(byWorkflow.size() + 1)
                 .maxTime(QUERY_MS, TimeUnit.MILLISECONDS).into(new ArrayList<>());
         Map<String, Document> versionsById = new HashMap<>();
@@ -207,6 +228,7 @@ public final class MongoMcpTenantCatalog implements CatalogLookup, ExactCatalogL
                     || !"PUBLISHED".equals(string(d, "snapshotType"))
                     || !"MCP".equals(string(trigger, "type"))
                     || !flag(mcp, "active") || !registration.name().equals(string(mcp, "toolName"))
+                    || (emptyContract && (!"EXECUTION_ID".equals(mcp.get("responseMode")) || mcp.get("responseTaskId")!=null))
                     || versionsById.putIfAbsent(workflow, d) != null) throw invalid();
         }
         if (versionsById.size() != byWorkflow.size()) throw invalid();

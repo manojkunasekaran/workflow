@@ -1,0 +1,86 @@
+name: QA ONLY scoped MCP stateless SDK servlet
+
+on:
+  push:
+    branches: [dot/qa-mcp-stateless-scope-dec31]
+    paths:
+      - '.github/workflows/qa-mcp-stateless-scope.yml'
+      - 'test-fixtures/mcp-grants/**'
+      - 'backend/modules/persistence/**'
+      - 'backend/modules/common/**'
+      - 'backend/services/api/**'
+
+permissions:
+  contents: read
+
+jobs:
+  java-driver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COMPOSE_PROJECT_NAME: wap-mcp-fence-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout verified fixture
+        uses: actions/checkout@v4
+        with:
+          ref: 8e7c422c659fa5a6b4a4dd4bcc6969079910af40
+          path: qa-mongo-fixture
+          persist-credentials: false
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Validate fixture and run original smoke
+        shell: bash
+        run: |
+          docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml config --quiet
+          timeout --kill-after=10s 240s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml run --rm qa-mongo-transaction-smoke
+      - name: Run ordinary common and persistence tests
+        run: |
+          cd backend
+          timeout --kill-after=10s 300s mvn -B -pl modules/persistence -am test
+      - name: Verify actual invocation preflight against isolated Mongo
+        shell: bash
+        run: |
+          address=$(docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml port qa-mongo-rs 27017)
+          if [[ ! "$address" =~ ^127\.0\.0\.1:([0-9]{1,5})$ ]]; then
+            echo "Expected one ephemeral loopback-only Mongo port"
+            exit 1
+          fi
+          export WAP_QA_ADMISSION_MONGO_PORT="${BASH_REMATCH[1]}"
+          cd backend
+          timeout --kill-after=10s 600s mvn -B -pl services/api -am -Dtest=QaScopedMcpTransportMongoIT,McpServerContainmentTest,MongoMcpCredentialStoreIT,MongoMcpGrantLookupIT,MongoMcpTenantCatalogIT,MongoMcpInvocationIT,MongoMcpInvocationFenceIT,MongoManualAdmissionAuthorizationIT,AdmissionTransactionRunnerMongoIT,ManualAdmissionStoreMongoIT -Dsurefire.failIfNoSpecifiedTests=false -Dwap.qa.mongodb.required=true test
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+          for suite,count in (("com.app.persistence.mcp.QaScopedMcpTransportMongoIT",1),("com.app.api.config.McpServerContainmentTest",3)):
+              api=ET.parse("services/api/target/surefire-reports/TEST-"+suite+".xml").getroot()
+              assert int(api.attrib["tests"])==count and all(api.attrib[k]=="0" for k in ('failures','errors','skipped')),suite
+              print('Verified actual SDK/containment:',suite)
+          base=pathlib.Path("modules/persistence/target/surefire-reports")
+          for suite in ("MongoMcpCredentialStoreIT","MongoMcpGrantLookupIT","MongoMcpTenantCatalogIT","MongoMcpInvocationIT","MongoMcpInvocationFenceIT"):
+              root=ET.parse(base / ("TEST-com.app.persistence.mcp." + suite + ".xml")).getroot()
+              assert root.attrib["tests"] == ("3" if suite == "MongoMcpInvocationFenceIT" else "1"), suite
+              assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped")), suite
+              print("Verified actual Mongo integration suite:",suite)
+          for suite in ("MongoManualAdmissionAuthorizationIT","AdmissionTransactionRunnerMongoIT","ManualAdmissionStoreMongoIT"):
+              manual=ET.parse(base / ("TEST-com.app.persistence.admission."+suite+".xml")).getroot()
+              assert manual.attrib["tests"] == "1", suite
+              assert all(manual.attrib[k] == "0" for k in ("failures","errors","skipped")), suite
+              print("Verified actual admission regression:",suite)
+          root=ET.parse("modules/common/target/surefire-reports/TEST-com.app.common.model.mcp.McpTenantInvocationTest.xml").getroot()
+          assert root.attrib["tests"] == "6"
+          assert all(root.attrib[k] == "0" for k in ("failures","errors","skipped"))
+          print("Verified six exact invocation contract unit tests")
+          PY
+      - name: Bounded synthetic fixture logs on failure
+        if: failure()
+        run: timeout --kill-after=5s 30s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml logs --no-color --tail 100
+      - name: Remove only this job's fixture and volume
+        if: always()
+        run: timeout --kill-after=10s 60s docker compose -p "$COMPOSE_PROJECT_NAME" -f qa-mongo-fixture/docker-compose-qa-replica-set.yml -f test-fixtures/mcp-grants/loopback.yml down --volumes --remove-orphans
