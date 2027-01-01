@@ -407,7 +407,7 @@ class ManualAdmissionCutoverContractTest {
         testRegistration.setActive(true);
         when(authSessions.readSessionTokenFromCookie(request)).thenReturn(Optional.of("fixture"));
         when(authSessions.requireValidSession("fixture")).thenReturn(session);
-        when(users.requireUser(userId)).thenReturn(user);
+        when(users.requireUser(session)).thenReturn(user);
         when(organizationRepository.existsById("org")).thenReturn(true);
         when(memberships.findByUserIdAndOrganizationId(userId, "org")).thenReturn(Optional.of(membership));
         when(formRegistrations.findByEnvironmentAndSlugAndActiveTrue(FormEnvironment.TEST, "slug-test"))

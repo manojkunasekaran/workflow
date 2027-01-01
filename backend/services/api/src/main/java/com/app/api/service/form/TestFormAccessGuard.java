@@ -53,7 +53,7 @@ public class TestFormAccessGuard {
         if (session.getUserId() == null) {
             throw new UnauthorizedException("Sign in required.");
         }
-        UserAccount user = users.requireUser(session.getUserId());
+        UserAccount user = users.requireUser(session);
         if (!session.getUserId().equals(user.getId())) {
             throw new UnauthorizedException("Sign in required.");
         }

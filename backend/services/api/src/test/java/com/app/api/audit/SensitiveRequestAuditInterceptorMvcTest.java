@@ -63,7 +63,7 @@ class SensitiveRequestAuditInterceptorMvcTest {
         user.setId(ACTOR);
         when(sessions.readSessionTokenFromCookie(any())).thenReturn(Optional.of("fixture-cookie-token"));
         when(sessions.requireValidSession("fixture-cookie-token")).thenReturn(session);
-        when(users.requireUser(ACTOR)).thenReturn(user);
+        when(users.requireUser(session)).thenReturn(user);
         when(organizations.existsById(ORG)).thenReturn(true);
         when(writer.record(any(), any(), anyString(), anyString())).thenReturn(Result.COMMITTED);
         when(executions.getAllExecutions(any())).thenReturn(new PageImpl<>(List.of(), PageRequest.of(0, 20), 0));

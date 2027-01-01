@@ -3,6 +3,15 @@ package com.app.api.service;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.HumanTaskResponse;
+import com.app.api.config.AuthProperties;
+import com.app.api.service.auth.UserAuthService;
+import com.app.api.service.auth.OrganizationMembershipService;
+import com.app.common.auth.AuthenticationProtocol;
+import com.app.common.auth.AuthMode;
+import com.app.common.auth.SignInMethod;
+import com.app.common.entity.UserAccount;
+import com.app.persistence.repository.OrganizationRepository;
+import com.app.persistence.repository.UserAccountRepository;
 import com.app.api.dto.HumanTaskResponseReceipt;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.constant.TaskExecutionStatus;
@@ -42,7 +51,13 @@ class HumanTaskResponseServiceTest {
     private final WorkflowTaskExecutionRepository tasks = mock(WorkflowTaskExecutionRepository.class);
     private final AuthSessionRepository sessions = mock(AuthSessionRepository.class);
     private final OrganizationMembershipRepository members = mock(OrganizationMembershipRepository.class);
-    private final HumanTaskResponseService service = new HumanTaskResponseService(tasks, sessions, members);
+    private static final String EPOCH = "00000000-0000-0000-0000-000000000001";
+    private final UserAccountRepository accounts = mock(UserAccountRepository.class);
+    private final UserAccount account = new UserAccount();
+    private final AuthProperties auth = new AuthProperties();
+    private final UserAuthService users = new UserAuthService(accounts, mock(OrganizationRepository.class),
+            mock(OrganizationMembershipService.class), auth, mock(WorkflowSourceWriteGuard.class), sessions);
+    private final HumanTaskResponseService service = new HumanTaskResponseService(tasks, sessions, users, members);
     private final WorkflowExecution run = new WorkflowExecution();
     private final WorkflowTaskExecution task = new WorkflowTaskExecution();
     private final AuthSession session = new AuthSession();
@@ -55,6 +70,15 @@ class HumanTaskResponseServiceTest {
         session.setUserId(actor);
         session.setActiveOrganizationId(org);
         session.setExpiresAt(Instant.now().plusSeconds(60));
+        auth.getOauth().setClientId("synthetic-client");
+        auth.getOauth().setClientSecret("synthetic-secret");
+        account.setId(actor);
+        account.setSignInMethod(SignInMethod.OAUTH);
+        account.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        account.setAuthenticationGrantEpoch(EPOCH);
+        session.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        session.setAuthenticationGrantEpoch(EPOCH);
+        when(accounts.findById(actor)).thenReturn(Optional.of(account));
         when(sessions.findById(digest)).thenReturn(Optional.of(session));
         var membership = new OrganizationMembership();
         membership.setUserId(actor);
@@ -102,6 +126,33 @@ class HumanTaskResponseServiceTest {
         when(members.findByUserIdAndOrganizationId(actor, org)).thenReturn(Optional.empty());
         assertThrows(AccessDeniedException.class, () -> service.requireActor(org));
         verifyNoInteractions(tasks);
+    }
+
+    @Test void legacyAndReplacedGrantCannotReachMembershipOrTasks() {
+        session.setAuthenticationProtocol(null);
+        assertThrows(UnauthorizedException.class, () -> service.requireActor(org));
+        session.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        session.setAuthenticationGrantEpoch("00000000-0000-0000-0000-000000000002");
+        assertThrows(UnauthorizedException.class, () -> service.requireActor(org));
+        session.setAuthenticationGrantEpoch(EPOCH);
+        account.setAuthenticationProtocol(null);
+        assertThrows(UnauthorizedException.class, () -> service.requireActor(org));
+        account.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        account.setAuthenticationGrantEpoch("00000000-0000-0000-0000-000000000002");
+        assertThrows(UnauthorizedException.class, () -> service.requireActor(org));
+        verifyNoInteractions(members, tasks);
+    }
+
+    @Test void explicitDemoGrantCannotBeUsedInOauthMode() {
+        account.setSignInMethod(SignInMethod.DEMO);
+        account.setAuthenticationProtocol(AuthenticationProtocol.DEMO_V1);
+        account.setAuthenticationGrantEpoch(null);
+        session.setAuthenticationProtocol(AuthenticationProtocol.DEMO_V1);
+        session.setAuthenticationGrantEpoch(null);
+        assertThrows(UnauthorizedException.class, () -> service.requireActor(org));
+        verifyNoInteractions(members, tasks);
+        auth.setMode(AuthMode.DEMO);
+        assertNotNull(service.requireActor(org));
     }
 
     @Test void foreignTaskAndDifferentAssignedMemberAreDeniedWithoutSave() {

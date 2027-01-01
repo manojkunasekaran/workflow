@@ -145,7 +145,7 @@ class PublicFormTestAccessMvcTest {
         membership.setRole(OrganizationRole.MEMBER);
         when(sessions.readSessionTokenFromCookie(any(HttpServletRequest.class))).thenReturn(Optional.of("synthetic"));
         when(sessions.requireValidSession("synthetic")).thenReturn(session);
-        when(users.requireUser(userId)).thenReturn(account);
+        when(users.requireUser(session)).thenReturn(account);
         when(organizations.existsById("org-1")).thenReturn(true);
         when(memberships.findByUserIdAndOrganizationId(userId, "org-1")).thenReturn(Optional.of(membership));
     }

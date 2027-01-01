@@ -224,7 +224,9 @@ public class InMemoryMongoRepositoryFactory {
                             || !Objects.equals(session.getActiveOrganizationId(), args[2])
                             || session.getExpiresAt() == null
                             || !session.getExpiresAt().isAfter((Instant) args[3])
-                            || Objects.equals(session.getActiveOrganizationId(), args[4])) return 0L;
+                            || Objects.equals(session.getActiveOrganizationId(), args[4])
+                            || !Objects.equals(session.getAuthenticationProtocol(), args[5])
+                            || !Objects.equals(session.getAuthenticationGrantEpoch(), args[6])) return 0L;
                     AuthSession updated = (AuthSession) deepCopy(session);
                     updated.setActiveOrganizationId((String) args[4]);
                     store.put(args[0], updated);

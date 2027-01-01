@@ -7,6 +7,7 @@ import com.app.api.dto.AuthMeResponse;
 import com.app.api.service.auth.*;
 import com.app.common.auth.AuthMode;
 import com.app.common.auth.SignInMethod;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.entity.AuthSession;
 import com.app.common.entity.UserAccount;
 import com.app.persistence.repository.*;
@@ -137,6 +138,8 @@ class AuthModeControllerContractTest {
         UserAccount admin = new UserAccount();
         admin.setId(new ObjectId());
         admin.setSignInMethod(SignInMethod.OAUTH);
+        admin.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        admin.setAuthenticationGrantEpoch("00000000-0000-0000-0000-000000000001");
         admin.setProviderUserId("verified-sub");
         admin.setEmail("admin@example.com");
         admin.setOauthEmailVerified(true);
@@ -145,6 +148,8 @@ class AuthModeControllerContractTest {
         AuthSession session = new AuthSession();
         session.setId("synthetic-oauth-session");
         session.setUserId(admin.getId());
+        session.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        session.setAuthenticationGrantEpoch(admin.getAuthenticationGrantEpoch());
         when(accounts.findById(admin.getId())).thenReturn(Optional.of(admin));
         when(sessions.readSessionTokenFromCookie(any())).thenReturn(Optional.of("synthetic-oauth-token"));
         when(sessions.requireValidSession("synthetic-oauth-token")).thenReturn(session);
@@ -160,6 +165,11 @@ class AuthModeControllerContractTest {
         filter.doFilter(request, response, chain);
         verify(chain).doFilter(request, response);
         assertEquals(200, response.getStatus());
+
+        // A server grant mismatch rejects a still-present cookie immediately.
+        session.setAuthenticationGrantEpoch("00000000-0000-0000-0000-000000000002");
+        mvc(users).perform(get("/auth/me").accept(MediaType.APPLICATION_JSON)).andExpect(status().isUnauthorized());
+        session.setAuthenticationGrantEpoch(admin.getAuthenticationGrantEpoch());
 
         // The same existing session loses platform authority as soon as the configured identity is removed.
         properties.setPlatformAdminIdentities(java.util.List.of());

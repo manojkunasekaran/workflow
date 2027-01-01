@@ -6,6 +6,7 @@ import com.app.api.service.auth.UserAuthService;
 import com.app.api.service.auth.OrganizationMembershipService;
 import com.app.common.auth.AuthMode;
 import com.app.common.auth.SignInMethod;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.entity.UserAccount;
 import com.app.common.exception.AccessDeniedException;
 import com.app.persistence.repository.UserAccountRepository;
@@ -64,6 +65,7 @@ import static org.mockito.Mockito.when;
 class ConnectorOAuthCallbackSessionBindingTest {
 
     private static final String STATE_ID = "state-1";
+    private static final String EPOCH = "00000000-0000-0000-0000-000000000001";
     private static final String SYSTEM_TOKEN_URL = "https://93.184.216.34/token";
     private static final String ORG_TOKEN_URL = "https://198.51.100.7/attacker-token";
 
@@ -289,6 +291,9 @@ class ConnectorOAuthCallbackSessionBindingTest {
         UserAccount account = new UserAccount();
         account.setId(initiator);
         account.setSignInMethod(signInMethod);
+        account.setAuthenticationProtocol(signInMethod == SignInMethod.OAUTH
+                ? AuthenticationProtocol.OIDC_ID_TOKEN_V1 : AuthenticationProtocol.DEMO_V1);
+        account.setAuthenticationGrantEpoch(signInMethod == SignInMethod.OAUTH ? EPOCH : null);
         return account;
     }
 
@@ -332,12 +337,15 @@ class ConnectorOAuthCallbackSessionBindingTest {
         return state;
     }
 
-    private static AuthSession session(ObjectId userId) {
+    private AuthSession session(ObjectId userId) {
         AuthSession session = new AuthSession();
         session.setId("hash");
         session.setUserId(userId);
         session.setActiveOrganizationId("org-1");
         session.setExpiresAt(Instant.now().plusSeconds(600));
+        boolean oauth = authProperties.getMode() == AuthMode.OAUTH;
+        session.setAuthenticationProtocol(oauth ? AuthenticationProtocol.OIDC_ID_TOKEN_V1 : AuthenticationProtocol.DEMO_V1);
+        session.setAuthenticationGrantEpoch(oauth ? EPOCH : null);
         return session;
     }
 }

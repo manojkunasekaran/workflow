@@ -60,8 +60,10 @@ class SourceAuthorityPreparationMongoIT {
                 members.createIndex(new Document("userId",1).append("organizationId",1),
                         new IndexOptions().name(SourceAuthorityPreparation.MEMBER_INDEX).unique(true));
                 sessions.insertOne(new Document("_id",hash).append("userId",actor)
-                        .append("activeOrganizationId",org).append("expiresAt",Date.from(now.plusSeconds(3600))));
-                accounts.insertOne(new Document("_id",actor).append("signInMethod","OAUTH").append("platformAdmin",false));
+                        .append("activeOrganizationId",org).append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("expiresAt",Date.from(now.plusSeconds(3600))));
+                accounts.insertOne(new Document("_id",actor).append("signInMethod","OAUTH").append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("platformAdmin",false));
                 organizations.insertOne(new Document("_id",new ObjectId(org)));
                 members.insertOne(new Document("_id",membership).append("userId",actor)
                         .append("organizationId",org).append("role","MEMBER"));
@@ -81,6 +83,20 @@ class SourceAuthorityPreparationMongoIT {
                 assertEquals(0,guards.countDocuments());
                 guards.insertOne(new Document("_id",SourceAuthorityPreparation.PREPARATION_MARKER)
                         .append("state","PREPARATION_SCHEMA").append("protocol",1));
+                // Old or mismatched credentials never become source authority just because
+                // the actor, membership, tenant and session expiration otherwise match.
+                sessions.updateOne(eq("_id",hash), new Document("$unset", new Document("authenticationProtocol", "")));
+                try(ClientSession s=begin(client)) {
+                    assertFalse(preparation.hasCurrentOrganizationAdmin(s,bound,now));
+                    s.abortTransaction();
+                }
+                sessions.updateOne(eq("_id",hash), set("authenticationProtocol", "OIDC_ID_TOKEN_V1"));
+                accounts.updateOne(eq("_id",actor), set("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000002"));
+                try(ClientSession s=begin(client)) {
+                    assertFalse(preparation.hasCurrentOrganizationAdmin(s,bound,now));
+                    s.abortTransaction();
+                }
+                accounts.updateOne(eq("_id",actor), set("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001"));
                 try(ClientSession s=begin(client)) {
                     assertTrue(preparation.hasCurrentOrganizationAdmin(s,bound,now));
                     assertFalse(preparation.hasCurrentOrganizationAdmin(s,bound,now.plusSeconds(3600)));

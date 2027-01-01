@@ -1,6 +1,8 @@
 package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
+import com.app.common.auth.AuthenticationProtocol;
+import com.app.common.auth.SignInMethod;
 import com.mongodb.ClientSessionOptions;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
@@ -27,6 +29,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 import static com.mongodb.client.model.Filters.eq;
+import static com.mongodb.client.model.Filters.or;
 import static com.mongodb.client.model.Projections.include;
 
 /**
@@ -86,13 +89,29 @@ public final class CanonicalRequestAuditStore {
                     Instant now = clock.instant();
                     var observedSession = db.getCollection(CollectionNames.AUTH_SESSIONS)
                             .find(session, eq("_id", sessionDigest))
-                            .projection(include("_id", "userId", "activeOrganizationId", "expiresAt"))
+                            .projection(include("_id", "userId", "activeOrganizationId", "expiresAt",
+                                    "authenticationProtocol", "authenticationGrantEpoch"))
                             .hintString("_id_").limit(1).maxTime(5, TimeUnit.SECONDS).first();
                     if (observedSession == null || !sessionDigest.equals(observedSession.get("_id"))
                             || !actor.equals(observedSession.get("userId"))
                             || !organization.equals(observedSession.get("activeOrganizationId"))
+                            || !AuthenticationProtocol.OIDC_ID_TOKEN_V1.name().equals(observedSession.get("authenticationProtocol"))
+                            || !(observedSession.get("authenticationGrantEpoch") instanceof String grantEpoch)
+                            || !AuthenticationProtocol.validOidcGrantEpoch(grantEpoch)
                             || !(observedSession.get("expiresAt") instanceof Date expires)
                             || !expires.toInstant().isAfter(now)) {
+                        session.abortTransaction();
+                        return Result.DENIED;
+                    }
+
+                    var accounts = db.getCollection(CollectionNames.USER_ACCOUNTS)
+                            .find(session, or(eq("_id", actor), eq("_id", actor.toHexString())))
+                            .projection(include("_id", "signInMethod", "authenticationProtocol", "authenticationGrantEpoch"))
+                            .hintString("_id_").limit(2).maxTime(5, TimeUnit.SECONDS).into(new ArrayList<>());
+                    if (accounts.size() != 1 || !actor.equals(accounts.getFirst().get("_id"))
+                            || !SignInMethod.OAUTH.name().equals(accounts.getFirst().get("signInMethod"))
+                            || !AuthenticationProtocol.OIDC_ID_TOKEN_V1.name().equals(accounts.getFirst().get("authenticationProtocol"))
+                            || !grantEpoch.equals(accounts.getFirst().get("authenticationGrantEpoch"))) {
                         session.abortTransaction();
                         return Result.DENIED;
                     }

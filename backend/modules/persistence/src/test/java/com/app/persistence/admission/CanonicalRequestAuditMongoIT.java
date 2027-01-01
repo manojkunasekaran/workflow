@@ -66,11 +66,17 @@ class CanonicalRequestAuditMongoIT {
                     Clock.fixed(now, ZoneOffset.UTC), monotonic::get);
             try {
                 db.createCollection(CollectionNames.AUTH_SESSIONS);
+                db.createCollection(CollectionNames.USER_ACCOUNTS);
                 db.createCollection(JOURNAL);
                 db.createCollection(DELIVERY);
                 db.getCollection(CollectionNames.AUTH_SESSIONS).insertOne(new Document("_id", digest)
                         .append("userId", actor).append("activeOrganizationId", org)
+                        .append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001")
                         .append("expiresAt", Date.from(now.plusSeconds(60))));
+                db.getCollection(CollectionNames.USER_ACCOUNTS).insertOne(new Document("_id", actor)
+                        .append("signInMethod", "OAUTH").append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001"));
                 assertEquals(UNAVAILABLE, store.record(EXECUTION_DETAIL, actor, org, digest));
                 assertEquals(0L, db.getCollection(JOURNAL).countDocuments());
                 assertEquals(1, indexScans.get());
@@ -91,6 +97,16 @@ class CanonicalRequestAuditMongoIT {
                 assertEquals(0L, db.getCollection(JOURNAL).countDocuments());
                 assertEquals(0L, db.getCollection(DELIVERY).countDocuments());
 
+                db.getCollection(CollectionNames.AUTH_SESSIONS).updateOne(eq("_id", digest),
+                        new Document("$unset", new Document("authenticationProtocol", "")));
+                assertEquals(DENIED, store.record(EXECUTION_DETAIL, actor, org, digest));
+                db.getCollection(CollectionNames.AUTH_SESSIONS).updateOne(eq("_id", digest),
+                        new Document("$set", new Document("authenticationProtocol", "OIDC_ID_TOKEN_V1")));
+                db.getCollection(CollectionNames.USER_ACCOUNTS).updateOne(eq("_id", actor),
+                        new Document("$set", new Document("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000002")));
+                assertEquals(DENIED, store.record(EXECUTION_DETAIL, actor, org, digest));
+                db.getCollection(CollectionNames.USER_ACCOUNTS).updateOne(eq("_id", actor),
+                        new Document("$set", new Document("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001")));
                 assertEquals(COMMITTED, store.record(EXECUTION_DETAIL, actor, org, digest));
                 assertEquals(3, indexScans.get(), "one listIndexes for each collection per successful refresh");
                 var journal = db.getCollection(JOURNAL).find().first();

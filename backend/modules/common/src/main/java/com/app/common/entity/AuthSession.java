@@ -7,6 +7,7 @@ import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import com.app.common.constant.CollectionNames;
+import com.app.common.auth.AuthenticationProtocol;
 
 import java.time.Instant;
 
@@ -23,6 +24,13 @@ public class AuthSession {
 
     private ObjectId userId;
     private String activeOrganizationId;
+    /** Protocol and grant epoch stamped only by successful sign-in; legacy rows are not migrated in place. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    private AuthenticationProtocol authenticationProtocol;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    private String authenticationGrantEpoch;
 
     /** Expiry instant. A TTL index on this field may be added in the future (intentionally not indexed today). */
     private Instant expiresAt;

@@ -104,7 +104,7 @@ public class AuthController {
                 .readSessionTokenFromCookie(request)
                 .orElseThrow(() -> new com.app.common.exception.UnauthorizedException("Not signed in."));
         AuthSession session = authSessionService.requireValidSession(token);
-        UserAccount user = userAuthService.requireUser(session.getUserId());
+        UserAccount user = userAuthService.requireUser(session);
         AuthContext.set(user.getId(), session.getId(), user.isPlatformAdmin());
         try {
             return userAuthService.buildMeResponse(user, session);
@@ -131,10 +131,13 @@ public class AuthController {
                 .readSessionTokenFromCookie(request)
                 .orElseThrow(() -> new com.app.common.exception.UnauthorizedException("Not signed in."));
         AuthSession session = authSessionService.requireValidSession(token);
-        UserAccount user = userAuthService.requireUser(session.getUserId());
+        UserAccount user = userAuthService.requireUser(session);
         session = authSessionService.switchActiveOrganization(
                 session, user, body.getOrganizationId().trim(), user.isPlatformAdmin());
         // Switching a tenant does not renew the cookie or extend the server-side expiry.
+        // A concurrent grant rotation after the initial read must not be returned
+        // as a successful switch response merely because the old session row survived.
+        user = userAuthService.requireUser(session);
         return userAuthService.buildMeResponse(user, session);
     }
 

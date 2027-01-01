@@ -84,10 +84,12 @@ class FormShareMongoIT {
                 db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(TestFormShareStore.preparationMarker());
                 for (var context : List.of(issuer, orgAdmin, foreign)) {
                     db.getCollection(CollectionNames.AUTH_SESSIONS).insertOne(new Document("_id", context.sessionHash())
-                            .append("userId", context.actor()).append("activeOrganizationId", context.organization())
+                            .append("userId", context.actor()).append("activeOrganizationId", context.organization()).append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001")
                             .append("expiresAt", Date.from(now.plusSeconds(3600))));
                     db.getCollection(CollectionNames.USER_ACCOUNTS).insertOne(new Document("_id", context.actor())
-                            .append("signInMethod", "OAUTH").append("platformAdmin", false));
+                            .append("signInMethod", "OAUTH").append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("platformAdmin", false));
                     memberships.insertOne(new Document("_id", new ObjectId()).append("userId", context.actor())
                             .append("organizationId", context.organization())
                             .append("role", context.equals(orgAdmin) ? "ORGANIZATION_ADMIN" : "MEMBER"));

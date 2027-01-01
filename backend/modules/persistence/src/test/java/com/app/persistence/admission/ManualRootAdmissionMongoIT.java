@@ -82,10 +82,12 @@ class ManualRootAdmissionMongoIT {
                         new IndexOptions().name(DISPATCH_INDEX).unique(true));
                 db.getCollection(SCHEMA).insertOne(preparationMarker());
                 var sessions=db.getCollection(CollectionNames.AUTH_SESSIONS);
-                sessions.insertOne(new Document("_id",hash).append("userId",actor).append("activeOrganizationId",org)
+                sessions.insertOne(new Document("_id",hash).append("userId",actor).append("activeOrganizationId",org).append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001")
                         .append("expiresAt",Date.from(now.plusSeconds(3600))));
                 db.getCollection(CollectionNames.USER_ACCOUNTS).insertOne(new Document("_id",actor)
-                        .append("signInMethod","OAUTH").append("platformAdmin",false));
+                        .append("signInMethod","OAUTH").append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("platformAdmin",false));
                 db.getCollection(CollectionNames.ORGANIZATIONS).insertOne(new Document("_id",orgId));
                 memberships.insertOne(new Document("_id",memberId).append("userId",actor)
                         .append("organizationId",org).append("role","MEMBER"));

@@ -1,6 +1,7 @@
 package com.app.persistence.repository;
 
 import com.app.common.entity.AuthSession;
+import com.app.common.auth.AuthenticationProtocol;
 import org.bson.types.ObjectId;
 import org.springframework.data.mongodb.repository.MongoRepository;
 import org.springframework.stereotype.Repository;
@@ -16,8 +17,8 @@ public interface AuthSessionRepository extends MongoRepository<AuthSession, Stri
     long deleteByUserId(ObjectId userId);
 
     /** Never upsert or replace a session; compare its current tenant, owner and live expiry. */
-    @Query("{ '_id': ?0, 'userId': ?1, 'activeOrganizationId': ?2, 'expiresAt': { '$gt': ?3 } }")
+    @Query("{ '_id': ?0, 'userId': ?1, 'activeOrganizationId': ?2, 'expiresAt': { '$gt': ?3 }, 'authenticationProtocol': ?5, 'authenticationGrantEpoch': ?6 }")
     @Update("{ '$set': { 'activeOrganizationId': ?4 } }")
     long switchLiveOrganization(String sessionId, ObjectId userId, String expectedOrganizationId,
-                                Instant now, String organizationId);
+                                Instant now, String organizationId, AuthenticationProtocol protocol, String grantEpoch);
 }

@@ -91,7 +91,7 @@ public class SessionOrganizationContextFilter extends OncePerRequestFilter {
             UserAccount user;
             try {
                 session = authSessionService.requireValidSession(sessionToken);
-                user = userAuthService.requireUser(session.getUserId());
+                user = userAuthService.requireUser(session);
             } catch (UnauthorizedException ex) {
                 writeError(response, HttpServletResponse.SC_UNAUTHORIZED, ex.getMessage());
                 return;

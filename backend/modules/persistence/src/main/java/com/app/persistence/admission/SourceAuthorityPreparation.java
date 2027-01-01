@@ -2,6 +2,7 @@ package com.app.persistence.admission;
 
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.constant.CollectionNames;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
@@ -89,21 +90,27 @@ final class SourceAuthorityPreparation {
         var authSession = db.getCollection(CollectionNames.AUTH_SESSIONS).find(session,
                         and(eq("_id",context.sessionHash()),eq("userId",context.actor()),
                                 eq("activeOrganizationId",context.organization())))
-                .projection(include("_id","userId","activeOrganizationId","expiresAt"))
+                .projection(include("_id","userId","activeOrganizationId","expiresAt",
+                        "authenticationProtocol","authenticationGrantEpoch"))
                 .collation(BINARY).hintString("_id_").maxTime(5,TimeUnit.SECONDS).first();
         if (authSession == null || !context.sessionHash().equals(authSession.get("_id"))
                 || !context.actor().equals(authSession.get("userId"))
                 || !context.organization().equals(authSession.get("activeOrganizationId"))
+                || !AuthenticationProtocol.OIDC_ID_TOKEN_V1.name().equals(authSession.get("authenticationProtocol"))
+                || !(authSession.get("authenticationGrantEpoch") instanceof String grantEpoch)
+                || !AuthenticationProtocol.validOidcGrantEpoch(grantEpoch)
                 || !(authSession.get("expiresAt") instanceof Date expiry)
                 || !expiry.toInstant().isAfter(now)) return false;
 
         var accounts = db.getCollection(CollectionNames.USER_ACCOUNTS).find(session,
                         or(eq("_id",context.actor()),eq("_id",context.actor().toHexString())))
-                .projection(include("_id","signInMethod","platformAdmin"))
+                .projection(include("_id","signInMethod","platformAdmin","authenticationProtocol","authenticationGrantEpoch"))
                 .collation(BINARY).hintString("_id_").limit(2).maxTime(5,TimeUnit.SECONDS)
                 .into(new ArrayList<>());
         if (accounts.size()!=1 || !context.actor().equals(accounts.getFirst().get("_id"))
                 || !SignInMethod.OAUTH.name().equals(accounts.getFirst().get("signInMethod"))
+                || !AuthenticationProtocol.OIDC_ID_TOKEN_V1.name().equals(accounts.getFirst().get("authenticationProtocol"))
+                || !grantEpoch.equals(accounts.getFirst().get("authenticationGrantEpoch"))
                 || !Boolean.FALSE.equals(accounts.getFirst().get("platformAdmin"))) return false;
 
         String organization = context.organization();

@@ -1,6 +1,14 @@
 package com.app.api.service;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.AuthProperties;
+import com.app.api.service.auth.UserAuthService;
+import com.app.api.service.auth.OrganizationMembershipService;
+import com.app.common.auth.AuthenticationProtocol;
+import com.app.common.auth.SignInMethod;
+import com.app.common.entity.UserAccount;
+import com.app.persistence.repository.OrganizationRepository;
+import com.app.persistence.repository.UserAccountRepository;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.HumanTaskResponse;
@@ -55,6 +63,8 @@ class WorkflowContinuationOwnershipTest {
     @Mock private OrganizationAccess organizationAccess;
     @Mock private AuthSessionRepository sessions;
     @Mock private OrganizationMembershipRepository memberships;
+    @Mock private UserAccountRepository accounts;
+    private static final String EPOCH = "00000000-0000-0000-0000-000000000001";
 
     private final ObjectId actor = new ObjectId();
     private static final String SESSION = "a".repeat(64);
@@ -63,9 +73,14 @@ class WorkflowContinuationOwnershipTest {
 
     @BeforeEach
     void setUp() {
-        // Use the real response service: invalid requests must not reach its writes.
+        // Use the real response service and central current-grant validator.
+        var auth = new AuthProperties();
+        auth.getOauth().setClientId("synthetic-client");
+        auth.getOauth().setClientSecret("synthetic-secret");
+        var users = new UserAuthService(accounts, mock(OrganizationRepository.class),
+                mock(OrganizationMembershipService.class), auth, mock(WorkflowSourceWriteGuard.class), sessions);
         service = new WorkflowExecutionService(roots, definitions, tasks, versions,
-                dispatcher, waiter, new HumanTaskResponseService(tasks, sessions, memberships),
+                dispatcher, waiter, new HumanTaskResponseService(tasks, sessions, users, memberships),
                 new WorkflowApiProperties(), organizationAccess);
     }
 
@@ -84,6 +99,14 @@ class WorkflowContinuationOwnershipTest {
         session.setUserId(actor);
         session.setActiveOrganizationId("org");
         session.setExpiresAt(Instant.now().plusSeconds(120));
+        session.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        session.setAuthenticationGrantEpoch(EPOCH);
+        var user = new UserAccount();
+        user.setId(actor);
+        user.setSignInMethod(SignInMethod.OAUTH);
+        user.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        user.setAuthenticationGrantEpoch(EPOCH);
+        when(accounts.findById(actor)).thenReturn(Optional.of(user));
         when(sessions.findById(SESSION)).thenReturn(Optional.of(session));
         var member = new OrganizationMembership();
         member.setUserId(actor);

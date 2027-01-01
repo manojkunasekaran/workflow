@@ -59,7 +59,8 @@ class AiReviewMetadataPreflightMongoIT {
                 String org=new ObjectId().toHexString(), sessionHash="a".repeat(64);
                 Instant now=Instant.parse("2026-12-31T06:00:00Z");
                 Document sessionRow=new Document("_id",sessionHash).append("userId",owner)
-                        .append("activeOrganizationId",org).append("expiresAt",Date.from(now.plusSeconds(300)));
+                        .append("activeOrganizationId",org).append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("expiresAt",Date.from(now.plusSeconds(300)));
                 Document workflowRow=new Document("_id",workflow).append("organizationId",org)
                         .append("status","DRAFT").append("draftVersion",7)
                         .append("tasks",List.of(new Document("privateSyntheticGraph","not projected")));
@@ -68,7 +69,8 @@ class AiReviewMetadataPreflightMongoIT {
                         .append("connectorId","azure_openai").append("connectionStatus","ACTIVE")
                         .append("credentials",new Document("synthetic","not projected"));
                 sessions.insertOne(sessionRow);
-                accounts.insertOne(new Document("_id",owner).append("signInMethod","OAUTH").append("platformAdmin",false));
+                accounts.insertOne(new Document("_id",owner).append("signInMethod","OAUTH").append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("platformAdmin",false));
                 organizations.insertOne(new Document("_id",new ObjectId(org)));
                 members.insertOne(new Document("_id",member).append("userId",owner).append("organizationId",org)
                         .append("role","ORGANIZATION_ADMIN"));

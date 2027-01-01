@@ -8,6 +8,7 @@ import org.springframework.data.annotation.LastModifiedDate;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import com.app.common.auth.SignInMethod;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.constant.CollectionNames;
 
 import java.time.Instant;
@@ -19,6 +20,13 @@ public class UserAccount {
     private ObjectId id;
 
     private SignInMethod signInMethod;
+    /** Current verified account grant; old rows require reauthentication and are not automatically promoted. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    private AuthenticationProtocol authenticationProtocol;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    @lombok.ToString.Exclude
+    private String authenticationGrantEpoch;
     /** Stable id from the OAuth provider (e.g. OpenID `sub`). */
     private String providerUserId;
 

@@ -3,6 +3,7 @@ package com.app.api.service;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.HumanTaskResponse;
+import com.app.api.service.auth.UserAuthService;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
@@ -37,6 +38,7 @@ public class HumanTaskResponseService {
 
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
     private final AuthSessionRepository sessions;
+    private final UserAuthService users;
     private final OrganizationMembershipRepository memberships;
 
     static final class VerifiedActor {
@@ -62,6 +64,10 @@ public class HumanTaskResponseService {
                 || session.getExpiresAt() == null || !session.getExpiresAt().isAfter(Instant.now())) {
             throw new UnauthorizedException("Sign in required.");
         }
+        // The raw row is not proof of sign-in. Verify current configured mode,
+        // signed OIDC protocol/grant epoch (or explicitly configured DEMO grant),
+        // and current account authority before reading membership or task data.
+        users.requireUser(session);
         var member = memberships.findByUserIdAndOrganizationId(actor, organization)
                 .orElseThrow(() -> new AccessDeniedException("Human approval access denied."));
         if (!actor.equals(member.getUserId()) || !organization.equals(member.getOrganizationId())

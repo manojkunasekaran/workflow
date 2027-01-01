@@ -68,7 +68,7 @@ class TestFormAccessGuardTest {
         authenticated(false);
         when(organizations.existsById("org-1")).thenReturn(false);
         assertThrows(AccessDeniedException.class, () -> guard.requireOrganization(request, false));
-        when(users.requireUser(userId)).thenThrow(new UnauthorizedException("account invalid"));
+        when(users.requireUser(org.mockito.ArgumentMatchers.any(AuthSession.class))).thenThrow(new UnauthorizedException("account invalid"));
         assertThrows(UnauthorizedException.class, () -> guard.requireOrganization(request, false));
         verifyNoInteractions(memberships);
     }
@@ -113,7 +113,7 @@ class TestFormAccessGuardTest {
         when(user.isPlatformAdmin()).thenReturn(platformAdmin);
         when(sessions.readSessionTokenFromCookie(request)).thenReturn(Optional.of("synthetic"));
         when(sessions.requireValidSession("synthetic")).thenReturn(session);
-        when(users.requireUser(userId)).thenReturn(user);
+        when(users.requireUser(org.mockito.ArgumentMatchers.any(AuthSession.class))).thenReturn(user);
         when(organizations.existsById("org-1")).thenReturn(true);
     }
 

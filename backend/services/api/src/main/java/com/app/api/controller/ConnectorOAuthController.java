@@ -216,7 +216,7 @@ public class ConnectorOAuthController {
         }
         try {
             // requireUser enforces the current configured account sign-in mode.
-            UserAccount account = userAuthService.requireUser(session.getUserId());
+            UserAccount account = userAuthService.requireUser(session);
             if (!session.getUserId().equals(account.getId())) {
                 return false;
             }

@@ -3,6 +3,8 @@ package com.app.api.service.auth;
 import com.app.api.config.AuthProperties;
 import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.AuthSession;
+import com.app.common.auth.AuthenticationProtocol;
+import com.app.common.auth.SignInMethod;
 import com.app.common.entity.UserAccount;
 import com.app.common.exception.UnauthorizedException;
 import com.app.persistence.repository.AuthSessionRepository;
@@ -35,6 +37,8 @@ public class AuthSessionService {
     public AuthSession startSession(
             HttpServletRequest request, HttpServletResponse response, UserAccount user, String activeOrganizationId) {
         sourceWriteGuard.requireLegacyWrites();
+        AuthenticationProtocol protocol = expectedProtocol();
+        if (!matchesAccount(user, protocol)) throw invalidSession();
         readSessionTokenFromCookie(request).ifPresent(this::revokeSession);
 
         String token = AuthTokens.newToken();
@@ -42,8 +46,10 @@ public class AuthSessionService {
         session.setId(AuthTokens.sha256Hex(token));
         session.setUserId(user.getId());
         session.setActiveOrganizationId(activeOrganizationId);
+        session.setAuthenticationProtocol(protocol);
+        session.setAuthenticationGrantEpoch(user.getAuthenticationGrantEpoch());
         session.setExpiresAt(Instant.now().plus(authProperties.getSessionTtl()));
-        AuthSession saved = sessionRepository.save(session);
+        AuthSession saved = sessionRepository.insert(session);
 
         writeSessionCookie(response, token);
         return saved;
@@ -82,7 +88,10 @@ public class AuthSessionService {
             AuthSession session, UserAccount user, String organizationId, boolean platformAdmin) {
         sourceWriteGuard.requireLegacyWrites();
         if (session == null || user == null || session.getId() == null || user.getId() == null
-                || !user.getId().equals(session.getUserId()) || !isActive(session)) {
+                || !user.getId().equals(session.getUserId()) || !isActive(session)
+                || platformAdmin != user.isPlatformAdmin()
+                || !matchesAccount(user, session.getAuthenticationProtocol())
+                || !java.util.Objects.equals(user.getAuthenticationGrantEpoch(), session.getAuthenticationGrantEpoch())) {
             throw invalidSession();
         }
         membershipService.assertCanAccessOrganization(user.getId(), organizationId, platformAdmin);
@@ -92,12 +101,15 @@ public class AuthSessionService {
         // the current persisted session instead of trusting the old snapshot.
         if (!java.util.Objects.equals(session.getActiveOrganizationId(), organizationId)
                 && sessionRepository.switchLiveOrganization(session.getId(), user.getId(),
-                        session.getActiveOrganizationId(), Instant.now(), organizationId) != 1L) {
+                        session.getActiveOrganizationId(), Instant.now(), organizationId,
+                        session.getAuthenticationProtocol(), session.getAuthenticationGrantEpoch()) != 1L) {
             throw invalidSession();
         }
         return sessionRepository.findById(session.getId())
                 .filter(current -> user.getId().equals(current.getUserId()) && isActive(current)
-                        && java.util.Objects.equals(organizationId, current.getActiveOrganizationId()))
+                        && java.util.Objects.equals(organizationId, current.getActiveOrganizationId())
+                        && java.util.Objects.equals(user.getAuthenticationGrantEpoch(), current.getAuthenticationGrantEpoch())
+                        && user.getAuthenticationProtocol() == current.getAuthenticationProtocol())
                 .orElseThrow(AuthSessionService::invalidSession);
     }
 
@@ -120,7 +132,28 @@ public class AuthSessionService {
         return new UnauthorizedException("Session changed, expired or was revoked. Sign in again.");
     }
 
+    private AuthenticationProtocol expectedProtocol() {
+        if (authProperties.isOauthSignInAvailable()) return AuthenticationProtocol.OIDC_ID_TOKEN_V1;
+        if (authProperties.isDemoSignInAvailable()) return AuthenticationProtocol.DEMO_V1;
+        return null;
+    }
+
+    private static boolean matchesAccount(UserAccount user, AuthenticationProtocol protocol) {
+        if (protocol == null || user == null || user.getId() == null
+                || user.getAuthenticationProtocol() != protocol) return false;
+        return protocol == AuthenticationProtocol.OIDC_ID_TOKEN_V1
+                ? user.getSignInMethod() == SignInMethod.OAUTH
+                    && AuthenticationProtocol.validOidcGrantEpoch(user.getAuthenticationGrantEpoch())
+                : protocol == AuthenticationProtocol.DEMO_V1 && user.getSignInMethod() == SignInMethod.DEMO
+                    && user.getAuthenticationGrantEpoch() == null;
+    }
+
     private boolean isActive(AuthSession session) {
-        return session.getExpiresAt() != null && session.getExpiresAt().isAfter(Instant.now());
+        AuthenticationProtocol protocol = expectedProtocol();
+        return protocol != null && session.getAuthenticationProtocol() == protocol
+                && (protocol == AuthenticationProtocol.OIDC_ID_TOKEN_V1
+                    ? AuthenticationProtocol.validOidcGrantEpoch(session.getAuthenticationGrantEpoch())
+                    : session.getAuthenticationGrantEpoch() == null)
+                && session.getExpiresAt() != null && session.getExpiresAt().isAfter(Instant.now());
     }
 }

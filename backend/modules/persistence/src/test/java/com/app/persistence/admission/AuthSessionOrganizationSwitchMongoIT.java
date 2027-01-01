@@ -2,6 +2,7 @@ package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
 import com.app.common.entity.AuthSession;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.persistence.repository.AuthSessionRepository;
 import com.mongodb.ConnectionString;
 import com.mongodb.client.MongoClients;
@@ -52,17 +53,27 @@ class AuthSessionOrganizationSwitchMongoIT {
                 session.setActiveOrganizationId("org-a");
                 session.setExpiresAt(expiry);
                 session.setCreatedAt(now.minusSeconds(20));
+                var protocol = AuthenticationProtocol.OIDC_ID_TOKEN_V1;
+                String epoch = UUID.randomUUID().toString();
+                session.setAuthenticationProtocol(protocol);
+                session.setAuthenticationGrantEpoch(epoch);
                 repo.insert(session);
-                assertEquals(0L, repo.switchLiveOrganization(session.getId(), new ObjectId(), "org-a", now, "org-b"));
-                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-not-current", now, "org-b"));
-                assertEquals(1L, repo.switchLiveOrganization(session.getId(), user, "org-a", now, "org-b"));
+                assertEquals(0L, repo.switchLiveOrganization(session.getId(), new ObjectId(), "org-a", now, "org-b", protocol, epoch));
+                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-not-current", now, "org-b", protocol, epoch));
+                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-a", now, "org-b",
+                        AuthenticationProtocol.DEMO_V1, epoch));
+                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-a", now, "org-b",
+                        protocol, UUID.randomUUID().toString()));
+                assertEquals(1L, repo.switchLiveOrganization(session.getId(), user, "org-a", now, "org-b", protocol, epoch));
                 var switched = repo.findById(session.getId()).orElseThrow();
                 assertEquals("org-b", switched.getActiveOrganizationId());
                 assertEquals(expiry, switched.getExpiresAt());
                 assertEquals(session.getCreatedAt(), switched.getCreatedAt());
                 assertEquals(user, switched.getUserId());
-                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-a", now, "org-c"));
-                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-b", expiry, "org-c"));
+                assertEquals(protocol, switched.getAuthenticationProtocol());
+                assertEquals(epoch, switched.getAuthenticationGrantEpoch());
+                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-a", now, "org-c", protocol, epoch));
+                assertEquals(0L, repo.switchLiveOrganization(session.getId(), user, "org-b", expiry, "org-c", protocol, epoch));
                 CountDownLatch deleted = new CountDownLatch(1);
                 try (var pool = Executors.newFixedThreadPool(2)) {
                     var revocation = pool.submit(() -> {
@@ -71,7 +82,7 @@ class AuthSessionOrganizationSwitchMongoIT {
                     });
                     var staleSwitch = pool.submit(() -> {
                         assertTrue(deleted.await(10, TimeUnit.SECONDS));
-                        return repo.switchLiveOrganization(session.getId(), user, "org-b", now, "org-c");
+                        return repo.switchLiveOrganization(session.getId(), user, "org-b", now, "org-c", protocol, epoch);
                     });
                     revocation.get(15, TimeUnit.SECONDS);
                     assertEquals(0L, staleSwitch.get(15, TimeUnit.SECONDS));

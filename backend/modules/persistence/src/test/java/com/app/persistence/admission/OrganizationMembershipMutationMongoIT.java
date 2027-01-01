@@ -238,12 +238,14 @@ class OrganizationMembershipMutationMongoIT {
     }
 
     private static Document session(String hash, ObjectId actor, String org, Instant now) {
-        return new Document("_id", hash).append("userId", actor).append("activeOrganizationId", org)
+        return new Document("_id", hash).append("userId", actor).append("activeOrganizationId", org).append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001")
                 .append("expiresAt", Date.from(now.plusSeconds(120)));
     }
 
     private static Document account(ObjectId id) {
-        return new Document("_id", id).append("signInMethod", "OAUTH").append("platformAdmin", false)
+        return new Document("_id", id).append("signInMethod", "OAUTH").append("authenticationProtocol", "OIDC_ID_TOKEN_V1")
+                        .append("authenticationGrantEpoch", "00000000-0000-0000-0000-000000000001").append("platformAdmin", false)
                 .append("email", "private@example.test").append("displayName", "Private Person");
     }
 

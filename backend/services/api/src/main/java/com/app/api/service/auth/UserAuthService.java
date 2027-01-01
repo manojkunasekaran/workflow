@@ -8,6 +8,7 @@ import com.app.api.dto.AuthMeResponse;
 import com.app.api.dto.AuthOrganizationSummary;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.entity.AuthSession;
 import com.app.common.entity.Organization;
 import com.app.common.entity.UserAccount;
@@ -20,6 +21,8 @@ import org.springframework.stereotype.Service;
 
 import java.util.HashMap;
 import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
@@ -32,7 +35,19 @@ public class UserAuthService {
     private final WorkflowSourceWriteGuard sourceWriteGuard;
     private final AuthSessionRepository authSessionRepository;
 
-    public UserAccount requireUser(ObjectId userId) {
+    /** All session-backed entrypoints must bind the same current account grant. */
+    public UserAccount requireUser(AuthSession session) {
+        if (session == null || session.getUserId() == null || session.getAuthenticationProtocol() == null)
+            throw new UnauthorizedException("Sign in required.");
+        UserAccount user = requireUser(session.getUserId());
+        if (session.getAuthenticationProtocol() != user.getAuthenticationProtocol()
+                || !Objects.equals(session.getAuthenticationGrantEpoch(), user.getAuthenticationGrantEpoch()))
+            throw new UnauthorizedException("Sign in required.");
+        return user;
+    }
+
+    // Account-only lookup is internal, never session authority by itself.
+    UserAccount requireUser(ObjectId userId) {
         UserAccount user = userAccountRepository
                 .findById(userId)
                 .orElseThrow(() -> new UnauthorizedException("User not found."));
@@ -40,8 +55,12 @@ public class UserAuthService {
         // in storage when the deployment switches to OAUTH; never authenticate those
         // accounts (including the platform-admin demo account) in production sign-in mode.
         // Missing or unrecognized provenance also fails closed outside DEMO mode.
-        if (!(authProperties.isOauthSignInAvailable() && user.getSignInMethod() == SignInMethod.OAUTH)
-                && !(authProperties.isDemoSignInAvailable() && user.getSignInMethod() == SignInMethod.DEMO)) {
+        if (!(authProperties.isOauthSignInAvailable() && user.getSignInMethod() == SignInMethod.OAUTH
+                    && user.getAuthenticationProtocol() == AuthenticationProtocol.OIDC_ID_TOKEN_V1
+                    && AuthenticationProtocol.validOidcGrantEpoch(user.getAuthenticationGrantEpoch()))
+                && !(authProperties.isDemoSignInAvailable() && user.getSignInMethod() == SignInMethod.DEMO
+                    && user.getAuthenticationProtocol() == AuthenticationProtocol.DEMO_V1
+                    && user.getAuthenticationGrantEpoch() == null)) {
             throw new UnauthorizedException("Sign in required.");
         }
         if (user.getSignInMethod() == SignInMethod.OAUTH) {
@@ -61,6 +80,7 @@ public class UserAuthService {
 
     private boolean hasConfiguredAuthority(UserAccount user) {
         return user.getSignInMethod() == SignInMethod.OAUTH
+                && user.getAuthenticationProtocol() == AuthenticationProtocol.OIDC_ID_TOKEN_V1
                 && authProperties.isConfiguredPlatformAdmin(user.getProviderUserId(), user.getEmail(),
                         Boolean.TRUE.equals(user.getOauthEmailVerified()));
     }
@@ -92,17 +112,16 @@ public class UserAuthService {
                 identity.displayName(), identity.pictureUrl());
     }
 
-    // Package-internal persistence operation; callers outside auth must present the typed
-    // provider-exchange result above rather than supply a request-controlled verification flag.
-    UserAccount upsertOAuthUser(
+    // Private persistence operation: only the typed signed provider result can
+    // stamp this protocol. Tests exercise actual synthetic signed exchanges.
+    private UserAccount upsertOAuthUser(
             String providerUserId, String email, boolean emailVerified, String displayName, String pictureUrl) {
         if (!authProperties.isOauthSignInAvailable() || providerUserId == null || providerUserId.isBlank()) {
             throw new UnauthorizedException("Sign in required.");
         }
         sourceWriteGuard.requireLegacyWrites();
-        UserAccount user = userAccountRepository
-                .findBySignInMethodAndProviderUserId(SignInMethod.OAUTH, providerUserId)
-                .orElseGet(() -> {
+        var existing = userAccountRepository.findBySignInMethodAndProviderUserId(SignInMethod.OAUTH, providerUserId);
+        UserAccount user = existing.orElseGet(() -> {
                     UserAccount created = new UserAccount();
                     created.setId(new ObjectId());
                     created.setSignInMethod(SignInMethod.OAUTH);
@@ -110,11 +129,18 @@ public class UserAuthService {
                     return created;
                 });
         boolean previousPrivilege = user.isPlatformAdmin();
+        boolean renewGrant = user.getAuthenticationProtocol() != AuthenticationProtocol.OIDC_ID_TOKEN_V1
+                || !AuthenticationProtocol.validOidcGrantEpoch(user.getAuthenticationGrantEpoch())
+                || !Objects.equals(user.getEmail(), email)
+                || !Objects.equals(user.getOauthEmailVerified(), emailVerified);
+        user.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
         user.setEmail(email);
         user.setOauthEmailVerified(emailVerified);
         user.setDisplayName(displayName);
         user.setPictureUrl(pictureUrl);
         user.setPlatformAdmin(hasConfiguredAuthority(user));
+        renewGrant = renewGrant || previousPrivilege != user.isPlatformAdmin();
+        if (renewGrant) user.setAuthenticationGrantEpoch(UUID.randomUUID().toString());
 
         UserAccount saved;
         try {
@@ -124,8 +150,9 @@ public class UserAuthService {
             // concurrent first login. Retry through a fresh provider exchange.
             throw new UnauthorizedException("Sign-in could not be completed. Please try again.");
         }
-        if (previousPrivilege != saved.isPlatformAdmin()) {
-            // Prevent old sessions from retaining/elevating newly changed authority.
+        if (previousPrivilege != saved.isPlatformAdmin() || (renewGrant && existing.isPresent())) {
+            // Existing sessions also fail independently on protocol/epoch mismatch
+            // before cleanup. No ordinary unchanged-authority login revokes peers.
             authSessionRepository.deleteByUserId(saved.getId());
         }
         ensureDefaultOrganization(saved);
@@ -133,7 +160,9 @@ public class UserAuthService {
     }
 
     public String initialOAuthOrganizationId(UserAccount user) {
-        if (user.getSignInMethod() != SignInMethod.OAUTH) {
+        if (user.getSignInMethod() != SignInMethod.OAUTH
+                || user.getAuthenticationProtocol() != AuthenticationProtocol.OIDC_ID_TOKEN_V1
+                || !AuthenticationProtocol.validOidcGrantEpoch(user.getAuthenticationGrantEpoch())) {
             throw new UnauthorizedException("Sign in required.");
         }
         if (user.isPlatformAdmin() && hasConfiguredAuthority(user)) {
@@ -150,8 +179,10 @@ public class UserAuthService {
     }
 
     private void ensureDefaultOrganization(UserAccount user) {
-        if (user.getSignInMethod() != SignInMethod.OAUTH) {
-            return; // Explicit demo provisioning belongs to DemoSignInService.
+        if (user.getSignInMethod() != SignInMethod.OAUTH
+                || user.getAuthenticationProtocol() != AuthenticationProtocol.OIDC_ID_TOKEN_V1
+                || !AuthenticationProtocol.validOidcGrantEpoch(user.getAuthenticationGrantEpoch())) {
+            return; // Legacy OAuth accounts must sign in; DEMO provisioning is separate.
         }
         if (user.isPlatformAdmin()) {
             // Global operators can select the reserved operator org without
