@@ -2,6 +2,8 @@
 
 A comprehensive, end-to-end guide for deploying the **Workflow Automation Platform** to a production VM using Docker, GitHub Actions CI/CD, and GitHub Container Registry (GHCR).
 
+> **Release safety gate:** This guide describes deployment mechanics, not production certification. Before publishing images, executing these instructions or enabling guarded features, complete the [enterprise release-readiness checklist](ENTERPRISE_RELEASE_READINESS.md). A green development PR and isolated tests are not authorization to deploy. Do not use legacy writer or ingress fallback to bypass an incomplete secure migration.
+
 ---
 
 ## Table of Contents
