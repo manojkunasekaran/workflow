@@ -148,7 +148,7 @@ class AuthModeControllerContractTest {
         var denied = new MockHttpServletResponse();
         FilterChain deniedChain = mock(FilterChain.class);
         filter.doFilter(new MockHttpServletRequest("GET", "/admin/organizations"), denied, deniedChain);
-        assertEquals(403, denied.getStatus());
+        assertEquals(401, denied.getStatus());
         verifyNoInteractions(deniedChain);
     }
 }

@@ -127,7 +127,7 @@ public class OAuthSignInService {
         AuthCookies.clear(response, authProperties, authProperties.getOauthStateCookieName());
         AuthCookies.clear(response, authProperties, authProperties.getOauthPkceCookieName());
 
-        if (expectedState == null || codeVerifier == null || state == null
+        if (expectedState == null || codeVerifier == null || !AuthTokens.isCanonicalToken(state)
                 || !MessageDigest.isEqual(
                         expectedState.getBytes(StandardCharsets.UTF_8), state.getBytes(StandardCharsets.UTF_8))) {
             throw new ValidationException("Sign-in session expired. Please try again.");

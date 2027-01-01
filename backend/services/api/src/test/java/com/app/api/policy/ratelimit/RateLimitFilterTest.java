@@ -210,7 +210,7 @@ class RateLimitFilterTest {
     @Test
     void sessionKeyIsHashedAndNeverContainsTheRawCookieValue() throws Exception {
         StubLimiter limiter = new StubLimiter(RateLimitDecision.permit());
-        String rawCookie = "super-secret-session-value-123";
+        String rawCookie = com.app.api.service.auth.AuthTokens.newToken();
         MockHttpServletRequest request = request("GET", "/workflows");
         request.setCookies(new Cookie("workflow", rawCookie));
         RateLimitFilter filter = filter(limiter);
@@ -227,6 +227,33 @@ class RateLimitFilterTest {
     }
 
     @Test
+    void rateLimitRegistrationUsesAuthCookieNameAndAmbiguousOrMalformedCookiesUseIp() throws Exception {
+        var auth = new com.app.api.config.AuthProperties();
+        var properties = new RateLimitProperties();
+        var limiter = new StubLimiter(RateLimitDecision.permit());
+        var meters = new org.springframework.beans.factory.support.StaticListableBeanFactory()
+                .getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class);
+        var filter = new RateLimitConfig().rateLimitFilter(properties,
+                new PropertiesRateLimitPolicyResolver(properties), limiter, new ObjectMapper(), meters, auth).getFilter();
+        String secureName = auth.getSessionCookieName();
+        String token = com.app.api.service.auth.AuthTokens.newToken();
+        var valid = request("GET", "/workflows");
+        valid.setCookies(new Cookie(secureName, token));
+        send(filter, valid);
+        assertTrue(limiter.calls.contains("api|s:" + com.app.api.service.auth.AuthTokens.sha256Hex(token)));
+        for (Cookie[] values : List.of(
+                new Cookie[]{new Cookie("workflow", token)},
+                new Cookie[]{new Cookie(secureName, "invalid")},
+                new Cookie[]{new Cookie(secureName, token), new Cookie(secureName, token)})) {
+            var invalid = request("GET", "/workflows");
+            invalid.setCookies(values);
+            limiter.calls.clear();
+            send(filter, invalid);
+            assertEquals(List.of("ip-global|127.0.0.1", "api|ip:127.0.0.1"), limiter.calls);
+        }
+    }
+
+    @Test
     void rotatingSessionCookiesFromOneIpStillHitsIpGlobal() throws Exception {
         RateLimitProperties properties = propertiesWithIpGlobalCapacity(3);
         RateLimiter limiter = new Bucket4jRateLimiter(new PropertiesRateLimitPolicyResolver(properties), 1000,
@@ -236,13 +263,13 @@ class RateLimitFilterTest {
         for (int i = 0; i < 3; i++) {
             MockHttpServletRequest request = request("GET", "/workflows");
             request.addHeader("X-Real-IP", "203.0.113.9");
-            request.setCookies(new Cookie("workflow", "fresh-cookie-" + i));
+            request.setCookies(new Cookie("workflow", com.app.api.service.auth.AuthTokens.newToken()));
             assertEquals(200, send(filter, request).getStatus(), "request " + (i + 1) + " is within the ceiling");
         }
 
         MockHttpServletRequest fourth = request("GET", "/workflows");
         fourth.addHeader("X-Real-IP", "203.0.113.9");
-        fourth.setCookies(new Cookie("workflow", "fresh-cookie-4"));
+        fourth.setCookies(new Cookie("workflow", com.app.api.service.auth.AuthTokens.newToken()));
         assertEquals(429, send(filter, fourth).getStatus());
     }
 

@@ -51,7 +51,9 @@ public class UserAuthService {
                 // Revocation is always restrictive, including cutover mode. No
                 // stale session may survive an observed authority removal.
                 authSessionRepository.deleteByUserId(userId);
-                user.setPlatformAdmin(false);
+                // Do not continue the current request using the deleted session.
+                // Re-authentication creates a new grant under the current policy.
+                throw new UnauthorizedException("Sign in required.");
             }
         }
         return user;

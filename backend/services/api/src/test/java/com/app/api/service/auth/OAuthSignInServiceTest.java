@@ -29,6 +29,8 @@ import static org.mockito.Mockito.verifyNoInteractions;
 
 class OAuthSignInServiceTest {
 
+    private static final String EXPECTED_STATE = "A".repeat(43);
+    private static final String PKCE_VERIFIER = "B".repeat(42) + "A";
     private AuthProperties authProperties;
     private RestTemplate restTemplate;
     private OAuthSignInService service;
@@ -75,8 +77,8 @@ class OAuthSignInServiceTest {
     void exchangeCodeAndFetchProfile_rejectsStateMismatchBeforeAnyProviderCall() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setCookies(
-                new Cookie(authProperties.getOauthStateCookieName(), "expected-state"),
-                new Cookie(authProperties.getOauthPkceCookieName(), "verifier"));
+                new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
+                new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER));
 
         assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile(
                 "code", "forged-state", request, new MockHttpServletResponse()))
@@ -101,8 +103,8 @@ class OAuthSignInServiceTest {
     void exchangeProducesImmutableIdentityFromProviderClaimsOnly() {
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setCookies(
-                new Cookie(authProperties.getOauthStateCookieName(), "expected-state"),
-                new Cookie(authProperties.getOauthPkceCookieName(), "verifier"));
+                new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
+                new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER));
         var profile = new OAuthSignInService.OAuthUserProfile();
         profile.setSub("provider-sub");
         profile.setEmail("provider@example.invalid");
@@ -114,7 +116,7 @@ class OAuthSignInServiceTest {
                 any(HttpEntity.class), eq(OAuthSignInService.OAuthUserProfile.class)))
                 .thenReturn(ResponseEntity.ok(profile));
 
-        var identity = service.exchangeCodeAndFetchProfile("code", "expected-state", request,
+        var identity = service.exchangeCodeAndFetchProfile("code", EXPECTED_STATE, request,
                 new MockHttpServletResponse());
         profile.setSub("changed");
         profile.setEmailVerified(false);
@@ -133,11 +135,50 @@ class OAuthSignInServiceTest {
         authProperties.setMode(AuthMode.DEMO);
         MockHttpServletRequest request = new MockHttpServletRequest();
         request.setCookies(
-                new Cookie(authProperties.getOauthStateCookieName(), "expected-state"),
-                new Cookie(authProperties.getOauthPkceCookieName(), "verifier"));
+                new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
+                new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER));
         assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile(
-                "code", "expected-state", request, new MockHttpServletResponse()))
+                "code", EXPECTED_STATE, request, new MockHttpServletResponse()))
                 .isInstanceOf(ValidationException.class);
+        verifyNoInteractions(restTemplate);
+    }
+
+    @Test
+    void duplicateStateOrPkceCookieAndMalformedStateFailBeforeProviderCall() {
+        for (boolean duplicateState : new boolean[]{true, false}) {
+            var request = new MockHttpServletRequest();
+            var response = new MockHttpServletResponse();
+            request.setCookies(
+                    new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
+                    new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER),
+                    new Cookie(duplicateState ? authProperties.getOauthStateCookieName()
+                            : authProperties.getOauthPkceCookieName(), ""));
+            assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile("code", EXPECTED_STATE, request, response))
+                    .isInstanceOf(ValidationException.class);
+            assertThat(response.getHeaders(HttpHeaders.SET_COOKIE)).hasSize(2)
+                    .allMatch(header -> header.contains("Max-Age=0"));
+        }
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
+                new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER));
+        assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile("code", "A".repeat(42) + "B",
+                request, new MockHttpServletResponse())).isInstanceOf(ValidationException.class);
+        verifyNoInteractions(restTemplate);
+    }
+
+    @Test
+    void oauthAuthorizationCookiesAreHostOnlyAndCannotUseLegacyNames() {
+        var response = new MockHttpServletResponse();
+        service.buildAuthorizationRedirect(response);
+        assertThat(response.getHeaders(HttpHeaders.SET_COOKIE)).hasSize(2).allSatisfy(header -> {
+            assertThat(header).startsWith("__Host-").contains("Secure", "HttpOnly", "Path=/", "SameSite=Lax");
+            assertThat(header).doesNotContain("Domain=");
+        });
+        var legacy = new MockHttpServletRequest();
+        legacy.setCookies(new Cookie("workflow_oauth_state", EXPECTED_STATE),
+                new Cookie("workflow_oauth_verifier", PKCE_VERIFIER));
+        assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                legacy, new MockHttpServletResponse())).isInstanceOf(ValidationException.class);
         verifyNoInteractions(restTemplate);
     }
 

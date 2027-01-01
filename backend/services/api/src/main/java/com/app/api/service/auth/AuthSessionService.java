@@ -50,7 +50,7 @@ public class AuthSessionService {
     }
 
     public Optional<AuthSession> findValidSession(String token) {
-        if (token == null || token.isBlank()) {
+        if (!AuthTokens.isCanonicalToken(token)) {
             return Optional.empty();
         }
         return sessionRepository.findById(AuthTokens.sha256Hex(token)).filter(this::isActive);
@@ -63,7 +63,7 @@ public class AuthSessionService {
 
     /** Deletes the session identified by the raw cookie token (sign-out). */
     public void revokeSession(String token) {
-        if (token != null && !token.isBlank()) {
+        if (AuthTokens.isCanonicalToken(token)) {
             sessionRepository.deleteById(AuthTokens.sha256Hex(token));
         }
     }
@@ -81,9 +81,24 @@ public class AuthSessionService {
     public AuthSession switchActiveOrganization(
             AuthSession session, UserAccount user, String organizationId, boolean platformAdmin) {
         sourceWriteGuard.requireLegacyWrites();
+        if (session == null || user == null || session.getId() == null || user.getId() == null
+                || !user.getId().equals(session.getUserId()) || !isActive(session)) {
+            throw invalidSession();
+        }
         membershipService.assertCanAccessOrganization(user.getId(), organizationId, platformAdmin);
-        session.setActiveOrganizationId(organizationId);
-        return sessionRepository.save(session);
+        // A previous read is not permission to recreate a revoked session. The
+        // update is non-upserting and checks the exact session owner, previous
+        // tenant and expiry at the write boundary. A no-op switch still rechecks
+        // the current persisted session instead of trusting the old snapshot.
+        if (!java.util.Objects.equals(session.getActiveOrganizationId(), organizationId)
+                && sessionRepository.switchLiveOrganization(session.getId(), user.getId(),
+                        session.getActiveOrganizationId(), Instant.now(), organizationId) != 1L) {
+            throw invalidSession();
+        }
+        return sessionRepository.findById(session.getId())
+                .filter(current -> user.getId().equals(current.getUserId()) && isActive(current)
+                        && java.util.Objects.equals(organizationId, current.getActiveOrganizationId()))
+                .orElseThrow(AuthSessionService::invalidSession);
     }
 
     /** Writes the session cookie. The value is the raw token, never the stored hash. */
@@ -99,6 +114,10 @@ public class AuthSessionService {
     /** Returns the raw session token from the cookie, if present. */
     public Optional<String> readSessionTokenFromCookie(HttpServletRequest request) {
         return AuthCookies.read(request, authProperties.getSessionCookieName());
+    }
+
+    private static UnauthorizedException invalidSession() {
+        return new UnauthorizedException("Session changed, expired or was revoked. Sign in again.");
     }
 
     private boolean isActive(AuthSession session) {

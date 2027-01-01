@@ -1,6 +1,7 @@
 package com.app.api.policy.ratelimit;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.app.api.config.AuthProperties;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -38,7 +39,11 @@ public class RateLimitConfig {
     @Bean
     public FilterRegistrationBean<RateLimitFilter> rateLimitFilter(
             RateLimitProperties properties, RateLimitPolicyResolver resolver, RateLimiter limiter,
-            ObjectMapper objectMapper, ObjectProvider<MeterRegistry> meterRegistry) {
+            ObjectMapper objectMapper, ObjectProvider<MeterRegistry> meterRegistry,
+            AuthProperties authProperties) {
+        // The origin filter, session resolver and rate limiter share one
+        // effective mode-specific authentication cookie name.
+        properties.setSessionCookieName(authProperties.getSessionCookieName());
         RateLimitFilter filter = new RateLimitFilter(
                 properties, resolver, limiter, objectMapper, meterRegistry.getIfAvailable());
         FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(filter);

@@ -150,12 +150,13 @@ class UserAuthServiceTest {
         when(userAccountRepository.findById(id)).thenReturn(Optional.of(account));
         assertThat(service.requireUser(id).isPlatformAdmin()).isTrue();
         authProperties.setPlatformAdminIdentities(List.of());
-        assertThat(service.requireUser(id).isPlatformAdmin()).isFalse();
+        assertThrows(UnauthorizedException.class, () -> service.requireUser(id));
         verify(authSessionRepository).deleteByUserId(id);
         account.setPlatformAdmin(true);
         account.setOauthEmailVerified(null);
         authProperties.setPlatformAdminIdentities(List.of("sub-1=admin@example.com"));
-        assertThat(service.requireUser(id).isPlatformAdmin()).isFalse();
+        assertThrows(UnauthorizedException.class, () -> service.requireUser(id));
+        verify(authSessionRepository, times(2)).deleteByUserId(id);
     }
 
     @Test

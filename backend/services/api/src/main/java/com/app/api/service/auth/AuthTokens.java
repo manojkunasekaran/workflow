@@ -15,6 +15,8 @@ public final class AuthTokens {
     /** 32 random bytes = 256 bits of entropy, encoded as 43 URL-safe characters. */
     private static final int TOKEN_BYTES = 32;
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final java.util.regex.Pattern CANONICAL_TOKEN =
+            java.util.regex.Pattern.compile("[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]");
     private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
 
     private AuthTokens() {
@@ -25,6 +27,15 @@ public final class AuthTokens {
         byte[] bytes = new byte[TOKEN_BYTES];
         RANDOM.nextBytes(bytes);
         return URL_ENCODER.encodeToString(bytes);
+    }
+
+    /**
+     * Exactly 32 bytes of unpadded Base64URL, including zero unused pad bits.
+     * Reject alternate spellings, whitespace and oversized values before hashing.
+     */
+    public static boolean isCanonicalToken(String value) {
+        return value != null && value.length() == 43
+                && CANONICAL_TOKEN.matcher(value).matches();
     }
 
     /** Lower-case hex SHA-256 of the UTF-8 bytes of the value. */

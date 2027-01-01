@@ -18,6 +18,17 @@ class AuthTokensTest {
     }
 
     @Test
+    void canonicalTokenRequiresExactLengthAlphabetAndZeroPadBits() {
+        assertThat(AuthTokens.isCanonicalToken(AuthTokens.newToken())).isTrue();
+        assertThat(AuthTokens.isCanonicalToken("A".repeat(43))).isTrue();
+        for (String invalid : new String[]{"", "A".repeat(42), "A".repeat(44),
+                "A".repeat(42) + "B", "A".repeat(42) + "=", " A" + "A".repeat(41), "A".repeat(42) + "+"}) {
+            assertThat(AuthTokens.isCanonicalToken(invalid)).isFalse();
+        }
+        assertThat(AuthTokens.isCanonicalToken(null)).isFalse();
+    }
+
+    @Test
     void sha256Hex_matchesKnownVector() {
         assertThat(AuthTokens.sha256Hex("abc"))
                 .isEqualTo("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

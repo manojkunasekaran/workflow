@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Connection, Edge, NodeChange } from '@xyflow/react';
-import { Loader2, RefreshCw, XCircle } from 'lucide-react';
+import { History, Loader2, Radio, RadioTower, RefreshCw, WifiOff, XCircle } from 'lucide-react';
 import { ExecutionHeader } from '@/features/executions/ExecutionHeader';
 import { UnavailableExecutionSnapshot } from '@/features/executions/UnavailableExecutionSnapshot';
 import {
@@ -16,11 +16,18 @@ import {
 import { TaskExecutionDialog } from '@/features/executions/TaskExecutionDialog';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import { executionStreamUrl } from '@/api/executionApi';
+import type { AuthMeResponse } from '@/api/authApi';
+import { useAuthStore } from '@/auth/authStore';
+import { isLiveExecutionStatus, useExecutionLiveUpdates } from './lib/useExecutionLiveUpdates';
 
 const noop = () => {};
 
-const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED']);
+/** Client-side presentation scope; server endpoints remain the authority. */
+function getExecutionScope(me: AuthMeResponse | null): string | null {
+    if (!me?.userId || !me.activeOrganizationId) return null;
+    const role = me.organizations?.find(org => org.id === me.activeOrganizationId)?.role ?? null;
+    return JSON.stringify([me.userId, me.activeOrganizationId, me.authMode ?? null, role, me.platformAdmin]);
+}
 
 interface ExecutionViewProps {
     executionId: string;
@@ -29,26 +36,51 @@ interface ExecutionViewProps {
     onBack?: () => void;
 }
 
-export function ExecutionView({
+export function ExecutionView(props: ExecutionViewProps) {
+    const scope = useAuthStore(state => getExecutionScope(state.me));
+    if (scope === null) {
+        return (
+            <div className="flex h-full min-h-0 flex-col items-center justify-center gap-3 bg-background p-6 text-center">
+                <p role="alert" className="text-sm text-muted-foreground">Execution details require an active signed-in organization.</p>
+                {props.onBack && <Button variant="outline" onClick={props.onBack}>Back</Button>}
+            </div>
+        );
+    }
+    // The embedded Studio view and the standalone run detail share this boundary.
+    // A change discards nodes, dialogs, data, and subscriptions before render.
+    return <ScopedExecutionView key={JSON.stringify([scope, props.executionId])} {...props} scope={scope} />;
+}
+
+function ScopedExecutionView({
     executionId,
+    scope,
     embedded = false,
     showHeader = true,
     onBack,
-}: ExecutionViewProps) {
+}: ExecutionViewProps & { scope: string }) {
     const [data, setData] = useState<ExecutionGraphData | null>(null);
     const [isLoading, setIsLoading] = useState(true);
     const [isRefreshing, setIsRefreshing] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+    const [liveRevision, setLiveRevision] = useState(0);
     const [dialogState, setDialogState] = useState<{
-        executionId: string;
         taskId: string | null;
         open: boolean;
-    }>({ executionId, taskId: null, open: false });
-    const reconnectAttemptRef = useRef(0);
+    }>({ taskId: null, open: false });
+    const active = useRef(false);
     const loadSeqRef = useRef(0);
+    const inFlight = useRef<Promise<ExecutionGraphData | null> | null>(null);
 
-    const selectedTaskId = dialogState.executionId === executionId ? dialogState.taskId : null;
-    const dialogOpen = dialogState.executionId === executionId ? dialogState.open : false;
+    const isCurrent = useCallback(() => active.current && getExecutionScope(useAuthStore.getState().me) === scope, [scope]);
+    useLayoutEffect(() => {
+        active.current = true;
+        return () => {
+            active.current = false;
+            loadSeqRef.current += 1;
+            inFlight.current = null;
+        };
+    }, []);
 
     const [nodes, setNodes, onNodesChange] = useNodesState<StudioCanvasNode>([]);
     const [edges, setEdges] = useEdgesState<Edge>([]);
@@ -58,124 +90,70 @@ export function ExecutionView({
         setEdges(nextEdges);
     }, [setNodes, setEdges]);
 
-    const fetchAndApply = useCallback(
-        async (id: string) => {
-            const seq = ++loadSeqRef.current;
+    const fetchAndApply = useCallback((): Promise<ExecutionGraphData | null> => {
+        if (!isCurrent()) return Promise.resolve(null);
+        if (inFlight.current) return inFlight.current;
+        const seq = ++loadSeqRef.current;
+        const request = (async () => {
+            const current = () => isCurrent() && loadSeqRef.current === seq;
             try {
-                const graph = await loadExecutionGraph(id);
-                if (seq !== loadSeqRef.current) return;
+                const graph = await loadExecutionGraph(executionId);
+                if (!current()) return null;
+                if (graph.execution.id !== executionId) throw new Error('Execution details unavailable');
                 setError(null);
                 setData(graph);
                 resetCanvas(graph.nodes, graph.edges);
-                if (!graph.definition) setDialogState({ executionId: id, taskId: null, open: false });
+                setLastUpdated(new Date().toISOString());
+                if (!graph.definition) setDialogState({ taskId: null, open: false });
+                return graph;
             } catch {
-                if (seq !== loadSeqRef.current) return;
+                if (!current()) return null;
                 setError('Failed to load execution details');
                 setData(null);
+                resetCanvas([], []);
+                setDialogState({ taskId: null, open: false });
+                setLastUpdated(null);
+                return null;
             } finally {
-                if (seq === loadSeqRef.current) {
+                if (current()) {
+                    inFlight.current = null;
                     setIsLoading(false);
                     setIsRefreshing(false);
                 }
             }
-        },
-        [resetCanvas],
-    );
+        })();
+        inFlight.current = request;
+        return request;
+    }, [executionId, isCurrent, resetCanvas]);
+
+    // A stream event received while another read is in flight still deserves
+    // one subsequent read. The live hook coalesces bursts into a single hint.
+    const refreshFromStream = useCallback(async () => {
+        if (!isCurrent()) return null;
+        const pending = inFlight.current;
+        if (pending && !(await pending)) return null;
+        return fetchAndApply();
+    }, [fetchAndApply, isCurrent]);
 
     const refreshExecution = useCallback(async () => {
-        if (!executionId) return;
+        if (!isCurrent()) return;
         setIsRefreshing(true);
-        setError(null);
-        await fetchAndApply(executionId);
-    }, [executionId, fetchAndApply]);
+        const graph = await fetchAndApply();
+        if (graph && isCurrent()) setLiveRevision(value => value + 1);
+    }, [fetchAndApply, isCurrent]);
 
     useEffect(() => {
-        if (!executionId) return;
-        const seq = ++loadSeqRef.current;
-        void loadExecutionGraph(executionId)
-            .then((graph) => {
-                if (seq !== loadSeqRef.current) return;
-                setError(null);
-                setData(graph);
-                resetCanvas(graph.nodes, graph.edges);
-                if (!graph.definition) setDialogState({ executionId, taskId: null, open: false });
-            })
-            .catch(() => {
-                if (seq !== loadSeqRef.current) return;
-                setError('Failed to load execution details');
-                setData(null);
-            })
-            .finally(() => {
-                if (seq === loadSeqRef.current) {
-                    setIsLoading(false);
-                    setIsRefreshing(false);
-                }
-            });
-        return () => {
-            loadSeqRef.current += 1;
-        };
-    }, [executionId, resetCanvas]);
+        void fetchAndApply();
+    }, [fetchAndApply]);
 
-    useEffect(() => {
-        if (!executionId) return;
-        reconnectAttemptRef.current = 0;
-
-        let source: EventSource | null = null;
-        let reconnectTimer: number | null = null;
-        let closed = false;
-
-        const connect = () => {
-            if (closed) return;
-            source = new EventSource(executionStreamUrl(executionId));
-
-            source.addEventListener('execution', (event) => {
-                try {
-                    const payload = JSON.parse((event as MessageEvent<string>).data) as {
-                        status?: string;
-                    };
-                    if (!payload.status) return;
-
-                    setData((prev) => {
-                        if (!prev || prev.execution.id !== executionId) return prev;
-                        return {
-                            ...prev,
-                            execution: { ...prev.execution, status: payload.status! },
-                        };
-                    });
-
-                    if (TERMINAL_STATUSES.has(payload.status) || payload.status === 'PAUSED') {
-                        void refreshExecution();
-                    }
-                } catch {
-                    // Ignore malformed stream messages without exposing their content.
-                }
-            });
-
-            source.onerror = () => {
-                source?.close();
-                if (closed) return;
-                const delay = Math.min(30_000, 1000 * 2 ** reconnectAttemptRef.current);
-                reconnectAttemptRef.current += 1;
-                reconnectTimer = window.setTimeout(() => {
-                    void refreshExecution().finally(() => {
-                        if (!closed) connect();
-                    });
-                }, delay);
-            };
-
-            source.onopen = () => {
-                reconnectAttemptRef.current = 0;
-            };
-        };
-
-        connect();
-
-        return () => {
-            closed = true;
-            source?.close();
-            if (reconnectTimer) window.clearTimeout(reconnectTimer);
-        };
-    }, [executionId, refreshExecution]);
+    const liveEnabled = data !== null && isLiveExecutionStatus(data.execution.status);
+    const liveState = useExecutionLiveUpdates({
+        executionId,
+        enabled: liveEnabled,
+        revision: liveRevision,
+        isCurrent,
+        refresh: refreshFromStream,
+    });
 
     const executionNodeStatuses = useMemo(() => {
         if (!data?.definition) return undefined;
@@ -190,15 +168,11 @@ export function ExecutionView({
         [onNodesChange],
     );
 
-    const isSwitchingExecution = Boolean(
-        executionId && !error && data && data.execution.id !== executionId,
-    );
-
-    if (isLoading || isSwitchingExecution) {
+    if (isLoading) {
         return (
             <div className="flex h-full flex-col bg-background">
                 <div role="status" className="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
-                    <Loader2 aria-hidden className="h-5 w-5 animate-spin" />
+                    <Loader2 aria-hidden className="h-5 w-5 motion-safe:animate-spin" />
                     Loading execution details
                 </div>
             </div>
@@ -208,8 +182,8 @@ export function ExecutionView({
     if (error || !data) {
         return (
             <div data-testid="execution-error-view" className="flex h-full flex-col bg-background">
-                <div className="flex flex-1 flex-col items-center justify-center gap-4">
-                    <XCircle className="h-12 w-12 text-destructive" />
+                <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center">
+                    <XCircle aria-hidden className="h-12 w-12 text-destructive" />
                     <p role="alert" className="text-muted-foreground">{error ?? 'Execution not found'}</p>
                     <Button variant="outline" onClick={() => void refreshExecution()} disabled={isRefreshing}>Retry</Button>
                     {onBack ? (
@@ -240,12 +214,34 @@ export function ExecutionView({
                         size="sm"
                         onClick={() => void refreshExecution()}
                         disabled={isRefreshing}
+                        className="min-h-11"
                     >
-                        <RefreshCw aria-hidden className={cn('h-4 w-4', isRefreshing && 'animate-spin')} />
+                        <RefreshCw aria-hidden className={cn('h-4 w-4', isRefreshing && 'motion-safe:animate-spin')} />
                         {data.definition ? 'Refresh' : 'Retry snapshot'}
                     </Button>
                 </div>
             )}
+
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-border bg-muted/30 px-[var(--density-page-p)] py-2 text-xs">
+                <p role="status" data-testid="execution-live-status" className="flex min-h-5 min-w-0 items-center gap-2 font-medium text-foreground">
+                    {!liveEnabled ? (
+                        <><History className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden /> Recorded execution · manual refresh</>
+                    ) : liveState === 'connected' ? (
+                        <><Radio className="h-4 w-4 shrink-0 text-primary" aria-hidden /> Live updates connected</>
+                    ) : liveState === 'stopped' ? (
+                        <><WifiOff className="h-4 w-4 shrink-0 text-warning" aria-hidden /> Live updates paused · refresh to reconnect</>
+                    ) : liveState === 'retrying' ? (
+                        <><RadioTower className="h-4 w-4 shrink-0 text-warning" aria-hidden /> Reconnecting · showing last recorded data</>
+                    ) : (
+                        <><Loader2 className="h-4 w-4 shrink-0 motion-safe:animate-spin text-muted-foreground" aria-hidden /> Connecting live updates</>
+                    )}
+                </p>
+                {lastUpdated && (
+                    <span className="text-muted-foreground tabular-nums">
+                        {isRefreshing ? 'Refreshing · ' : ''}Last refreshed <time dateTime={lastUpdated} title={new Date(lastUpdated).toLocaleString()}>{new Date(lastUpdated).toLocaleTimeString()}</time>
+                    </span>
+                )}
+            </div>
 
             {!data.definition ? (
                 <UnavailableExecutionSnapshot
@@ -272,29 +268,26 @@ export function ExecutionView({
                         onEdgeInsert={noop as (e: Edge) => void}
                         onEdgeDelete={noop as (e: Edge) => void}
                         onTaskSelect={(id) => {
+                            if (!isCurrent()) return;
                             if (!id) {
-                                setDialogState({ executionId, taskId: null, open: false });
+                                setDialogState({ taskId: null, open: false });
                                 return;
                             }
-                            setDialogState({ executionId, taskId: id, open: true });
+                            setDialogState({ taskId: id, open: true });
                         }}
                         onTaskDelete={noop}
                         onTidyUp={noop}
                     />
 
                     <TaskExecutionDialog
-                        open={dialogOpen}
-                        taskId={selectedTaskId}
+                        open={dialogState.open}
+                        taskId={dialogState.taskId}
                         definition={data.definition}
                         execution={data.execution}
                         taskExecutions={data.taskExecutions}
-                        onOpenChange={(open) =>
-                            setDialogState((prev) => ({
-                                executionId,
-                                taskId: prev.executionId === executionId ? prev.taskId : null,
-                                open,
-                            }))
-                        }
+                        onOpenChange={(open) => {
+                            if (isCurrent()) setDialogState(prev => ({ ...prev, open }));
+                        }}
                         onRefresh={() => void refreshExecution()}
                     />
                 </div>

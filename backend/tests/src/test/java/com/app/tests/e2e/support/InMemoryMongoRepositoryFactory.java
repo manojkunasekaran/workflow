@@ -2,6 +2,7 @@ package com.app.tests.e2e.support;
 
 import com.app.common.entity.WorkflowAuditLog;
 import com.app.common.entity.Organization;
+import com.app.common.entity.AuthSession;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.model.trigger.TriggerType;
@@ -210,6 +211,22 @@ public class InMemoryMongoRepositoryFactory {
                     updated.setStatus(WorkflowExecutionStatus.RUNNING);
                     updated.setEndTime(null);
                     updated.setUpdatedAt(Instant.now());
+                    store.put(args[0], updated);
+                    return 1L;
+                }
+            }
+
+            // Test-only mirror of the non-upserting session tenant switch.
+            if ("switchLiveOrganization".equals(name) && entityClass == AuthSession.class) {
+                synchronized (store) {
+                    AuthSession session = (AuthSession) store.get(args[0]);
+                    if (session == null || !Objects.equals(session.getUserId(), args[1])
+                            || !Objects.equals(session.getActiveOrganizationId(), args[2])
+                            || session.getExpiresAt() == null
+                            || !session.getExpiresAt().isAfter((Instant) args[3])
+                            || Objects.equals(session.getActiveOrganizationId(), args[4])) return 0L;
+                    AuthSession updated = (AuthSession) deepCopy(session);
+                    updated.setActiveOrganizationId((String) args[4]);
                     store.put(args[0], updated);
                     return 1L;
                 }

@@ -20,12 +20,13 @@ public class AuthProperties {
 
     private AuthMode mode = AuthMode.OAUTH;
 
-    private String sessionCookieName = "workflow";
+    /** Mode-specific defaults prevent insecure local-demo cookies reaching OAuth. */
+    private String sessionCookieName;
     private Duration sessionTtl = Duration.ofDays(30);
-    private String oauthStateCookieName = "workflow_oauth_state";
+    private String oauthStateCookieName;
 
     /** Short-lived cookie that carries the PKCE code_verifier between sign-in redirect and callback. */
-    private String oauthPkceCookieName = "workflow_oauth_verifier";
+    private String oauthPkceCookieName;
     /** Lifetime of the OAuth state and PKCE cookies. */
     private Duration oauthStateTtl = Duration.ofMinutes(10);
 
@@ -76,6 +77,36 @@ public class AuthProperties {
         if (mode == AuthMode.OAUTH && (!cookie.isSecure() || !"Lax".equalsIgnoreCase(cookie.getSameSite())
                 || !"/".equals(cookie.getPath()))) {
             throw new IllegalStateException("OAuth requires Secure, SameSite=Lax cookies scoped to /.");
+        }
+        validateCookieNames();
+    }
+
+    public String getSessionCookieName() {
+        return effectiveCookieName(sessionCookieName, "workflow");
+    }
+
+    public String getOauthStateCookieName() {
+        return effectiveCookieName(oauthStateCookieName, "workflow_oauth_state");
+    }
+
+    public String getOauthPkceCookieName() {
+        return effectiveCookieName(oauthPkceCookieName, "workflow_oauth_verifier");
+    }
+
+    private String effectiveCookieName(String configured, String demoDefault) {
+        return configured != null ? configured : (mode == AuthMode.OAUTH ? "__Host-" + demoDefault : demoDefault);
+    }
+
+    private void validateCookieNames() {
+        Set<String> unique = new HashSet<>();
+        for (String name : List.of(getSessionCookieName(), getOauthStateCookieName(), getOauthPkceCookieName())) {
+            boolean hostPrefixed = name.startsWith("__Host-") && name.length() > "__Host-".length();
+            if (!name.matches("[A-Za-z0-9_-]{1,128}") || !unique.add(name)
+                    || (mode == AuthMode.OAUTH && !hostPrefixed)
+                    || (mode == AuthMode.DEMO && (name.toLowerCase(Locale.ROOT).startsWith("__host-")
+                        || name.toLowerCase(Locale.ROOT).startsWith("__secure-")))) {
+                throw new IllegalStateException("Invalid or overlapping authentication cookie names.");
+            }
         }
     }
 

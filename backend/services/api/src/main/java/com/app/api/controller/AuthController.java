@@ -131,8 +131,7 @@ public class AuthController {
         UserAccount user = userAuthService.requireUser(session.getUserId());
         session = authSessionService.switchActiveOrganization(
                 session, user, body.getOrganizationId().trim(), user.isPlatformAdmin());
-        // Same session, same raw token: refresh the cookie so the browser keeps the active settings.
-        authSessionService.writeSessionCookie(response, token);
+        // Switching a tenant does not renew the cookie or extend the server-side expiry.
         return userAuthService.buildMeResponse(user, session);
     }
 

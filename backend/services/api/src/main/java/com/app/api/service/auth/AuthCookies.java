@@ -8,7 +8,6 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseCookie;
 
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.Optional;
 
 /**
@@ -23,8 +22,8 @@ public final class AuthCookies {
     /**
      * Sets a cookie. A null {@code maxAge} produces a browser-session cookie.
      *
-     * <p>Secure must be false while the site is served over plain HTTP (local development or an Nginx
-     * front end without TLS), otherwise browsers silently drop the cookie. Keep it true behind HTTPS.
+     * <p>OAuth validates Secure, root Path, SameSite=Lax and a __Host- name at startup.
+     * Only explicit local DEMO may use non-Secure cookies.
      */
     public static void write(
             HttpServletResponse response, AuthProperties authProperties, String name, String value, Duration maxAge) {
@@ -45,16 +44,24 @@ public final class AuthCookies {
         write(response, authProperties, name, "", Duration.ZERO);
     }
 
-    /** Returns the first non-blank value of the named cookie. */
+    /** Exactly one canonical token; duplicate names fail closed even if a value is blank. */
     public static Optional<String> read(HttpServletRequest request, String name) {
         Cookie[] cookies = request.getCookies();
         if (cookies == null) {
             return Optional.empty();
         }
-        return Arrays.stream(cookies)
-                .filter(c -> name.equals(c.getName()))
-                .map(Cookie::getValue)
-                .filter(value -> value != null && !value.isBlank())
-                .findFirst();
+        String found = null;
+        boolean seen = false;
+        for (Cookie cookie : cookies) {
+            if (!name.equals(cookie.getName())) {
+                continue;
+            }
+            if (seen || !AuthTokens.isCanonicalToken(cookie.getValue())) {
+                return Optional.empty();
+            }
+            seen = true;
+            found = cookie.getValue();
+        }
+        return Optional.ofNullable(found);
     }
 }

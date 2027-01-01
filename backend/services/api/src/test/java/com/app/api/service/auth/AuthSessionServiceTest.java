@@ -19,12 +19,18 @@ import java.time.Instant;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class AuthSessionServiceTest {
+    private static final String OLD_TOKEN = "A".repeat(43);
+    private static final String RAW_TOKEN = "B".repeat(42) + "A";
 
     @Mock
     private AuthSessionRepository sessionRepository;
@@ -69,38 +75,47 @@ class AuthSessionServiceTest {
     void startSession_revokesPresentedSessionAndIssuesNewToken() {
         when(sessionRepository.save(any(AuthSession.class))).thenAnswer(inv -> inv.getArgument(0));
         MockHttpServletRequest request = new MockHttpServletRequest();
-        request.setCookies(new Cookie(authProperties.getSessionCookieName(), "old-token"));
+        request.setCookies(new Cookie(authProperties.getSessionCookieName(), OLD_TOKEN));
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         AuthSession session = service.startSession(request, response, user(), "org-1");
 
-        verify(sessionRepository).deleteById(AuthTokens.sha256Hex("old-token"));
+        verify(sessionRepository).deleteById(AuthTokens.sha256Hex(OLD_TOKEN));
         String newToken = cookieValue(response, authProperties.getSessionCookieName());
-        assertThat(newToken).isNotEqualTo("old-token");
+        assertThat(newToken).isNotEqualTo(OLD_TOKEN);
         assertThat(session.getId()).isEqualTo(AuthTokens.sha256Hex(newToken));
     }
 
     @Test
     void findValidSession_looksUpByHashAndRejectsExpiredSession() {
-        when(sessionRepository.findById(AuthTokens.sha256Hex("raw-token")))
+        when(sessionRepository.findById(AuthTokens.sha256Hex(RAW_TOKEN)))
                 .thenReturn(Optional.of(session(Instant.now().minusSeconds(1))));
 
-        assertThat(service.findValidSession("raw-token")).isEmpty();
+        assertThat(service.findValidSession(RAW_TOKEN)).isEmpty();
     }
 
     @Test
     void findValidSession_acceptsUnexpiredSession() {
-        when(sessionRepository.findById(AuthTokens.sha256Hex("raw-token")))
+        when(sessionRepository.findById(AuthTokens.sha256Hex(RAW_TOKEN)))
                 .thenReturn(Optional.of(session(Instant.now().plusSeconds(600))));
 
-        assertThat(service.findValidSession("raw-token")).isPresent();
+        assertThat(service.findValidSession(RAW_TOKEN)).isPresent();
     }
 
     @Test
     void revokeSession_deletesByHashOfToken() {
-        service.revokeSession("raw-token");
+        service.revokeSession(RAW_TOKEN);
 
-        verify(sessionRepository).deleteById(AuthTokens.sha256Hex("raw-token"));
+        verify(sessionRepository).deleteById(AuthTokens.sha256Hex(RAW_TOKEN));
+    }
+
+    @Test
+    void malformedRawTokensDoNotLookUpOrRevokeAnySession() {
+        for (String invalid : new String[]{null, "old-token", "A".repeat(42) + "B", "A".repeat(1000)}) {
+            assertThat(service.findValidSession(invalid)).isEmpty();
+            service.revokeSession(invalid);
+        }
+        verifyNoInteractions(sessionRepository);
     }
 
     @Test
@@ -109,6 +124,63 @@ class AuthSessionServiceTest {
         when(sessionRepository.deleteByUserId(userId)).thenReturn(3L);
 
         assertThat(service.revokeAllSessionsForUser(userId)).isEqualTo(3L);
+    }
+
+    @Test
+    void switchOrganizationCannotRestoreRevokedSessionOrRefreshCookie() {
+        var stale = session(Instant.now().plusSeconds(600));
+        stale.setActiveOrganizationId("old-org");
+        var user = new UserAccount();
+        user.setId(stale.getUserId());
+        when(sessionRepository.switchLiveOrganization(eq(stale.getId()), eq(user.getId()),
+                eq("old-org"), any(Instant.class), eq("new-org"))).thenReturn(0L);
+        assertThatThrownBy(() -> service.switchActiveOrganization(stale, user, "new-org", false))
+                .isInstanceOf(com.app.common.exception.UnauthorizedException.class);
+        verify(sessionRepository, never()).save(any(AuthSession.class));
+        assertThat(stale.getActiveOrganizationId()).isEqualTo("old-org");
+    }
+
+    @Test
+    void switchOrganizationReturnsCurrentStoredSessionAndPreservesOriginalExpiry() {
+        var stale = session(Instant.now().plusSeconds(600));
+        stale.setActiveOrganizationId("old-org");
+        var user = new UserAccount();
+        user.setId(stale.getUserId());
+        var persisted = session(stale.getExpiresAt());
+        persisted.setUserId(user.getId());
+        persisted.setActiveOrganizationId("new-org");
+        when(sessionRepository.switchLiveOrganization(eq(stale.getId()), eq(user.getId()),
+                eq("old-org"), any(Instant.class), eq("new-org"))).thenReturn(1L);
+        when(sessionRepository.findById(stale.getId())).thenReturn(Optional.of(persisted));
+        assertThat(service.switchActiveOrganization(stale, user, "new-org", false)).isSameAs(persisted);
+        assertThat(persisted.getExpiresAt()).isEqualTo(stale.getExpiresAt());
+        verify(sessionRepository, never()).save(any(AuthSession.class));
+    }
+
+    @Test
+    void sameOrganizationSwitchRechecksSessionAndRejectsRevokedSnapshot() {
+        var stale = session(Instant.now().plusSeconds(600));
+        stale.setActiveOrganizationId("same-org");
+        var user = new UserAccount();
+        user.setId(stale.getUserId());
+        when(sessionRepository.findById(stale.getId())).thenReturn(Optional.empty());
+        assertThatThrownBy(() -> service.switchActiveOrganization(stale, user, "same-org", false))
+                .isInstanceOf(com.app.common.exception.UnauthorizedException.class);
+        verify(sessionRepository, never()).switchLiveOrganization(any(), any(), any(), any(), any());
+        verify(sessionRepository, never()).save(any(AuthSession.class));
+    }
+
+    @Test
+    void expiredAndForeignSessionRejectBeforeTenantCheckOrPersistence() {
+        var expired = session(Instant.now().minusSeconds(1));
+        var user = new UserAccount();
+        user.setId(expired.getUserId());
+        assertThatThrownBy(() -> service.switchActiveOrganization(expired, user, "org", false))
+                .isInstanceOf(com.app.common.exception.UnauthorizedException.class);
+        var foreign = session(Instant.now().plusSeconds(600));
+        assertThatThrownBy(() -> service.switchActiveOrganization(foreign, user, "org", false))
+                .isInstanceOf(com.app.common.exception.UnauthorizedException.class);
+        verifyNoInteractions(sessionRepository, membershipService);
     }
 
     private static UserAccount user() {
