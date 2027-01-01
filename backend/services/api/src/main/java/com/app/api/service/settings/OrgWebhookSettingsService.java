@@ -1,6 +1,6 @@
 package com.app.api.service.settings;
 
-import com.app.api.context.AuthContext;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.api.dto.OrgWebhookSettingsResponse;
 import com.app.api.dto.OrgWebhookSettingsUpdateRequest;
 import com.app.api.service.organization.OrganizationAccess;
@@ -8,19 +8,16 @@ import com.app.common.entity.Organization;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.settings.OrgWebhookSettings;
 import com.app.persistence.repository.OrganizationRepository;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import java.util.HashMap;
+import java.time.Instant;
 import java.util.Map;
 
 /**
  * Organization webhook policy, stored under {@code Organization.settings.webhooks}
  * (the same pattern as appearance and MCP settings).
  */
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrgWebhookSettingsService {
@@ -29,7 +26,7 @@ public class OrgWebhookSettingsService {
 
     private final OrganizationRepository organizationRepository;
     private final OrganizationAccess organizationAccess;
-    private final ObjectMapper objectMapper;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public OrgWebhookSettingsResponse getSettings() {
         return toResponse(load(organizationAccess.requireOrganization()));
@@ -37,6 +34,7 @@ public class OrgWebhookSettingsService {
 
     /** Authorization (organization administrator) is enforced by the calling controller. */
     public OrgWebhookSettingsResponse updateSettings(OrgWebhookSettingsUpdateRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         if (request.getAllowOpenWebhooks() == null) {
             throw new ValidationException("allowOpenWebhooks is required");
         }
@@ -44,15 +42,12 @@ public class OrgWebhookSettingsService {
         OrgWebhookSettings settings = load(org);
         settings.setAllowOpenWebhooks(request.getAllowOpenWebhooks());
 
-        Map<String, Object> settingsMap = org.getSettings() != null
-                ? new HashMap<>(org.getSettings())
-                : new HashMap<>();
-        settingsMap.put(SETTINGS_KEY, settings);
-        org.setSettings(settingsMap);
-        organizationRepository.save(org);
-
-        log.info("Open webhooks set to {} for organization {} by user {}",
-                settings.isAllowOpenWebhooks(), org.getId(), AuthContext.requireUserId().toHexString());
+        Long revision = org.getSettingsRevision();
+        long next = OrganizationSettingsRevision.next(revision);
+        Instant now = Instant.now();
+        OrganizationSettingsRevision.requireUpdated(org.getSettings() == null
+                ? organizationRepository.initializeWebhookSettings(org.getId(), revision, settings, next, now)
+                : organizationRepository.compareAndSetWebhookSettings(org.getId(), revision, settings, next, now));
         return toResponse(settings);
     }
 
@@ -72,10 +67,10 @@ public class OrgWebhookSettingsService {
 
     private OrgWebhookSettings load(Organization org) {
         Object raw = org.getSettings() != null ? org.getSettings().get(SETTINGS_KEY) : null;
-        if (raw == null) {
-            return OrgWebhookSettings.builder().build();
-        }
-        return objectMapper.convertValue(raw, OrgWebhookSettings.class);
+        // Malformed/string-coerced flags must never enable unauthenticated webhooks.
+        boolean allowed = raw instanceof OrgWebhookSettings typed ? typed.isAllowOpenWebhooks()
+                : raw instanceof Map<?, ?> map && Boolean.TRUE.equals(map.get("allowOpenWebhooks"));
+        return OrgWebhookSettings.builder().allowOpenWebhooks(allowed).build();
     }
 
     private OrgWebhookSettingsResponse toResponse(OrgWebhookSettings settings) {

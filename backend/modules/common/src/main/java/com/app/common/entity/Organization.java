@@ -15,4 +15,6 @@ import java.util.Map;
 public class Organization extends BaseModel {
     private String name;
     private Map<String, Object> settings;
+    /** Server-managed optimistic revision for typed organization settings updates; null for legacy rows. */
+    private Long settingsRevision;
 }

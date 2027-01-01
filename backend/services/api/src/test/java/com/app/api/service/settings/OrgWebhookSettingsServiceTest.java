@@ -1,12 +1,17 @@
 package com.app.api.service.settings;
 
 import com.app.api.context.AuthContext;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
+import com.app.common.model.settings.OrgWebhookSettings;
+import java.time.Instant;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.never;
 import com.app.api.dto.OrgWebhookSettingsUpdateRequest;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.entity.Organization;
 import com.app.common.exception.ValidationException;
 import com.app.persistence.repository.OrganizationRepository;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -39,7 +44,8 @@ class OrgWebhookSettingsServiceTest {
 
     @BeforeEach
     void setUp() {
-        service = new OrgWebhookSettingsService(organizationRepository, organizationAccess, new ObjectMapper());
+        service = new OrgWebhookSettingsService(organizationRepository, organizationAccess,
+                new WorkflowSourceWriteGuard(new WorkflowApiProperties()));
     }
 
     @AfterEach
@@ -62,11 +68,12 @@ class OrgWebhookSettingsServiceTest {
 
         OrgWebhookSettingsUpdateRequest request = new OrgWebhookSettingsUpdateRequest();
         request.setAllowOpenWebhooks(true);
-        service.updateSettings(request);
-
-        verify(organizationRepository).save(org);
-        assertTrue(org.getSettings().containsKey("webhooks"));
-        assertTrue(service.getSettings().isAllowOpenWebhooks());
+        when(organizationRepository.initializeWebhookSettings(eq("org-1"), isNull(), any(OrgWebhookSettings.class),
+                eq(1L), any(Instant.class))).thenReturn(1L);
+        assertTrue(service.updateSettings(request).isAllowOpenWebhooks());
+        verify(organizationRepository).initializeWebhookSettings(eq("org-1"), isNull(),
+                argThat(OrgWebhookSettings::isAllowOpenWebhooks), eq(1L), any(Instant.class));
+        verify(organizationRepository, never()).save(any());
     }
 
     @Test
@@ -83,6 +90,30 @@ class OrgWebhookSettingsServiceTest {
         when(organizationRepository.findById("org-1")).thenReturn(Optional.of(organization("org-1", settings)));
 
         assertTrue(service.isOpenWebhooksAllowed("org-1"));
+    }
+
+    @Test
+    void malformedOrCoercedFlagsNeverEnableOpenWebhooks() {
+        when(organizationRepository.findById("org-1")).thenReturn(
+                Optional.of(organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", "true")))),
+                Optional.of(organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", 1)))),
+                Optional.of(organization("org-1", Map.of("webhooks", "true"))));
+        assertFalse(service.isOpenWebhooksAllowed("org-1"));
+        assertFalse(service.isOpenWebhooksAllowed("org-1"));
+        assertFalse(service.isOpenWebhooksAllowed("org-1"));
+    }
+
+    @Test
+    void stalePolicyCannotBeReturnedAsSuccessful() {
+        Organization org = organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", false)));
+        org.setSettingsRevision(5L);
+        when(organizationAccess.requireOrganization()).thenReturn(org);
+        OrgWebhookSettingsUpdateRequest request = new OrgWebhookSettingsUpdateRequest();
+        request.setAllowOpenWebhooks(true);
+        assertThrows(ValidationException.class, () -> service.updateSettings(request));
+        verify(organizationRepository).compareAndSetWebhookSettings(eq("org-1"), eq(5L),
+                argThat(OrgWebhookSettings::isAllowOpenWebhooks), eq(6L), any(Instant.class));
+        verify(organizationRepository, never()).save(any());
     }
 
     @Test

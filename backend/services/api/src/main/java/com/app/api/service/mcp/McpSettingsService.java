@@ -1,6 +1,8 @@
 package com.app.api.service.mcp;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
+import com.app.api.service.settings.OrganizationSettingsRevision;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.dto.McpRegenerateTokenResponse;
 import com.app.api.dto.McpSettingsResponse;
@@ -19,9 +21,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
-import java.util.HashMap;
+import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -35,6 +36,7 @@ public class McpSettingsService {
     private final WorkflowApiProperties apiProperties;
     private final ObjectMapper objectMapper;
     private final EncryptionService encryptionService;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
     private final SecureRandom secureRandom = new SecureRandom();
 
     public McpSettingsResponse getSettings() {
@@ -43,7 +45,9 @@ public class McpSettingsService {
     }
 
     public McpSettingsResponse updateSettings(McpSettingsUpdateRequest request) {
-        McpSettings current = loadSettings();
+        sourceWriteGuard.requireLegacyWrites();
+        Organization organization = organizationAccess.requireOrganization();
+        McpSettings current = loadSettings(organization);
 
         if (request.getEnabled() != null) {
             if (request.getEnabled()) {
@@ -65,15 +69,17 @@ public class McpSettingsService {
             current.setAllowStdioTransport(request.getAllowStdioTransport());
         }
 
-        saveSettings(current);
+        saveSettings(organization, current);
         return toResponse(current);
     }
 
     public McpRegenerateTokenResponse regenerateToken() {
-        McpSettings current = loadSettings();
+        sourceWriteGuard.requireLegacyWrites();
+        Organization organization = organizationAccess.requireOrganization();
+        McpSettings current = loadSettings(organization);
         String plaintext = generateToken();
         current.setAuthTokenEncrypted(encryptionService.encrypt(plaintext));
-        saveSettings(current);
+        saveSettings(organization, current);
         return McpRegenerateTokenResponse.builder().token(plaintext).build();
     }
 
@@ -134,6 +140,10 @@ public class McpSettingsService {
             return defaultSettings();
         }
 
+        return loadSettings(org);
+    }
+
+    private McpSettings loadSettings(Organization org) {
         Object raw = org.getSettings() != null ? org.getSettings().get(SETTINGS_KEY) : null;
         if (raw == null) {
             return defaultSettings();
@@ -141,15 +151,13 @@ public class McpSettingsService {
         return objectMapper.convertValue(raw, McpSettings.class);
     }
 
-    private void saveSettings(McpSettings settings) {
-        Organization org = organizationAccess.requireOrganization();
-
-        Map<String, Object> settingsMap = org.getSettings() != null
-                ? new HashMap<>(org.getSettings())
-                : new HashMap<>();
-        settingsMap.put(SETTINGS_KEY, settings);
-        org.setSettings(settingsMap);
-        organizationRepository.save(org);
+    private void saveSettings(Organization org, McpSettings settings) {
+        Long revision = org.getSettingsRevision();
+        long next = OrganizationSettingsRevision.next(revision);
+        Instant now = Instant.now();
+        OrganizationSettingsRevision.requireUpdated(org.getSettings() == null
+                ? organizationRepository.initializeMcpSettings(org.getId(), revision, settings, next, now)
+                : organizationRepository.compareAndSetMcpSettings(org.getId(), revision, settings, next, now));
     }
 
     private McpSettings defaultSettings() {

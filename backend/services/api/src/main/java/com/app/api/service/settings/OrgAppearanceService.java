@@ -1,6 +1,7 @@
 package com.app.api.service.settings;
 
 import com.app.api.dto.OrgAppearanceResponse;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.api.dto.OrgAppearanceUpdateRequest;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.entity.Organization;
@@ -12,8 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.net.URI;
-import java.util.HashMap;
-import java.util.Map;
+import java.time.Instant;
 import java.util.Set;
 
 @Service
@@ -28,13 +28,16 @@ public class OrgAppearanceService {
     private final OrganizationRepository organizationRepository;
     private final OrganizationAccess organizationAccess;
     private final ObjectMapper objectMapper;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public OrgAppearanceResponse getAppearance() {
-        return toResponse(loadSettings());
+        return toResponse(loadSettings(organizationAccess.requireOrganization()));
     }
 
     public OrgAppearanceResponse updateAppearance(OrgAppearanceUpdateRequest request) {
-        OrgAppearanceSettings current = loadSettings();
+        sourceWriteGuard.requireLegacyWrites();
+        Organization organization = organizationAccess.requireOrganization();
+        OrgAppearanceSettings current = loadSettings(organization);
         if (request.getAccentPresetId() != null) {
             String preset = request.getAccentPresetId().trim();
             if (!ALLOWED_PRESETS.contains(preset)) {
@@ -49,7 +52,12 @@ public class OrgAppearanceService {
         if (request.getLockAccent() != null) {
             current.setLockAccent(request.getLockAccent());
         }
-        saveSettings(current);
+        Long revision = organization.getSettingsRevision();
+        long next = OrganizationSettingsRevision.next(revision);
+        Instant now = Instant.now();
+        OrganizationSettingsRevision.requireUpdated(organization.getSettings() == null
+                ? organizationRepository.initializeAppearanceSettings(organization.getId(), revision, current, next, now)
+                : organizationRepository.compareAndSetAppearanceSettings(organization.getId(), revision, current, next, now));
         return toResponse(current);
     }
 
@@ -68,23 +76,12 @@ public class OrgAppearanceService {
         }
     }
 
-    private OrgAppearanceSettings loadSettings() {
-        Organization org = organizationAccess.requireOrganization();
+    private OrgAppearanceSettings loadSettings(Organization org) {
         Object raw = org.getSettings() != null ? org.getSettings().get(SETTINGS_KEY) : null;
         if (raw == null) {
             return defaultSettings();
         }
         return objectMapper.convertValue(raw, OrgAppearanceSettings.class);
-    }
-
-    private void saveSettings(OrgAppearanceSettings settings) {
-        Organization org = organizationAccess.requireOrganization();
-        Map<String, Object> settingsMap = org.getSettings() != null
-                ? new HashMap<>(org.getSettings())
-                : new HashMap<>();
-        settingsMap.put(SETTINGS_KEY, settings);
-        org.setSettings(settingsMap);
-        organizationRepository.save(org);
     }
 
     private OrgAppearanceSettings defaultSettings() {

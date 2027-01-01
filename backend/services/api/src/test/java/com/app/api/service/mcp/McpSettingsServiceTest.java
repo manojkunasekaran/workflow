@@ -1,6 +1,10 @@
 package com.app.api.service.mcp;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
+import com.app.common.model.settings.McpSettings;
+import java.time.Instant;
+import static org.mockito.ArgumentMatchers.*;
 import com.app.api.dto.McpSettingsUpdateRequest;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.entity.Organization;
@@ -24,7 +28,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -48,7 +51,8 @@ class McpSettingsServiceTest {
     void setUp() {
         WorkflowApiProperties properties = new WorkflowApiProperties();
         service = new McpSettingsService(
-                organizationRepository, organizationAccess, properties, new ObjectMapper(), encryptionService);
+                organizationRepository, organizationAccess, properties, new ObjectMapper(), encryptionService,
+                new WorkflowSourceWriteGuard(properties));
         org = new Organization();
         org.setId("org-1");
         org.setSettings(new HashMap<>());
@@ -104,7 +108,8 @@ class McpSettingsServiceTest {
 
     @Test
     void regenerateToken_returnsPlaintextAndPersistsEncrypted() {
-        when(organizationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        when(organizationRepository.compareAndSetMcpSettings(eq("org-1"), isNull(), any(McpSettings.class),
+                eq(1L), any(Instant.class))).thenReturn(1L);
         when(encryptionService.encrypt(any())).thenAnswer(inv -> "enc_" + inv.getArgument(0));
 
         var response = service.regenerateToken();
@@ -112,6 +117,20 @@ class McpSettingsServiceTest {
         assertNotNull(response.getToken());
         assertTrue(response.getToken().startsWith("mcp_"));
         verify(encryptionService).encrypt(response.getToken());
+        verify(organizationRepository).compareAndSetMcpSettings(eq("org-1"), isNull(),
+                argThat(settings -> ("enc_" + response.getToken()).equals(settings.getAuthTokenEncrypted())),
+                eq(1L), any(Instant.class));
+        verify(organizationRepository, never()).save(any());
+    }
+
+    @Test
+    void staleTokenRegenerationDoesNotReturnPlaintextOrOverwriteNewerSettings() {
+        org.setSettingsRevision(5L);
+        when(encryptionService.encrypt(any())).thenAnswer(inv -> "enc_" + inv.getArgument(0));
+        assertThrows(ValidationException.class, () -> service.regenerateToken());
+        verify(organizationRepository).compareAndSetMcpSettings(eq("org-1"), eq(5L),
+                any(McpSettings.class), eq(6L), any(Instant.class));
+        verify(organizationRepository, never()).save(any());
     }
 
     @Test
