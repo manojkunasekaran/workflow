@@ -179,7 +179,7 @@ describe('Public form identity and completion lifecycle', () => {
         await screen.findByRole('heading', { name: 'Submit here' });
         fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
         expect(await screen.findByRole('heading', { name: 'Thank you' })).toBeInTheDocument();
-        expect(navigateToPublicFormCompletion).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(navigateToPublicFormCompletion).toHaveBeenCalledTimes(1));
         expect(navigateToPublicFormCompletion).toHaveBeenCalledWith('/current-done');
     });
 
@@ -187,7 +187,7 @@ describe('Public form identity and completion lifecycle', () => {
         vi.mocked(fetchPublicForm).mockResolvedValue(complete('/done'));
         render(<StrictMode>{app()}</StrictMode>);
         expect(await screen.findByRole('heading', { name: 'Thank you' })).toBeInTheDocument();
-        expect(navigateToPublicFormCompletion).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(navigateToPublicFormCompletion).toHaveBeenCalledTimes(1));
         expect(navigateToPublicFormCompletion).toHaveBeenCalledWith('/done');
     });
 });
