@@ -507,6 +507,7 @@ public abstract class E2eTestBase {
                     "workflow.messaging.enabled=false",
                     "workflow.execution-events.enabled=false",
                     "workflow.crypto.encryption-key=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+                    "workflow.auth.mode=demo",
                     "workflow.auth.cookie.secure=false",
                     "workflow.ratelimit.enabled=false",
                     "workflow.security.enabled=true",

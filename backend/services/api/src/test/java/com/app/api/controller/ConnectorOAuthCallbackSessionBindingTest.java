@@ -95,6 +95,8 @@ class ConnectorOAuthCallbackSessionBindingTest {
         membershipService = mock(OrganizationMembershipService.class);
         authProperties = new AuthProperties();
         authProperties.setMode(AuthMode.OAUTH);
+        authProperties.getOauth().setClientId("synthetic-client");
+        authProperties.getOauth().setClientSecret("synthetic-secret");
         controller = new ConnectorOAuthController(
                 connectorRegistry,
                 organizationRepository,
@@ -106,7 +108,9 @@ class ConnectorOAuthCallbackSessionBindingTest {
                 mock(EncryptionService.class),
                 organizationAccess,
                 authSessionService,
-                new UserAuthService(userAccountRepository, organizationRepository, membershipService, authProperties),
+                new UserAuthService(userAccountRepository, organizationRepository, membershipService, authProperties,
+                        mock(com.app.api.service.WorkflowSourceWriteGuard.class),
+                        mock(com.app.persistence.repository.AuthSessionRepository.class)),
                 membershipService,
                 new WorkflowSecurityProperties());
         when(stateRepository.findById(STATE_ID)).thenReturn(Optional.of(pendingState()));

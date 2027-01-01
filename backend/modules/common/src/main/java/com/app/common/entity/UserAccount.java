@@ -23,6 +23,8 @@ public class UserAccount {
     private String providerUserId;
 
     private String email;
+    /** Last email verification claim from the trusted OAuth provider; legacy null fails closed. */
+    private Boolean oauthEmailVerified;
     private String displayName;
     private String pictureUrl;
 

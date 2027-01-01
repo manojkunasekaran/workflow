@@ -38,7 +38,8 @@ class AuthModeControllerContractTest {
     private final OrganizationMembershipService memberships = mock(OrganizationMembershipService.class);
     private final OrganizationMembershipRepository membershipRepository = mock(OrganizationMembershipRepository.class);
     private final AuthSessionService sessions = mock(AuthSessionService.class);
-    private final UserAuthService users = new UserAuthService(accounts, organizations, memberships, properties);
+    private final UserAuthService users = new UserAuthService(accounts, organizations, memberships, properties,
+            mock(com.app.api.service.WorkflowSourceWriteGuard.class), mock(AuthSessionRepository.class));
 
     private MockMvc mvc(UserAuthService auth) {
         return MockMvcBuilders.standaloneSetup(new AuthController(
@@ -113,9 +114,15 @@ class AuthModeControllerContractTest {
     @Test
     void oauthAccountRetainsAccessThroughExistingAuthenticatedEntryPoints() throws Exception {
         properties.setMode(AuthMode.OAUTH);
+        properties.getOauth().setClientId("synthetic-client");
+        properties.getOauth().setClientSecret("synthetic-secret");
         UserAccount admin = new UserAccount();
         admin.setId(new ObjectId());
         admin.setSignInMethod(SignInMethod.OAUTH);
+        admin.setProviderUserId("verified-sub");
+        admin.setEmail("admin@example.com");
+        admin.setOauthEmailVerified(true);
+        properties.setPlatformAdminIdentities(java.util.List.of("verified-sub=admin@example.com"));
         admin.setPlatformAdmin(true);
         AuthSession session = new AuthSession();
         session.setId("synthetic-oauth-session");
@@ -135,5 +142,13 @@ class AuthModeControllerContractTest {
         filter.doFilter(request, response, chain);
         verify(chain).doFilter(request, response);
         assertEquals(200, response.getStatus());
+
+        // The same existing session loses platform authority as soon as the configured identity is removed.
+        properties.setPlatformAdminIdentities(java.util.List.of());
+        var denied = new MockHttpServletResponse();
+        FilterChain deniedChain = mock(FilterChain.class);
+        filter.doFilter(new MockHttpServletRequest("GET", "/admin/organizations"), denied, deniedChain);
+        assertEquals(403, denied.getStatus());
+        verifyNoInteractions(deniedChain);
     }
 }

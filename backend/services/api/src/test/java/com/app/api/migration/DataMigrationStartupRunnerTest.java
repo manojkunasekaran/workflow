@@ -89,9 +89,17 @@ class DataMigrationStartupRunnerTest {
     @Mock private IndexOperations secondaryIndexOps;
 
     private DataMigrationStartupRunner runner;
+    private com.app.api.config.AuthProperties authProperties;
+    private com.app.api.config.properties.WorkflowApiProperties workflowApiProperties;
+    @Mock private IndexOperations accountIndexOps;
+    @Mock private IndexOperations memberIndexOps;
+    @Mock private IndexOperations historyIndexOps;
 
     @BeforeEach
     void setUp() {
+        authProperties = new com.app.api.config.AuthProperties();
+        authProperties.setMode(com.app.common.auth.AuthMode.DEMO);
+        workflowApiProperties = new com.app.api.config.properties.WorkflowApiProperties();
         runner = new DataMigrationStartupRunner(
                 organizationRepository,
                 membershipRepository,
@@ -109,7 +117,7 @@ class DataMigrationStartupRunnerTest {
                 formSubmissionRepository,
                 connectorManifestRepository,
                 authSessionRepository,
-                oauthStateRepository);
+                oauthStateRepository, authProperties, workflowApiProperties);
 
         lenient().when(organizationRepository.existsById("default-org")).thenReturn(false);
         lenient().when(organizationRepository.existsById("platform-admin-org")).thenReturn(true);
@@ -123,6 +131,36 @@ class DataMigrationStartupRunnerTest {
         lenient().when(membershipRepository.findByUserId(any())).thenReturn(List.of());
         lenient().when(membershipRepository.findByUserIdAndOrganizationId(any(), any()))
                 .thenReturn(Optional.empty());
+    }
+
+    @Test
+    void oauthStartupNeverSeedsDemoOrReassignsAccountsAndDoesNotMoveLegacyData() {
+        authProperties.setMode(com.app.common.auth.AuthMode.OAUTH);
+        runner.runMigrations();
+        runner.runMigrations();
+        verifyNoInteractions(userAccountRepository, membershipRepository, credentialRepository,
+                integrationRepository, executionRepository, authSessionRepository, triggerActivationService);
+        verify(organizationRepository, never()).save(any());
+        verify(workflowDefinitionRepository, never()).save(any());
+    }
+
+    @Test
+    void oauthStartupRejectsLegacyUnpinnedWorkflowWithoutPublishingIt() {
+        authProperties.setMode(com.app.common.auth.AuthMode.OAUTH);
+        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(activeLegacy("unreconciled")));
+        assertThatThrownBy(runner::runMigrations).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("reconcile before secure startup");
+        verify(workflowDefinitionRepository, never()).save(any());
+        verify(workflowVersionRepository, never()).insert(any());
+        verifyNoInteractions(userAccountRepository, membershipRepository, triggerActivationService);
+    }
+
+    @Test
+    void durableSourceModeNeverRunsLegacyStartupWriters() {
+        workflowApiProperties.setSourceWriterMode(com.app.api.config.properties.WorkflowApiProperties.SourceWriterMode.DURABLE_REQUIRED);
+        runner.runMigrations();
+        verifyNoInteractions(organizationRepository, userAccountRepository, membershipRepository, triggerActivationService);
+        verify(workflowDefinitionRepository, never()).save(any());
     }
 
     @Test
@@ -408,6 +446,19 @@ class DataMigrationStartupRunnerTest {
         when(workflowVersionRepository.insert(any(WorkflowVersion.class))).thenAnswer(inv -> inv.getArgument(0));
         when(workflowDefinitionRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
+        when(mongoTemplate.indexOps(CollectionNames.USER_ACCOUNTS)).thenReturn(accountIndexOps);
+        when(accountIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("signInMethod", Sort.Direction.ASC), IndexField.create("providerUserId", Sort.Direction.ASC)),
+                "auth_provider_identity_unique", true, false, null)));
+        when(mongoTemplate.indexOps(CollectionNames.ORGANIZATION_MEMBERSHIPS)).thenReturn(memberIndexOps);
+        when(memberIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("userId", Sort.Direction.ASC), IndexField.create("organizationId", Sort.Direction.ASC)),
+                "manual_admission_member_org_unique", true, false, null)));
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_EXECUTIONS)).thenReturn(historyIndexOps);
+        when(historyIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("organizationId", Sort.Direction.ASC), IndexField.create("targetTaskId", Sort.Direction.ASC),
+                IndexField.create("startTime", Sort.Direction.DESC), IndexField.create("_id", Sort.Direction.DESC)),
+                "execution_history_org_root_start_id", false, false, null)));
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_AUDIT_LOGS)).thenReturn(secondaryIndexOps);
         when(mongoTemplate.indexOps(CollectionNames.TRIGGER_MCP_LOGS)).thenReturn(secondaryIndexOps);
         when(versionIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(

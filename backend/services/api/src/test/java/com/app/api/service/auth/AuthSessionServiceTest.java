@@ -38,7 +38,8 @@ class AuthSessionServiceTest {
     @BeforeEach
     void setUp() {
         authProperties = new AuthProperties();
-        service = new AuthSessionService(sessionRepository, authProperties, membershipService);
+        service = new AuthSessionService(sessionRepository, authProperties, membershipService,
+                org.mockito.Mockito.mock(com.app.api.service.WorkflowSourceWriteGuard.class));
     }
 
     @Test

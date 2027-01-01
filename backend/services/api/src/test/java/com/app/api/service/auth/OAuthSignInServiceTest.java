@@ -38,6 +38,7 @@ class OAuthSignInServiceTest {
         authProperties = new AuthProperties();
         authProperties.setMode(AuthMode.OAUTH);
         authProperties.getOauth().setClientId("test-client");
+        authProperties.getOauth().setClientSecret("synthetic-secret");
         restTemplate = mock(RestTemplate.class);
         service = new OAuthSignInService(authProperties, new MockEnvironment(), restTemplate);
     }

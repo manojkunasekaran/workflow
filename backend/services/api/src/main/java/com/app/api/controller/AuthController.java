@@ -166,6 +166,9 @@ public class AuthController {
     }
 
     private String resolveInitialOrganizationId(UserAccount user) {
+        if (user.getSignInMethod() == com.app.common.auth.SignInMethod.OAUTH) {
+            return userAuthService.initialOAuthOrganizationId(user);
+        }
         if (user.isPlatformAdmin()) {
             return "platform-admin-org";
         }

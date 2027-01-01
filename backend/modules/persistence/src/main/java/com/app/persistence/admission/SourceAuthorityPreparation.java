@@ -81,6 +81,11 @@ final class SourceAuthorityPreparation {
         requireTransaction(session);
         Objects.requireNonNull(context);
         Objects.requireNonNull(now);
+        // An OAuth non-operator membership cannot authorize new admission in
+        // either legacy reserved organization, even if the row survived migration.
+        if ("platform-admin-org".equals(context.organization()) || "demo-org".equals(context.organization())) {
+            return false;
+        }
         var authSession = db.getCollection(CollectionNames.AUTH_SESSIONS).find(session,
                         and(eq("_id",context.sessionHash()),eq("userId",context.actor()),
                                 eq("activeOrganizationId",context.organization())))

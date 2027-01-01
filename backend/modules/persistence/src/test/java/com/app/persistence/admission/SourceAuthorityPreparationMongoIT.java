@@ -118,6 +118,19 @@ class SourceAuthorityPreparationMongoIT {
                     s.abortTransaction();
                 }
                 accounts.updateOne(eq("_id",actor),set("platformAdmin",false));
+                for (String reserved : List.of("platform-admin-org", "demo-org")) {
+                    organizations.insertOne(new Document("_id", reserved));
+                    members.insertOne(new Document("_id",new ObjectId()).append("userId",actor)
+                            .append("organizationId",reserved).append("role","ORGANIZATION_ADMIN"));
+                    sessions.updateOne(eq("_id",hash),set("activeOrganizationId",reserved));
+                    try(ClientSession s=begin(client)) {
+                        var stale = new SourceAuthorityPreparation.BoundContext(actor,reserved,hash);
+                        assertFalse(preparation.hasCurrentOrganizationAdmin(s,stale,now));
+                        assertFalse(preparation.hasCurrentOrganizationMember(s,stale,now));
+                        s.abortTransaction();
+                    }
+                }
+                sessions.updateOne(eq("_id",hash),set("activeOrganizationId",org));
                 sessions.deleteOne(eq("_id",hash));
                 try(ClientSession s=begin(client)) {
                     assertFalse(preparation.hasCurrentOrganizationAdmin(s,bound,now));

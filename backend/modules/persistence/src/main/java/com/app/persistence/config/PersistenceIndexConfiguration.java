@@ -30,6 +30,21 @@ public class PersistenceIndexConfiguration {
             IndexField.create("workflowDefinitionId", Sort.Direction.ASC),
             IndexField.create("version", Sort.Direction.ASC));
 
+    private static final String HISTORY_INDEX_NAME = "execution_history_org_root_start_id";
+    private static final List<IndexField> HISTORY_INDEX_FIELDS = List.of(
+            IndexField.create("organizationId", Sort.Direction.ASC),
+            IndexField.create("targetTaskId", Sort.Direction.ASC),
+            IndexField.create("startTime", Sort.Direction.DESC),
+            IndexField.create("_id", Sort.Direction.DESC));
+    private static final String ACCOUNT_INDEX_NAME = "auth_provider_identity_unique";
+    private static final String MEMBERSHIP_INDEX_NAME = "manual_admission_member_org_unique";
+    private static final List<IndexField> ACCOUNT_INDEX_FIELDS = List.of(
+            IndexField.create("signInMethod", Sort.Direction.ASC),
+            IndexField.create("providerUserId", Sort.Direction.ASC));
+    private static final List<IndexField> MEMBERSHIP_INDEX_FIELDS = List.of(
+            IndexField.create("userId", Sort.Direction.ASC),
+            IndexField.create("organizationId", Sort.Direction.ASC));
+
     private final ObjectProvider<MongoTemplate> mongoTemplateProvider;
     private final WorkflowPersistenceProperties properties;
 
@@ -57,6 +72,11 @@ public class PersistenceIndexConfiguration {
                     .named(VERSION_INDEX_NAME));
         }
         verifyRequiredVersionIndex(versionIndexOps);
+        ensureRequiredIdentityIndex(mongoTemplate.indexOps(CollectionNames.USER_ACCOUNTS),
+                ACCOUNT_INDEX_NAME, ACCOUNT_INDEX_FIELDS, "signInMethod", "providerUserId");
+        ensureRequiredIdentityIndex(mongoTemplate.indexOps(CollectionNames.ORGANIZATION_MEMBERSHIPS),
+                MEMBERSHIP_INDEX_NAME, MEMBERSHIP_INDEX_FIELDS, "userId", "organizationId");
+        ensureRequiredHistoryIndex(mongoTemplate.indexOps(CollectionNames.WORKFLOW_EXECUTIONS));
 
         if (!properties.getIndexes().isEnsureOnStartup()) {
             return; // The database administrator is provisioning the other indexes externally.
@@ -82,6 +102,51 @@ public class PersistenceIndexConfiguration {
         } catch (Exception ex) {
             log.warn("Unable to ensure optional MongoDB indexes on startup: {}", ex.getMessage());
         }
+    }
+
+    private void ensureRequiredHistoryIndex(IndexOperations operations) {
+        try {
+            if (properties.getIndexes().isEnsureOnStartup()) {
+                operations.ensureIndex(new Index().on("organizationId", Sort.Direction.ASC)
+                        .on("targetTaskId", Sort.Direction.ASC).on("startTime", Sort.Direction.DESC)
+                        .on("_id", Sort.Direction.DESC)
+                        .collation(org.springframework.data.mongodb.core.query.Collation.simple())
+                        .named(HISTORY_INDEX_NAME));
+            }
+            if (operations.getIndexInfo().stream().anyMatch(index -> HISTORY_INDEX_NAME.equals(index.getName())
+                    && !index.isUnique() && !index.isSparse() && index.getPartialFilterExpression() == null
+                    && index.getExpireAfter().isEmpty() && HISTORY_INDEX_FIELDS.equals(index.getIndexFields())
+                    && index.getCollation().map(value -> "simple".equals(value.getString("locale"))).orElse(true))) {
+                return;
+            }
+        } catch (RuntimeException invalid) {
+            // Legacy malformed arrays or index conflicts can prevent compound index creation.
+            // Never delete or rewrite execution history or log raw Mongo diagnostics.
+        }
+        throw new IllegalStateException("Required execution history index is missing or invalid: "
+                + HISTORY_INDEX_NAME + "; reconcile execution field types/indexes before startup");
+    }
+
+    private void ensureRequiredIdentityIndex(IndexOperations operations, String name,
+                                             List<IndexField> expected, String first, String second) {
+        try {
+            if (properties.getIndexes().isEnsureOnStartup()) {
+                operations.ensureIndex(new Index().on(first, Sort.Direction.ASC)
+                        .on(second, Sort.Direction.ASC).unique()
+                        .collation(org.springframework.data.mongodb.core.query.Collation.simple()).named(name));
+            }
+            if (operations.getIndexInfo().stream().anyMatch(index -> name.equals(index.getName())
+                    && index.isUnique() && !index.isSparse() && index.getPartialFilterExpression() == null
+                    && index.getExpireAfter().isEmpty() && expected.equals(index.getIndexFields())
+                    && index.getCollation().map(value -> "simple".equals(value.getString("locale"))).orElse(true))) {
+                return;
+            }
+        } catch (RuntimeException invalid) {
+            // Mongo duplicate-key diagnostics may include actual identity data.
+            // Never attach that cause or silently deduplicate accounts/memberships.
+        }
+        throw new IllegalStateException("Required unique identity index is missing or invalid: "
+                + name + "; reconcile conflicting records/indexes before startup");
     }
 
     private void verifyRequiredVersionIndex(IndexOperations versionIndexOps) {

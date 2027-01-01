@@ -1,9 +1,11 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
+import com.app.persistence.repository.AuthSessionRepository;
+import org.springframework.dao.DuplicateKeyException;
 import com.app.api.dto.AuthMeResponse;
 import com.app.api.dto.AuthOrganizationSummary;
-import com.app.common.auth.AuthMode;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
 import com.app.common.entity.AuthSession;
@@ -18,7 +20,6 @@ import org.springframework.stereotype.Service;
 
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 
 @Service
 @RequiredArgsConstructor
@@ -28,6 +29,8 @@ public class UserAuthService {
     private final OrganizationRepository organizationRepository;
     private final OrganizationMembershipService membershipService;
     private final AuthProperties authProperties;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
+    private final AuthSessionRepository authSessionRepository;
 
     public UserAccount requireUser(ObjectId userId) {
         UserAccount user = userAccountRepository
@@ -37,11 +40,27 @@ public class UserAuthService {
         // in storage when the deployment switches to OAUTH; never authenticate those
         // accounts (including the platform-admin demo account) in production sign-in mode.
         // Missing or unrecognized provenance also fails closed outside DEMO mode.
-        if (!authProperties.isDemoSignInAvailable()
-                && (authProperties.getMode() != AuthMode.OAUTH || user.getSignInMethod() != SignInMethod.OAUTH)) {
+        if (!(authProperties.isOauthSignInAvailable() && user.getSignInMethod() == SignInMethod.OAUTH)
+                && !(authProperties.isDemoSignInAvailable() && user.getSignInMethod() == SignInMethod.DEMO)) {
             throw new UnauthorizedException("Sign in required.");
         }
+        if (user.getSignInMethod() == SignInMethod.OAUTH) {
+            // The persisted flag is only a sign-in grant, never current authority.
+            // A changed policy can remove privilege from every existing session.
+            if (user.isPlatformAdmin() && !hasConfiguredAuthority(user)) {
+                // Revocation is always restrictive, including cutover mode. No
+                // stale session may survive an observed authority removal.
+                authSessionRepository.deleteByUserId(userId);
+                user.setPlatformAdmin(false);
+            }
+        }
         return user;
+    }
+
+    private boolean hasConfiguredAuthority(UserAccount user) {
+        return user.getSignInMethod() == SignInMethod.OAUTH
+                && authProperties.isConfiguredPlatformAdmin(user.getProviderUserId(), user.getEmail(),
+                        Boolean.TRUE.equals(user.getOauthEmailVerified()));
     }
 
     public AuthMeResponse buildMeResponse(UserAccount user, AuthSession session) {
@@ -55,15 +74,14 @@ public class UserAuthService {
                 .platformAdmin(user.isPlatformAdmin())
                 .signInRequired(authProperties.isSignInRequired())
                 .authMode(authProperties.getMode())
-                .activeOrganizationId(session != null ? session.getActiveOrganizationId() : null)
+                .activeOrganizationId(session != null && organizations.stream()
+                        .anyMatch(org -> org.getId().equals(session.getActiveOrganizationId()))
+                        ? session.getActiveOrganizationId() : null)
                 .organizations(organizations)
                 .build();
     }
 
-    /**
-     * Creates or updates the account for an OAuth identity. Platform-admin rights are granted only through
-     * a verified email in {@code platformAdminEmails} or through the explicit first-user bootstrap flag.
-     */
+    /** The provider exchange is the only public entry point for OAuth identity updates. */
     public UserAccount upsertOAuthUser(OAuthSignInService.VerifiedOAuthIdentity identity) {
         if (!authProperties.isOauthSignInAvailable() || identity == null) {
             throw new UnauthorizedException("Sign in required.");
@@ -76,6 +94,10 @@ public class UserAuthService {
     // provider-exchange result above rather than supply a request-controlled verification flag.
     UserAccount upsertOAuthUser(
             String providerUserId, String email, boolean emailVerified, String displayName, String pictureUrl) {
+        if (!authProperties.isOauthSignInAvailable() || providerUserId == null || providerUserId.isBlank()) {
+            throw new UnauthorizedException("Sign in required.");
+        }
+        sourceWriteGuard.requireLegacyWrites();
         UserAccount user = userAccountRepository
                 .findBySignInMethodAndProviderUserId(SignInMethod.OAUTH, providerUserId)
                 .orElseGet(() -> {
@@ -85,64 +107,83 @@ public class UserAuthService {
                     created.setProviderUserId(providerUserId);
                     return created;
                 });
-
+        boolean previousPrivilege = user.isPlatformAdmin();
         user.setEmail(email);
+        user.setOauthEmailVerified(emailVerified);
         user.setDisplayName(displayName);
         user.setPictureUrl(pictureUrl);
+        user.setPlatformAdmin(hasConfiguredAuthority(user));
 
-        boolean bootstrapFirstUser = authProperties.isBootstrapFirstUserAsPlatformAdmin()
-                && !userAccountRepository.existsById(user.getId())
-                && userAccountRepository.count() == 0;
-        if (bootstrapFirstUser) {
-            user.setPlatformAdmin(true);
-        } else if (!user.isPlatformAdmin() && emailVerified && email != null && isPlatformAdminEmail(email)) {
-            user.setPlatformAdmin(true);
+        UserAccount saved;
+        try {
+            saved = userAccountRepository.save(user);
+        } catch (DuplicateKeyException concurrentSignIn) {
+            // The required unique provider identity index rejects a duplicate
+            // concurrent first login. Retry through a fresh provider exchange.
+            throw new UnauthorizedException("Sign-in could not be completed. Please try again.");
         }
-
-        UserAccount saved = userAccountRepository.save(user);
+        if (previousPrivilege != saved.isPlatformAdmin()) {
+            // Prevent old sessions from retaining/elevating newly changed authority.
+            authSessionRepository.deleteByUserId(saved.getId());
+        }
         ensureDefaultOrganization(saved);
         return saved;
     }
 
+    public String initialOAuthOrganizationId(UserAccount user) {
+        if (user.getSignInMethod() != SignInMethod.OAUTH) {
+            throw new UnauthorizedException("Sign in required.");
+        }
+        if (user.isPlatformAdmin() && hasConfiguredAuthority(user)) {
+            return DemoSignInService.DEFAULT_ORG_ID;
+        }
+        return membershipService.listOrganizationsForUser(user, false).stream()
+                .map(AuthOrganizationSummary::getId).findFirst()
+                .orElseThrow(() -> new UnauthorizedException("No organization available for this user."));
+    }
+
     public void ensureDefaultOrganizationForUser(UserAccount user) {
+        sourceWriteGuard.requireLegacyWrites();
         ensureDefaultOrganization(user);
     }
 
-    private boolean isPlatformAdminEmail(String email) {
-        String normalized = email.trim().toLowerCase(Locale.ROOT);
-        return authProperties.getPlatformAdminEmails().stream()
-                .map(e -> e.trim().toLowerCase(Locale.ROOT))
-                .anyMatch(normalized::equals);
-    }
-
     private void ensureDefaultOrganization(UserAccount user) {
+        if (user.getSignInMethod() != SignInMethod.OAUTH) {
+            return; // Explicit demo provisioning belongs to DemoSignInService.
+        }
         if (user.isPlatformAdmin()) {
-            if (organizationRepository.existsById("platform-admin-org")) {
-                boolean hasDefaultOrg = membershipService.listOrganizationsForUser(user, false).stream()
-                        .anyMatch(o -> "platform-admin-org".equals(o.getId()));
-                if (!hasDefaultOrg) {
-                    membershipService.addMembership(user.getId(), "platform-admin-org", OrganizationRole.ORGANIZATION_ADMIN);
-                }
-                return;
-            }
+            // Global operators can select the reserved operator org without
+            // durable membership; demotion cannot leave a fallback org grant.
+            return;
         }
         if (!membershipService.listOrganizationsForUser(user, false).isEmpty()) {
             return;
         }
-        if (organizationRepository.existsById("platform-admin-org")) {
-            membershipService.addMembership(
-                    user.getId(), "platform-admin-org", user.isPlatformAdmin() ? OrganizationRole.ORGANIZATION_ADMIN : OrganizationRole.MEMBER);
-            return;
+        // The existing organization _id supports named IDs (platform-admin-org).
+        // Account-specific namespace makes retries use the same tenant.
+        String organizationId = "personal-" + user.getId().toHexString();
+        if (!organizationRepository.existsById(organizationId)) {
+            Organization org = new Organization();
+            org.setId(organizationId);
+            String label = user.getDisplayName();
+            if (label == null || label.isBlank()) {
+                label = "My";
+            }
+            org.setName(label.trim() + " Organization");
+            org.setSettings(new HashMap<>());
+            try {
+                organizationRepository.insert(org);
+            } catch (DuplicateKeyException concurrentProvision) {
+                // Same deterministic account-owned ID can only be created by
+                // another retry of this verified account or explicit admin.
+                // Never overwrite an already created organization.
+                throw new UnauthorizedException("Sign-in could not be completed. Please try again.");
+            }
         }
-        Organization org = new Organization();
-        org.setId(new ObjectId().toHexString());
-        String label = user.getDisplayName();
-        if (label == null || label.isBlank()) {
-            label = user.getEmail() != null ? user.getEmail().split("@")[0] : "My";
+        try {
+            membershipService.addMembership(user.getId(), organizationId, OrganizationRole.ORGANIZATION_ADMIN);
+        } catch (DuplicateKeyException concurrentProvision) {
+            throw new UnauthorizedException("Sign-in could not be completed. Please try again.");
         }
-        org.setName(label.trim() + " Organization");
-        org.setSettings(new HashMap<>());
-        organizationRepository.save(org);
-        membershipService.addMembership(user.getId(), org.getId(), OrganizationRole.ORGANIZATION_ADMIN);
     }
 }

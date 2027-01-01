@@ -1,6 +1,7 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.AuthSession;
 import com.app.common.entity.UserAccount;
 import com.app.common.exception.UnauthorizedException;
@@ -25,6 +26,7 @@ public class AuthSessionService {
     private final AuthSessionRepository sessionRepository;
     private final AuthProperties authProperties;
     private final OrganizationMembershipService membershipService;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     /**
      * Starts a session after a successful sign-in. A session already presented by this browser is revoked
@@ -32,6 +34,7 @@ public class AuthSessionService {
      */
     public AuthSession startSession(
             HttpServletRequest request, HttpServletResponse response, UserAccount user, String activeOrganizationId) {
+        sourceWriteGuard.requireLegacyWrites();
         readSessionTokenFromCookie(request).ifPresent(this::revokeSession);
 
         String token = AuthTokens.newToken();
@@ -77,6 +80,7 @@ public class AuthSessionService {
 
     public AuthSession switchActiveOrganization(
             AuthSession session, UserAccount user, String organizationId, boolean platformAdmin) {
+        sourceWriteGuard.requireLegacyWrites();
         membershipService.assertCanAccessOrganization(user.getId(), organizationId, platformAdmin);
         session.setActiveOrganizationId(organizationId);
         return sessionRepository.save(session);

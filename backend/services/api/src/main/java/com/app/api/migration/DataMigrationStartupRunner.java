@@ -1,6 +1,8 @@
 package com.app.api.migration;
 
 import com.app.api.service.TriggerActivationService;
+import com.app.api.config.AuthProperties;
+import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.service.auth.DemoSignInService;
 import com.app.api.service.form.FormRegistrationService;
 import com.app.common.auth.OrganizationRole;
@@ -94,11 +96,27 @@ public class DataMigrationStartupRunner {
     private final ConnectorManifestRepository connectorManifestRepository;
     private final AuthSessionRepository authSessionRepository;
     private final OAuthStateRepository oauthStateRepository;
+    private final AuthProperties authProperties;
+    private final WorkflowApiProperties workflowApiProperties;
 
     @EventListener(ApplicationReadyEvent.class)
     @Order(Ordered.HIGHEST_PRECEDENCE + 1) // Required persistence indexes are established first.
     public void runMigrations() {
+        if (!workflowApiProperties.legacySourceWritesAvailable()) {
+            // The legacy migration writes accounts, memberships and workflow source
+            // without an active durable writer fence. Never run it in cutover mode.
+            log.warn("Legacy startup source migration disabled by source writer mode");
+            verifySecureVersionPins();
+            return;
+        }
         log.info("Starting enterprise data consistency and migration check...");
+        // Legacy shared-tenant data and membership repair is a demo-only behavior.
+        // OAuth startup does not move or reauthorize legacy records.
+        if (!authProperties.isDemoSignInAvailable()) {
+            verifySecureVersionPins();
+            resolveOrCreateDefaultAdminOrganization(); // empty operator shell only
+            return;
+        }
         executeMigrationStep("migrateLegacyDefaultOrgToPlatformAdminOrg", this::migrateLegacyDefaultOrgToPlatformAdminOrg);
         String defaultOrgId = resolveOrCreateDefaultAdminOrganization();
 
@@ -430,6 +448,19 @@ public class DataMigrationStartupRunner {
         if (migrated > 0) {
             log.info("Successfully migrated {} workflow definition(s) to organization '{}'",
                     migrated, defaultOrgId);
+        }
+    }
+
+    /** Secure-mode startup validates version authority without relocating or publishing legacy data. */
+    private void verifySecureVersionPins() {
+        for (WorkflowDefinition def : workflowDefinitionRepository.findAll()) {
+            if (def.getId() != null && def.getId().startsWith("draft_")) continue;
+            if (WorkflowStatus.DRAFT.equals(def.getStatus()) && def.getPublishedVersion() == null) continue;
+            if (!WorkflowStatus.PUBLISHED.equals(def.getStatus()) || def.getOrganizationId() == null
+                    || def.getOrganizationId().isBlank() || def.getId() == null || def.getId().isBlank()) {
+                throw new IllegalStateException("Workflow version authority is incomplete; reconcile before secure startup.");
+            }
+            requirePublishedSnapshot(def);
         }
     }
 

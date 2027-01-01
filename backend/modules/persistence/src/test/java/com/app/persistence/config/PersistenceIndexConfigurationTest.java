@@ -39,6 +39,9 @@ class PersistenceIndexConfigurationTest {
     @Mock
     private IndexOperations versionIndexOps;
 
+    @Mock private IndexOperations accountIndexOps;
+    @Mock private IndexOperations membershipIndexOps;
+    @Mock private IndexOperations historyIndexOps;
     @Mock
     private IndexOperations auditIndexOps;
 
@@ -88,6 +91,7 @@ class PersistenceIndexConfigurationTest {
         when(mongoTemplateProvider.getIfAvailable()).thenReturn(mongoTemplate);
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
         when(versionIndexOps.getIndexInfo()).thenReturn(List.of(validVersionIndex()));
+        stubRequiredIdentityIndexes();
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_AUDIT_LOGS))
                 .thenThrow(new RuntimeException("Optional index unavailable"));
         PersistenceIndexConfiguration config = new PersistenceIndexConfiguration(mongoTemplateProvider, properties);
@@ -100,6 +104,7 @@ class PersistenceIndexConfigurationTest {
         when(mongoTemplateProvider.getIfAvailable()).thenReturn(mongoTemplate);
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
         when(versionIndexOps.getIndexInfo()).thenReturn(List.of(validVersionIndex()));
+        stubRequiredIdentityIndexes();
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_AUDIT_LOGS)).thenReturn(auditIndexOps);
         when(mongoTemplate.indexOps(CollectionNames.TRIGGER_MCP_LOGS)).thenReturn(mcpIndexOps);
 
@@ -113,6 +118,21 @@ class PersistenceIndexConfigurationTest {
         assertThat(versionCaptor.getValue().getIndexOptions().getBoolean("unique")).isTrue();
         assertThat(versionCaptor.getValue().getIndexKeys().keySet())
                 .containsExactly("organizationId", "workflowDefinitionId", "version");
+
+        var accountCaptor = ArgumentCaptor.forClass(IndexDefinition.class);
+        verify(accountIndexOps).ensureIndex(accountCaptor.capture());
+        assertThat(accountCaptor.getValue().getIndexKeys().keySet()).containsExactly("signInMethod", "providerUserId");
+        assertThat(accountCaptor.getValue().getIndexOptions().getBoolean("unique")).isTrue();
+        var membershipCaptor = ArgumentCaptor.forClass(IndexDefinition.class);
+        verify(membershipIndexOps).ensureIndex(membershipCaptor.capture());
+        assertThat(membershipCaptor.getValue().getIndexKeys().keySet()).containsExactly("userId", "organizationId");
+        assertThat(membershipCaptor.getValue().getIndexOptions().getString("name")).isEqualTo("manual_admission_member_org_unique");
+
+        var historyCaptor = ArgumentCaptor.forClass(IndexDefinition.class);
+        verify(historyIndexOps).ensureIndex(historyCaptor.capture());
+        assertThat(historyCaptor.getValue().getIndexKeys()).isEqualTo(new Document("organizationId", 1)
+                .append("targetTaskId", 1).append("startTime", -1).append("_id", -1));
+        assertThat(historyCaptor.getValue().getIndexOptions().getString("name")).isEqualTo("execution_history_org_root_start_id");
 
         ArgumentCaptor<IndexDefinition> auditCaptor = ArgumentCaptor.forClass(IndexDefinition.class);
         verify(auditIndexOps, org.mockito.Mockito.times(2)).ensureIndex(auditCaptor.capture());
@@ -136,10 +156,14 @@ class PersistenceIndexConfigurationTest {
         when(mongoTemplateProvider.getIfAvailable()).thenReturn(mongoTemplate);
         when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
         when(versionIndexOps.getIndexInfo()).thenReturn(List.of(validVersionIndex()));
+        stubRequiredIdentityIndexes();
 
         new PersistenceIndexConfiguration(mongoTemplateProvider, properties).ensureIndexes();
 
         verify(versionIndexOps, never()).ensureIndex(any());
+        verify(accountIndexOps, never()).ensureIndex(any());
+        verify(membershipIndexOps, never()).ensureIndex(any());
+        verify(historyIndexOps, never()).ensureIndex(any());
         verifyNoInteractions(auditIndexOps, mcpIndexOps);
     }
 
@@ -194,6 +218,41 @@ class PersistenceIndexConfigurationTest {
                 .hasMessageContaining("Required unique workflow version index");
         verify(versionIndexOps).ensureIndex(any());
         verifyNoInteractions(auditIndexOps, mcpIndexOps);
+    }
+
+    @Test
+    void conflictingProviderIdentityIndexFailsClosedWithoutExposingDuplicateValues() {
+        when(mongoTemplateProvider.getIfAvailable()).thenReturn(mongoTemplate);
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_VERSIONS)).thenReturn(versionIndexOps);
+        when(versionIndexOps.getIndexInfo()).thenReturn(List.of(validVersionIndex()));
+        when(mongoTemplate.indexOps(CollectionNames.USER_ACCOUNTS)).thenReturn(accountIndexOps);
+        when(accountIndexOps.ensureIndex(any(IndexDefinition.class))).thenThrow(new RuntimeException("private-identity"));
+        assertThatThrownBy(new PersistenceIndexConfiguration(mongoTemplateProvider, properties)::ensureIndexes)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("auth_provider_identity_unique")
+                .hasMessageNotContaining("private-identity").hasNoCause();
+        verify(accountIndexOps, never()).dropAllIndexes();
+        verify(accountIndexOps, never()).dropIndex(any());
+        verifyNoInteractions(membershipIndexOps);
+    }
+
+    private void stubRequiredIdentityIndexes() {
+        when(mongoTemplate.indexOps(CollectionNames.USER_ACCOUNTS)).thenReturn(accountIndexOps);
+        when(accountIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("signInMethod", Sort.Direction.ASC),
+                IndexField.create("providerUserId", Sort.Direction.ASC)),
+                "auth_provider_identity_unique", true, false, null)));
+        when(mongoTemplate.indexOps(CollectionNames.ORGANIZATION_MEMBERSHIPS)).thenReturn(membershipIndexOps);
+        when(membershipIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("userId", Sort.Direction.ASC),
+                IndexField.create("organizationId", Sort.Direction.ASC)),
+                "manual_admission_member_org_unique", true, false, null)));
+        when(mongoTemplate.indexOps(CollectionNames.WORKFLOW_EXECUTIONS)).thenReturn(historyIndexOps);
+        when(historyIndexOps.getIndexInfo()).thenReturn(List.of(new IndexInfo(List.of(
+                IndexField.create("organizationId", Sort.Direction.ASC),
+                IndexField.create("targetTaskId", Sort.Direction.ASC),
+                IndexField.create("startTime", Sort.Direction.DESC),
+                IndexField.create("_id", Sort.Direction.DESC)),
+                "execution_history_org_root_start_id", false, false, null)));
     }
 
     private IndexInfo validVersionIndex() {
