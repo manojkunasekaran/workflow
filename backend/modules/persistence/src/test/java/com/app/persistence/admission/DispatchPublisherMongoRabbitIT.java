@@ -287,7 +287,7 @@ class DispatchPublisherMongoRabbitIT {
                 assertFalse(stored.containsValue(hash));
                 assertEquals(accepted.executionId(),db.getCollection(JOURNAL).find(eq("_id",stored.getString("eventId"))).first().getString("rootRunId"));
                 assertEquals(ManualRootAdmission.Decision.REPLAYED,store.admit(command).decision());
-                assertEquals(ManualRootAdmission.Decision.CONFLICT,store.admit(new Command(context,wf,1,"opaque-request-key")).decision());
+                assertEquals(ManualRootAdmission.Decision.CONFLICT,store.admit(new ManualRootAdmission.Command(context,wf,1,"opaque-request-key")).decision());
                 assertEquals(1L,db.getCollection(ROOTS).countDocuments());
 
                 // Historical admitted pin must not follow a later publication.
