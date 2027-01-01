@@ -28,7 +28,13 @@ import com.app.messaging.dispatch.RabbitNativeDispatchDelivery;
 import com.app.messaging.dispatch.RabbitNativeDispatchPublisher;
 import com.app.messaging.dispatch.RabbitNativeDispatchPullWorker;
 import com.app.common.model.dispatch.NativeDispatchDeliveryPort;
+import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicLong;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClients;
@@ -38,6 +44,9 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,6 +65,10 @@ import static com.app.persistence.admission.AcceptedRootPublication.*;
 import static com.mongodb.client.model.Filters.eq;
 import static com.mongodb.client.model.Updates.set;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.spy;
 
 class DispatchPublisherMongoRabbitIT {
     @TempDir Path keyDirectory;
@@ -208,8 +221,9 @@ class DispatchPublisherMongoRabbitIT {
             } finally { db.drop(); }
         }
     }
-    @Test
-    void actualManualMappedRootAndBrokerDeliveryClaimOnlyExactImmutablePlan() throws Exception {
+    @ParameterizedTest(name="publisher handoff scenario: {0}")
+    @ValueSource(booleans={false,true})
+    void actualManualMappedRootAndBrokerDeliveryClaimOnlyExactImmutablePlan(boolean publisherHandoff) throws Exception {
         assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
         String port=System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
         assertNotNull(port);
@@ -400,6 +414,14 @@ class DispatchPublisherMongoRabbitIT {
                         assertTrue(badEnvelope.stopped());
                     }
                     assertNull(channel.basicGet(queue,true));
+                    if(publisherHandoff) {
+                        verifyEarlyDelivery(db,connection,dispatchStore,claims,protection,clock,org,accepted.executionId(),EarlyPublish.ROUTED);
+                        verifyEarlyDelivery(db,connection,dispatchStore,claims,protection,clock,org,fresh.executionId(),EarlyPublish.AMBIGUOUS);
+                        verifyEarlyDelivery(db,connection,dispatchStore,claims,protection,clock,org,unknown.executionId(),EarlyPublish.EXPIRED);
+                        channel.queueDelete(queue);
+                        channel.exchangeDelete(exchange);
+                        return;
+                    }
                     try(var nativePublisher=new RabbitNativeDispatchPublisher(connection)) {
                         var publisher=new DispatchLeasePublisher(dispatchStore,nativePublisher,clock);
                         for(var acceptedRoot:List.of(accepted,fresh,unknown)) {
@@ -610,6 +632,10 @@ class DispatchPublisherMongoRabbitIT {
                         assertMessage(requeued,unknown.executionId());
                         assertTrue(requeued.getEnvelope().isRedeliver());
                         assertNull(inspect.basicGet(queue,false));
+                        inspect.basicAck(requeued.getEnvelope().getDeliveryTag(),false);
+                        // This native topology is exclusive to the isolated vhost fixture.
+                        inspect.queueDelete(queue);
+                        inspect.exchangeDelete(exchange);
                     }
                 }
                 }
@@ -628,6 +654,90 @@ class DispatchPublisherMongoRabbitIT {
                 System.out.println("PASS: actual manual roots, pre-claim tenant key scope and exact key pin, rotation/relabel denial, ciphertext-authenticated native Rabbit ACK, denied seal requeues unacknowledged; no production consumer");
             } finally { db.drop(); }
         }
+    }
+
+    private enum EarlyPublish { ROUTED, AMBIGUOUS, EXPIRED }
+
+    private static void verifyEarlyDelivery(MongoDatabase db,Connection connection,DispatchOutboxStore dispatchStore,
+                                            NativeExecutionClaimStore claims,ClassifiedPayloadProtection protection,
+                                            MutableClock clock,String org,String executionId,EarlyPublish scenario) throws Exception {
+        var intent=new DispatchOutboxStore.Intent(org,executionId,0);
+        var envelope=new DispatchPublishPort.Envelope(1,executionId,0,executionId+":0");
+        var dispatch=db.getCollection(DISPATCH);
+        var roots=db.getCollection(ROOTS);
+        var gate=new CountDownLatch(1);
+        var deliveryRef=new AtomicReference<Future<RabbitNativeDispatchPullWorker.Outcome>>();
+        // The spy only signals an observed real majority read; it never supplies a decision,
+        // fabricates a broker response or skips any production authorization/claim logic.
+        var observedClaims=spy(claims);
+        doAnswer(invocation->{
+            var state=(NativeExecutionClaimStore.HandoffState)invocation.callRealMethod();
+            if(state==NativeExecutionClaimStore.HandoffState.PUBLISHING)gate.countDown();
+            return state;
+        }).when(observedClaims).checkPublisherHandoff(
+                ArgumentMatchers.eq(envelope),any(NativeExecutionClaimStore.AwaitingPublisher.class),anyLong());
+        var handler=new NativeExecutionDeliveryHandler(observedClaims,java.util.Optional.of(protection),Duration.ofHours(1),"early-worker");
+        try(var nativeSender=new RabbitNativeDispatchPublisher(connection);
+            var worker=new RabbitNativeDispatchPullWorker(connection,handler);
+            var executor=Executors.newSingleThreadExecutor()) {
+            var publisher=new DispatchLeasePublisher(dispatchStore,(offered,wait)->{
+                assertEquals(envelope,offered);
+                assertEquals(DispatchPublishPort.Result.ROUTED,nativeSender.publish(offered,wait));
+                // Withhold the result from the actual coordinator: the message is in Rabbit,
+                // but the publisher has not yet been permitted to write SENT.
+                deliveryRef.set(executor.submit(worker::pollOne));
+                try { assertTrue(gate.await(5,TimeUnit.SECONDS),"worker must observe real pre-confirm PUBLISHING"); }
+                catch(InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return fail("Publisher choreography interrupted");
+                }
+                assertFalse(deliveryRef.get().isDone());
+                assertEquals("PUBLISHING",dispatch.find(eq("_id",envelope.intentId())).first().getString("status"));
+                assertUnclaimed(db,org,executionId);
+                if(scenario==EarlyPublish.EXPIRED)clock.advance(Duration.ofSeconds(31));
+                // Lost handoff evidence after actual broker delivery is deliberately ambiguous.
+                return scenario==EarlyPublish.AMBIGUOUS ? DispatchPublishPort.Result.AMBIGUOUS : DispatchPublishPort.Result.ROUTED;
+            },clock);
+            var expectedPublish=switch(scenario) {
+                case ROUTED -> DispatchLeasePublisher.Outcome.SENT;
+                case AMBIGUOUS -> DispatchLeasePublisher.Outcome.BLOCKED;
+                case EXPIRED -> DispatchLeasePublisher.Outcome.STALE_OR_UNCERTAIN;
+            };
+            assertEquals(expectedPublish,publisher.publish(dispatchStore.claim(intent,"early-publisher").orElseThrow(),Duration.ofSeconds(10)));
+            var result=deliveryRef.get().get(5,TimeUnit.SECONDS);
+            try(var inspect=connection.createChannel()) {
+                String queue=RabbitNativeDispatchDelivery.QUEUE;
+                if(scenario==EarlyPublish.ROUTED) {
+                    assertEquals(RabbitNativeDispatchPullWorker.Outcome.ACK_SENT,result);
+                    assertFalse(worker.stopped());
+                    assertEquals("SENT",dispatch.find(eq("_id",envelope.intentId())).first().getString("status"));
+                    assertEquals("COMPLETED",roots.find(eq("_id",executionId)).first().getString("status"));
+                    assertEquals(1L,db.getCollection(JOURNAL).countDocuments(new Document("rootRunId",executionId).append("action","WORKER_CLAIM")));
+                    assertEquals(2L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments(eq("rootExecutionId",executionId)));
+                } else {
+                    assertEquals(RabbitNativeDispatchPullWorker.Outcome.STOPPED,result);
+                    assertTrue(worker.stopped());
+                    assertEquals(RabbitNativeDispatchPullWorker.Outcome.STOPPED,worker.pollOne());
+                    if(scenario==EarlyPublish.EXPIRED)assertTrue(dispatchStore.freezeExpiredPublishing(intent));
+                    assertEquals("RECONCILIATION_REQUIRED",dispatch.find(eq("_id",envelope.intentId())).first().getString("status"));
+                    assertUnclaimed(db,org,executionId);
+                    var returned=inspect.basicGet(queue,false);
+                    assertMessage(returned,executionId);
+                    assertTrue(returned.getEnvelope().isRedeliver());
+                    // Fixture cleanup only. The product worker did not ACK, NACK or repull.
+                    inspect.basicAck(returned.getEnvelope().getDeliveryTag(),false);
+                }
+                assertNull(inspect.basicGet(queue,false));
+            }
+        }
+    }
+
+    private static void assertUnclaimed(MongoDatabase db,String org,String executionId) {
+        assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",executionId)).first().getString("status"));
+        assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments(eq("_id",executionId)));
+        assertEquals(0L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments(eq("rootExecutionId",executionId)));
+        assertEquals(0L,db.getCollection(JOURNAL).countDocuments(new Document("rootRunId",executionId).append("action","WORKER_CLAIM")));
+        assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
     }
 
     private MountedAdmissionHmacKey mountedAdmissionHmac(String version) throws Exception {

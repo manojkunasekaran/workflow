@@ -45,6 +45,7 @@ final class NativeExecutionClaimStore {
     static final String RESULTS="native_execution_results";
     static final String RESULT_INDEX="native_result_root_attempt_ordinal_unique";
     static final String TERMINAL_MARKER="native-execution-terminal-preparation-v2";
+    private static final Duration CONFIRM_HANDOFF_LIMIT=Duration.ofSeconds(30);
     private static final String LEGACY_CLAIM_MARKER="native-execution-claim-preparation-v1";
     private static final String LEGACY_TERMINAL_MARKER="native-execution-terminal-preparation-v1";
     private final MongoDatabase db;
@@ -89,21 +90,37 @@ final class NativeExecutionClaimStore {
                 .append("admittedGraphProtocol",NativeGraphBinding.SCHEMA);
     }
 
-    /**
-     * Only a confirmed routed generation-zero envelope may be used by a trusted internal caller.
-     * Tenant, exact immutable pin, graph order, quota authority and slot are database-derived.
-     * No claim before SENT; an ambiguous publisher or claim does not grant execution authority.
-     */
+    sealed interface DeliveryClaim permits Claimed, AwaitingPublisher, Denied {}
+    record Claimed(Lease lease) implements DeliveryClaim {}
+    record AwaitingPublisher(String organizationId,String executionId,long fence,long attempt,
+                             String owner,Instant dueAt,Instant expiresAt) implements DeliveryClaim {
+        @Override public String toString(){return "NativePublisherHandoff[redacted]";}
+    }
+    enum Denied implements DeliveryClaim { NO_AUTHORITY }
+    enum HandoffState { PUBLISHING, SENT, STOP }
+
     Optional<Lease> claim(Envelope envelope,String owner,ClassifiedPayloadProtection protection) {
+        return claimForDelivery(envelope,owner,protection,null) instanceof Claimed won
+                ? Optional.of(won.lease()) : Optional.empty();
+    }
+
+    /**
+     * Only confirmed routed generation-zero delivery can grant a worker lease.
+     * PUBLISHING may return a read-only handoff for the exact managed, fenced
+     * dispatch after validating the root, audit, graph, guard and mounted key.
+     * A follow-up claim must revalidate all authority including that exact SENT.
+     */
+    DeliveryClaim claimForDelivery(Envelope envelope,String owner,ClassifiedPayloadProtection protection,
+                                   AwaitingPublisher expected) {
         Objects.requireNonNull(envelope);
         Objects.requireNonNull(protection);
         if(!opaque(owner))throw new IllegalArgumentException("Invalid worker owner");
-        if(envelope.wakeGeneration()!=0 || !uuid(envelope.executionId())) return Optional.empty();
+        if(!nativeEnvelope(envelope)) return Denied.NO_AUTHORITY;
         String executionId=envelope.executionId();
         // Outside transaction: Mongo listIndexes requires this; deployment freezes DDL.
         requireIndexes();
         requireResultCollection();
-        var result=runner.run((session,now)->{
+        var result=runner.<DeliveryClaim>run((session,now)->{
             if(!nativeMarkersReady(session))throw new Unavailable();
             var roots=db.getCollection(ROOTS);
             Document root=roots.find(session,eq("_id",executionId)).first();
@@ -122,7 +139,7 @@ final class NativeExecutionClaimStore {
                     || !workflow.equals(root.get("workflowDefinitionId"))
                     || !(root.get("workflowVersion") instanceof Integer version) || version<1
                     || !(root.get("admissionId") instanceof String admission) || !admission.matches("[0-9a-f]{64}"))
-                return Optional.<Lease>empty();
+                return Denied.NO_AUTHORITY;
             var ledger=db.getCollection(ADMISSIONS).find(session,eq("_id",admission)).first();
             if(ledger==null || !org.equals(ledger.get("organizationId")) || !executionId.equals(ledger.get("rootExecutionId"))
                     || !workflow.equals(ledger.get("workflowId")) || !workflow.equals(ledger.get("workflowDefinitionId"))
@@ -133,7 +150,7 @@ final class NativeExecutionClaimStore {
                     || !uuid(acceptedEvent) || !(ledger.get("policyRevision") instanceof Long policyRevision) || policyRevision<1
                     || !(ledger.get("entitlementRevision") instanceof Long entitlementRevision) || entitlementRevision<1
                     || !(ledger.get("actorRef") instanceof String actor) || !actor.matches("[0-9a-f]{24}")
-                    || !actor.equals(root.get("createdBy"))) return Optional.<Lease>empty();
+                    || !actor.equals(root.get("createdBy"))) return Denied.NO_AUTHORITY;
             var event=db.getCollection(JOURNAL).find(session,eq("_id",acceptedEvent)).first();
             if(event==null || !acceptedEvent.equals(event.get("eventId"))
                     || !hmac.digest("accepted-event-v1",admission).equals(event.get("operationEventKey"))
@@ -144,32 +161,31 @@ final class NativeExecutionClaimStore {
                     || !Integer.valueOf(version).equals(event.get("workflowVersion"))
                     || !Long.valueOf(0).equals(event.get("wakeGeneration")) || !policyRevision.equals(event.get("policyVersion"))
                     || !entitlementRevision.equals(event.get("entitlementVersion")))
-                return Optional.<Lease>empty();
+                return Denied.NO_AUTHORITY;
             var admittedGraph=NativeGraphBinding.readPair(root,ledger).orElse(null);
-            if(admittedGraph==null || !admittedGraph.matches(event))return Optional.<Lease>empty();
+            if(admittedGraph==null || !admittedGraph.matches(event))return Denied.NO_AUTHORITY;
             var initialDelivery=db.getCollection(DELIVERY).find(session,eq("_id",acceptedEvent)).first();
             if(initialDelivery==null || !acceptedEvent.equals(initialDelivery.get("eventId"))
                     || !"CANONICAL_PROJECTION".equals(initialDelivery.get("sinkId"))
                     || !org.equals(initialDelivery.get("partitionScopeId"))
-                    || !"VERIFIED_ORG".equals(initialDelivery.get("partitionType"))) return Optional.<Lease>empty();
+                    || !"VERIFIED_ORG".equals(initialDelivery.get("partitionType"))) return Denied.NO_AUTHORITY;
             var dispatch=db.getCollection(DISPATCH).find(session,eq("_id",envelope.intentId())).first();
             Date time=Date.from(now);
-            if(dispatch==null || !org.equals(dispatch.get("organizationId")) || !executionId.equals(dispatch.get("executionId"))
-                    || !Integer.valueOf(1).equals(dispatch.get("schemaVersion")) || !Long.valueOf(0).equals(dispatch.get("wakeGeneration"))
-                    || !"SENT".equals(dispatch.get("status")) || !(dispatch.get("dueAt") instanceof Date due) || due.after(time)
-                    || !(dispatch.get("sentAt") instanceof Date sent) || sent.after(time) || sent.before(due)
-                    || !(dispatch.get("attempts") instanceof Long attempt) || attempt<1
-                    || !(dispatch.get("publisherFence") instanceof Long fence) || fence<1
-                    || dispatch.containsKey("publisherOwner") || dispatch.containsKey("leaseUntil")) return Optional.<Lease>empty();
+            Date observed=Date.from(clock.instant());
+            if(!dispatchIdentity(dispatch,envelope,org,observed))return Denied.NO_AUTHORITY;
+            var awaiting=activePublisher(dispatch,envelope,org,observed);
+            if(awaiting!=null) {
+                if(expected!=null || !hmac.usesManagedProvider())return Denied.NO_AUTHORITY;
+            } else if(!confirmedDispatch(dispatch,envelope,org,observed,expected))return Denied.NO_AUTHORITY;
             var pin=new Pin(org,workflow,version);
             var snapshot=resolver.resolveSnapshot(session,pin).orElse(null);
             var plan=DurableLinearGraphValidator.validate(pin,snapshot);
-            if(plan.isEmpty())return Optional.<Lease>empty();
+            if(plan.isEmpty())return Denied.NO_AUTHORITY;
             String sourceDigest=sourceDigest(pin,snapshot);
             // A graph that is still compatible but different from the one
             // actually charged is NOT a claimable execution.
             if(!admittedGraph.snapshotId().equals(snapshot.getId()) || !admittedGraph.digest().equals(sourceDigest))
-                return Optional.<Lease>empty();
+                return Denied.NO_AUTHORITY;
             var guards=db.getCollection(GUARDS);
             var guard=guards.find(session,eq("_id",org)).first();
             if(guard==null || !org.equals(guard.get("organizationId")) || !"ACTIVE".equals(guard.get("state"))
@@ -180,15 +196,20 @@ final class NativeExecutionClaimStore {
                     || !(guard.get("concurrencyEpoch") instanceof Long epoch) || epoch<1
                     || !(guard.get("concurrencyCap") instanceof Long cap) || cap<1
                     || !(guard.get("concurrencyInUse") instanceof Long inUse) || inUse<0 || inUse>=cap)
-                return Optional.<Lease>empty();
+                return Denied.NO_AUTHORITY;
             var slots=db.getCollection(SLOTS);
-            if(slots.find(session,eq("_id",executionId)).first()!=null) return Optional.<Lease>empty();
+            if(slots.find(session,eq("_id",executionId)).first()!=null) return Denied.NO_AUTHORITY;
             Date expiry=Date.from(now.plus(leaseLength));
             var tasks=plan.orElseThrow().orderedTaskIds();
             // Pure local mounted-key inventory check for the exact database-derived graph and
             // ordinal identities, BEFORE any source fence, slot, audit or root mutation.
             var keyPin=payloadKeyPin(protection,org,executionId,pin,tasks,1L,1L,sourceDigest);
-            if(keyPin.isEmpty())return Optional.<Lease>empty();
+            if(keyPin.isEmpty())return Denied.NO_AUTHORITY;
+            if(awaiting!=null) {
+                sourceFence.verifyExecutionClaimReady(session,new ObjectId(actor),org);
+                // No source fence write, slot, claim/audit or effect on a pre-confirm delivery.
+                return awaiting;
+            }
             var selected=keyPin.orElseThrow();
             var lease=new Lease(org,executionId,pin,tasks,owner,1L,1L,expiry.toInstant(),selected.version(),selected.binding());
             // This coordinates source changes after admission; it does not reauthorize the actor or cancel admitted work.
@@ -220,11 +241,70 @@ final class NativeExecutionClaimStore {
                     .append("partitionType","VERIFIED_ORG").append("partitionScopeId",org).append("eventId",eventId)
                     .append("sinkId","CANONICAL_PROJECTION").append("status","PENDING").append("dueAt",time)
                     .append("attempts",0L).append("publisherFence",0L));
-            return Optional.of(lease);
+            return new Claimed(lease);
         });
-        if(result instanceof AdmissionTransactionRunner.Committed<Optional<Lease>> committed)
-            return committed.value().filter(lease->lease.expiresAt().isAfter(clock.instant()));
+        if(result instanceof AdmissionTransactionRunner.Committed<DeliveryClaim> committed) {
+            var decision=committed.value();
+            return decision instanceof Claimed won && !won.lease().expiresAt().isAfter(clock.instant())
+                    ? Denied.NO_AUTHORITY : decision;
+        }
         throw new Unavailable();
+    }
+
+    long publisherHandoffRemainingNanos(AwaitingPublisher awaiting) {
+        var remaining=Duration.between(clock.instant(),awaiting.expiresAt());
+        if(remaining.isNegative())return 0;
+        return (remaining.compareTo(CONFIRM_HANDOFF_LIMIT)>0 ? CONFIRM_HANDOFF_LIMIT : remaining).toNanos();
+    }
+
+    /** Primary/majority, single exact point read. No transaction is retained between checks. */
+    HandoffState checkPublisherHandoff(Envelope envelope,AwaitingPublisher expected,long maxReadMillis) {
+        if(!nativeEnvelope(envelope) || expected==null || !envelope.executionId().equals(expected.executionId())
+                || maxReadMillis<1 || maxReadMillis>1_000 || !expected.expiresAt().isAfter(clock.instant()))
+            return HandoffState.STOP;
+        var dispatch=db.getCollection(DISPATCH).find(and(eq("_id",envelope.intentId()),
+                        eq("organizationId",expected.organizationId()))).hintString("_id_")
+                .maxTime(maxReadMillis,TimeUnit.MILLISECONDS).first();
+        Date observed=Date.from(clock.instant());
+        if(!dispatchIdentity(dispatch,envelope,expected.organizationId(),observed))return HandoffState.STOP;
+        if(expected.equals(activePublisher(dispatch,envelope,expected.organizationId(),observed)))
+            return HandoffState.PUBLISHING;
+        return confirmedDispatch(dispatch,envelope,expected.organizationId(),observed,expected)
+                ? HandoffState.SENT : HandoffState.STOP;
+    }
+
+    private static boolean nativeEnvelope(Envelope envelope) {
+        return envelope!=null && envelope.schemaVersion()==1 && envelope.wakeGeneration()==0
+                && uuid(envelope.executionId()) && (envelope.executionId()+":0").equals(envelope.intentId());
+    }
+
+    private static boolean dispatchIdentity(Document row,Envelope envelope,String org,Date observed) {
+        return row!=null && envelope.intentId().equals(row.get("_id"))
+                && org.equals(row.get("organizationId")) && envelope.executionId().equals(row.get("executionId"))
+                && Integer.valueOf(1).equals(row.get("schemaVersion")) && Long.valueOf(0).equals(row.get("wakeGeneration"))
+                && row.get("dueAt") instanceof Date due && !due.after(observed)
+                && row.get("attempts") instanceof Long attempt && attempt>0
+                && row.get("publisherFence") instanceof Long fence && fence>0;
+    }
+
+    private static AwaitingPublisher activePublisher(Document row,Envelope envelope,String org,Date observed) {
+        if(!"PUBLISHING".equals(row.get("status")) || row.containsKey("sentAt") || row.containsKey("lastReason")
+                || row.containsKey("blockedAt") || !(row.get("publisherOwner") instanceof String owner) || !opaque(owner)
+                || !(row.get("leaseUntil") instanceof Date expiry) || !expiry.after(observed)
+                || expiry.toInstant().isAfter(observed.toInstant().plus(Duration.ofMinutes(5))))
+            return null;
+        return new AwaitingPublisher(org,envelope.executionId(),row.getLong("publisherFence"),row.getLong("attempts"),
+                owner,row.getDate("dueAt").toInstant(),expiry.toInstant());
+    }
+
+    private static boolean confirmedDispatch(Document row,Envelope envelope,String org,Date observed,AwaitingPublisher expected) {
+        if(!"SENT".equals(row.get("status")) || !(row.get("sentAt") instanceof Date sent) || sent.after(observed)
+                || sent.before(row.getDate("dueAt")) || row.containsKey("publisherOwner") || row.containsKey("leaseUntil")
+                || row.containsKey("lastReason") || row.containsKey("blockedAt"))return false;
+        return expected==null || (expected.organizationId().equals(org) && expected.executionId().equals(envelope.executionId())
+                && expected.expiresAt().isAfter(observed.toInstant()) && expected.expiresAt().isAfter(sent.toInstant())
+                && expected.dueAt().equals(row.getDate("dueAt").toInstant())
+                && expected.fence()==row.getLong("publisherFence") && expected.attempt()==row.getLong("attempts"));
     }
 
     enum CompletionOutcome { COMPLETED, NOT_ELIGIBLE, RECONCILIATION_REQUIRED }

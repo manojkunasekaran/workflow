@@ -99,6 +99,12 @@ final class ScopedSourceWriteFence {
         }
     }
 
+    /** Read-only readiness observation before waiting for a publisher; grants no worker authority. */
+    void verifyExecutionClaimReady(ClientSession session,ObjectId admittedActorId,String admittedOrganizationId) {
+        read(session,Scope.actor(admittedActorId));
+        read(session,Scope.organization(admittedOrganizationId));
+    }
+
     /**
      * Staged writer primitive for a complete source mutation AND canonical audit, both
      * in the same session. Caller supplies all affected scopes from verified source.
