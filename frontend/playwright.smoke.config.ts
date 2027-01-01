@@ -11,6 +11,8 @@ export default defineConfig({
         '**/src/layouts/__tests__/responsive-shell.spec.ts',
         '**/src/features/workflows/__tests__/workflow-list-badges.spec.ts',
         '**/src/features/audits/__tests__/audits-navigation.spec.ts',
+        '**/src/features/workflow-studio/__tests__/studio-catalog-flow.spec.ts',
+        '**/src/features/executions/__tests__/execution-monitoring-flow.spec.ts',
     ],
     retries: 0,
     reporter: [['line'], ['html', { open: 'never' }]],

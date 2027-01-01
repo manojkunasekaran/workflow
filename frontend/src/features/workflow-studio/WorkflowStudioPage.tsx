@@ -115,6 +115,7 @@ export default function WorkflowStudioPage() {
     const [creatingTask, setCreatingTask] = useState<TaskNodeData | null>(null);
     const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
     const [configOpen, setConfigOpen] = useState(false);
+    const [configNameFocusTaskId, setConfigNameFocusTaskId] = useState<string | null>(null);
     const [triggerDialogOpen, setTriggerDialogOpen] = useState(false);
     const [assignIntegrationOpen, setAssignIntegrationOpen] = useState(false);
     const [useCaseInsightsOpen, setUseCaseInsightsOpen] = useState(false);
@@ -211,6 +212,7 @@ export default function WorkflowStudioPage() {
                 setIsLoading(true);
                 setMessage(null);
                 setConfigOpen(false);
+                setConfigNameFocusTaskId(null);
                 setCatalogOpen(false);
                 setCreatingTask(null);
                 setSelectedTaskId(null);
@@ -398,6 +400,7 @@ export default function WorkflowStudioPage() {
 
     const dismissTaskConfig = useCallback(() => {
         setConfigOpen(false);
+        setConfigNameFocusTaskId(null);
         setCreatingTask(null);
         setSelectedTaskId(null);
         setConfigDraft(null);
@@ -625,6 +628,7 @@ export default function WorkflowStudioPage() {
             setCanvasState({ nodes: withIteratorSync, edges: result.edges });
             setCreatingTask(configTask as TaskNodeData);
             setSelectedTaskId(taskId);
+            setConfigNameFocusTaskId(null); // Dragging retains the existing canvas focus behavior.
             setConfigOpen(true);
             setCatalogOpen(false);
             setPendingBranchWire(null);
@@ -635,7 +639,7 @@ export default function WorkflowStudioPage() {
     );
 
     const handleCatalogSelectType = useCallback(
-        (typeOrPayload: string) => {
+        (typeOrPayload: string, keyboardActivated: boolean) => {
             if (mode === 'inspect' || !catalogAddIntent) return;
 
             let type: StudioTaskType;
@@ -715,6 +719,9 @@ export default function WorkflowStudioPage() {
             setCanvasState({ nodes: withIteratorSync, edges: laid.edges });
             setCreatingTask(configTask as TaskNodeData);
             setSelectedTaskId(taskId);
+            // Only keyboard/assistive activation transfers focus to the new name.
+            // Pointer and touch users retain the non-modal canvas behavior.
+            setConfigNameFocusTaskId(keyboardActivated ? taskId : null);
             setConfigOpen(true);
             setCatalogOpen(false);
             setCatalogAddIntent(false);
@@ -741,10 +748,12 @@ export default function WorkflowStudioPage() {
             if (!taskId) {
                 setSelectedTaskId(null);
                 setConfigOpen(false);
+                setConfigNameFocusTaskId(null);
                 return;
             }
             setCreatingTask(null);
             setSelectedTaskId(taskId);
+            setConfigNameFocusTaskId(null);
             setConfigOpen(true);
         },
         [mode],
@@ -756,6 +765,7 @@ export default function WorkflowStudioPage() {
             setCreatingTask(null);
             setSelectedTaskId(null);
             setConfigDraft(null);
+            setConfigNameFocusTaskId(null);
         }
     }, []);
 
@@ -840,6 +850,7 @@ export default function WorkflowStudioPage() {
             setCreatingTask(null);
             setSelectedTaskId(null);
             setConfigOpen(false);
+            setConfigNameFocusTaskId(null);
             markDirty();
         },
         [edges, markDirty, nodes, setCanvasState],
@@ -1035,6 +1046,7 @@ export default function WorkflowStudioPage() {
             setMode('inspect');
             setCatalogOpen(false);
             setConfigOpen(false);
+            setConfigNameFocusTaskId(null);
         } catch (error) {
             console.error('Run failed', error);
             setMessage(getApiErrorMessage(error, 'Failed to run workflow'));
@@ -1398,6 +1410,7 @@ export default function WorkflowStudioPage() {
                 open={configOpen}
                 task={selectedTask}
                 isNewTask={creatingTask !== null}
+                focusStepNameOnOpen={configNameFocusTaskId !== null && configNameFocusTaskId === selectedTaskId}
                 workflowTasks={workflowTasksForConfig}
                 taskOrder={taskOrderForConfig}
                 nodes={canvasNodes}

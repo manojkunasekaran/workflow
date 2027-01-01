@@ -67,7 +67,7 @@ describe('StudioTaskCatalog', () => {
         const builtIn = screen.getByRole('button', { name: httpTaskName });
         builtIn.focus();
         await user.keyboard('{Enter}');
-        expect(select).toHaveBeenCalledExactlyOnceWith('HTTP_TASK');
+        expect(select).toHaveBeenCalledExactlyOnceWith('HTTP_TASK', true);
         const connector = await screen.findByRole('button', { name: 'Test App' });
         connector.focus();
         await user.keyboard(' ');
@@ -75,6 +75,9 @@ describe('StudioTaskCatalog', () => {
         expect(JSON.parse(select.mock.calls[1][0])).toEqual({
             type: 'CONNECTOR_TASK', connectorId: 'test-app', connectorName: 'Test App', connectorIcon: '',
         });
+        expect(select.mock.calls[1][1]).toBe(true);
+        await user.click(builtIn);
+        expect(select).toHaveBeenLastCalledWith('HTTP_TASK', false);
     });
 
     it('browse rows preserve the canvas drag payload without advertising a fake button action', async () => {
@@ -111,7 +114,14 @@ describe('StudioTaskCatalog', () => {
         const error = await screen.findByRole('alert');
         expect(error).toHaveTextContent('Apps unavailable');
         expect(screen.queryByText('private diagnostics')).not.toBeInTheDocument();
-        await userEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+        const retry = within(error).getByRole('button', { name: 'Retry' });
+        const close = screen.getByRole('button', { name: 'Close task catalog' });
+        const user = userEvent.setup();
+        retry.focus();
+        await user.keyboard('{Enter}');
+        expect(close).toHaveFocus();
+        await user.tab();
+        expect(screen.getByRole('searchbox', { name: 'Search tasks' })).toHaveFocus();
         expect(await screen.findByRole('button', { name: 'Test App' })).toBeVisible();
         expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     });

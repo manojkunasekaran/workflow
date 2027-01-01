@@ -14,7 +14,7 @@ interface StudioTaskCatalogProps {
     /** Opens catalog from sidebar tab — browse/drag only, not wired add-from-+. */
     onBrowseOpen?: () => void;
     /** When set (e.g. after + on handle), click adds wired task and opens config. */
-    onSelectType?: (type: StudioTaskType) => void;
+    onSelectType?: (type: StudioTaskType, keyboardActivated: boolean) => void;
     disabled?: boolean;
     /** When set, only these task types are shown (e.g. Join-only from BRANCH Join handle). */
     allowedTypes?: StudioTaskType[];
@@ -31,7 +31,7 @@ function CatalogRow({ testId, payload, label, icon, disabled, onSelect }: {
     label: string;
     icon: ReactNode;
     disabled: boolean;
-    onSelect?: (type: StudioTaskType) => void;
+    onSelect?: (type: StudioTaskType, keyboardActivated: boolean) => void;
 }) {
     const content = (
         <>
@@ -58,7 +58,7 @@ function CatalogRow({ testId, payload, label, icon, disabled, onSelect }: {
         <li>
             {onSelect ? (
                 <button type="button" data-testid={testId} draggable={!disabled} disabled={disabled}
-                    onDragStart={drag} onClick={() => onSelect(payload as StudioTaskType)}
+                    onDragStart={drag} onClick={event => onSelect(payload as StudioTaskType, event.detail === 0)}
                     className={cn(classes, 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset')}>
                     {content}
                 </button>
@@ -91,6 +91,7 @@ export function StudioTaskCatalog({
     const [attempt, setAttempt] = useState(0);
     const searchRef = useRef<HTMLInputElement>(null);
     const openButtonRef = useRef<HTMLButtonElement>(null);
+    const closeButtonRef = useRef<HTMLButtonElement>(null);
     const previousFocus = useRef<HTMLElement | null>(null);
     const restoreFocus = useRef(false);
     const panelId = useId();
@@ -127,6 +128,10 @@ export function StudioTaskCatalog({
         onOpenChange(false);
     };
     const retry = () => {
+        if (disabled) return;
+        // The Retry button disappears while loading. Keep focus in the panel
+        // on a stable control, without opening a touch device's text keyboard.
+        closeButtonRef.current?.focus({ preventScroll: true });
         setConnectorState({ status: 'loading' });
         setAttempt(value => value + 1);
     };
@@ -146,7 +151,7 @@ export function StudioTaskCatalog({
     return (
         <div className={cn(
             'relative flex min-h-0 shrink-0 flex-col border-l border-border bg-card motion-safe:transition-[width] motion-safe:duration-200',
-            open ? 'w-10 md:w-64 lg:w-72' : 'w-10',
+            open ? 'w-12 md:w-64 lg:w-72' : 'w-12',
             disabled && 'opacity-60',
         )}>
             {open ? (
@@ -165,7 +170,7 @@ export function StudioTaskCatalog({
                 >
                     <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
                         <h2 id={titleId} className="text-sm font-semibold tracking-tight">Task catalog</h2>
-                        <Button type="button" variant="ghost" size="icon" className="h-11 w-11 shrink-0"
+                        <Button ref={closeButtonRef} type="button" variant="ghost" size="icon" className="h-11 w-11 shrink-0"
                             onClick={close} aria-label="Close task catalog">
                             <X aria-hidden className="h-4 w-4" />
                         </Button>
@@ -202,7 +207,8 @@ export function StudioTaskCatalog({
                                 <h3 className="px-2 py-1.5 text-xs font-semibold text-muted-foreground">Apps</h3>
                                 {connectorState.status === 'loading' && <p role="status" className="px-2 py-3 text-sm text-muted-foreground">Loading apps…</p>}
                                 {connectorState.status === 'error' && <ErrorBanner title="Apps unavailable"
-                                    message="App tasks could not be loaded." onRetry={disabled ? undefined : retry} />}
+                                    message="App tasks could not be loaded." onRetry={disabled ? undefined : retry}
+                                    className="[&_button]:min-h-11 [&_button]:min-w-11" />}
                                 {integrationItems.length > 0 && (
                                     <ul className="space-y-0.5">
                                         {integrationItems.map(item => {
@@ -234,7 +240,7 @@ export function StudioTaskCatalog({
                         onBrowseOpen?.();
                         onOpenChange(true);
                     }}
-                        className="flex h-full min-h-[120px] flex-col items-center justify-center gap-2 px-1 py-4 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed"
+                        className="flex h-full w-full min-w-11 min-h-[120px] flex-col items-center justify-center gap-2 px-1 py-4 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed"
                         aria-label="Open task catalog" aria-expanded={false}>
                         <ChevronRight aria-hidden className="h-4 w-4 rotate-180" />
                         <span className="text-xs font-semibold [writing-mode:vertical-rl]">Tasks</span>
