@@ -363,7 +363,7 @@ class DispatchPublisherMongoRabbitIT {
                     var second=new com.fasterxml.jackson.databind.ObjectMapper().readValue(next.getBody(),DispatchPublishPort.Envelope.class);
                     assertTrue(claims.claim(second,"capacity-denied").isEmpty());
                     var keys=new TerminalFixtureKeys();
-                    var protection=new ClassifiedPayloadProtection(keys,(action,context)->org.equals(context.tenantId()),128);
+                    var protection=new ClassifiedPayloadProtection(keys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
                     var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
                             lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1));
                     assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,

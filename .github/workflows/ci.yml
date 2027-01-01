@@ -179,7 +179,7 @@ jobs:
         run: yarn eslint src/features/settings/SettingsPage.tsx src/features/settings/orgSettingsScope.ts src/features/settings/components/OrgBrandingSettings.tsx src/features/settings/__tests__/SettingsPageScope.test.tsx --max-warnings 0
 
       - name: Strict lint (organization overview scope)
-        run: yarn eslint src/features/landing/LandingPage.tsx src/features/landing/__tests__/LandingPageNavigation.test.tsx --max-warnings 0
+        run: yarn eslint src/features/landing/LandingPage.tsx src/features/landing/__tests__/LandingPageNavigation.test.tsx src/features/landing/__tests__/landing.test.tsx --max-warnings 0
 
       - name: Type-check and build
         run: yarn build
