@@ -1,4 +1,4 @@
-import { useEffect, useState, forwardRef, useImperativeHandle, useCallback } from 'react';
+import { useEffect, useLayoutEffect, useState, useRef, forwardRef, useImperativeHandle, useCallback } from 'react';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
@@ -7,6 +7,8 @@ import { LoaderState } from '@/components/ui/loader-state';
 import { ACCENT_PRESET_IDS, PRESET_LABELS, useAppearanceStore } from '@/design-system';
 import { orgAppearanceApi, type OrgAppearance } from '@/api/orgAppearanceApi';
 import { cn } from '@/lib/utils';
+import { useAuthStore } from '@/auth/authStore';
+import { getOrgSettingsScope } from '../orgSettingsScope';
 
 export interface OrgBrandingSettingsHandle {
   refresh: () => Promise<void>;
@@ -22,6 +24,15 @@ export const OrgBrandingSettings = forwardRef<OrgBrandingSettingsHandle>(
   const [lockAccent, setLockAccent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const mounted = useRef(false);
+  const savePending = useRef(false);
+  const scope = useAuthStore(state => getOrgSettingsScope(state.me));
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const loadBranding = useCallback(async () => {
     setIsLoading(true);
@@ -48,6 +59,10 @@ export const OrgBrandingSettings = forwardRef<OrgBrandingSettingsHandle>(
   }, [loadBranding]);
 
   const save = async () => {
+    if (scope === null || savePending.current || scope !== getOrgSettingsScope(useAuthStore.getState().me)) return;
+    const stillCurrent = () => mounted.current && scope === getOrgSettingsScope(useAuthStore.getState().me);
+    savePending.current = true;
+    setIsSaving(true);
     setError(null);
     setSaved(false);
     try {
@@ -56,6 +71,9 @@ export const OrgBrandingSettings = forwardRef<OrgBrandingSettingsHandle>(
         logoUrl: logoUrl.trim() || null,
         lockAccent,
       });
+      // A previously dispatched mutation can complete after an account/org switch.
+      // Never apply that result to the new tenant's global appearance state.
+      if (!stillCurrent()) return;
       setData(updated);
       setOrgPolicy({
         accentPresetId: updated.accentPresetId,
@@ -63,7 +81,10 @@ export const OrgBrandingSettings = forwardRef<OrgBrandingSettingsHandle>(
       });
       setSaved(true);
     } catch {
-      setError('Save failed. Check preset and logo URL (https only).');
+      if (stillCurrent()) setError('Save failed. Check preset and logo URL (https only).');
+    } finally {
+      savePending.current = false;
+      if (stillCurrent()) setIsSaving(false);
     }
   };
 
@@ -137,8 +158,8 @@ export const OrgBrandingSettings = forwardRef<OrgBrandingSettingsHandle>(
         />
         Lock accent for all users
       </label>
-      <Button data-testid="org-branding-save-btn" onClick={() => void save()} disabled={!data}>
-        Save organization branding
+      <Button data-testid="org-branding-save-btn" onClick={() => void save()} disabled={!data || isSaving || scope === null}>
+        {isSaving ? 'Saving organization branding…' : 'Save organization branding'}
       </Button>
     </div>
   );

@@ -1,6 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import type { AuthMeResponse } from '@/api/authApi';
 import { PageHeader } from '@/layouts/PageHeader';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -24,13 +23,13 @@ import { OrgBrandingSettings } from '@/features/settings/components/OrgBrandingS
 import { OrgWebhookSettings } from '@/features/settings/components/OrgWebhookSettings';
 import { OrgMembersSettings } from '@/features/settings/components/OrgMembersSettings';
 import { isSignedIn, useAuthStore } from '@/auth/authStore';
+import { getOrgSettingsScope } from './orgSettingsScope';
 
 type SettingsTab = {
     id: string;
     label: string;
     icon: typeof User;
     testId?: string;
-    orgAdminOnly?: boolean;
 };
 
 type SettingsSection = {
@@ -63,12 +62,7 @@ const SECTIONS: SettingsSection[] = [
     },
 ];
 
-const ALL_TABS: SettingsTab[] = SECTIONS.flatMap((s) => s.tabs);
-
-const getActiveOrgRole = (me: AuthMeResponse | null) => {
-    if (!me?.activeOrganizationId) return null;
-    return me.organizations?.find((o) => o.id === me.activeOrganizationId)?.role ?? null;
-};
+const ORGANIZATION_TABS = new Set(SECTIONS.filter(section => section.orgAdminOnly).flatMap(section => section.tabs.map(item => item.id)));
 
 export default function SettingsPage() {
     const { tab } = useParams<{ tab?: string }>();
@@ -76,8 +70,9 @@ export default function SettingsPage() {
     const me = useAuthStore((s) => s.me);
 
     const isPlatformAdmin = Boolean(isSignedIn(me) && me?.platformAdmin);
-    const isOrgAdmin = getActiveOrgRole(me) === 'ORGANIZATION_ADMIN';
-    const hasOrgAccess = isPlatformAdmin || isOrgAdmin;
+    const orgScope = getOrgSettingsScope(me);
+    const hasOrgAccess = orgScope !== null;
+    const navigationId = useId();
 
     const activeOrgName = me?.organizations?.find((o) => o.id === me?.activeOrganizationId)?.name;
 
@@ -88,7 +83,10 @@ export default function SettingsPage() {
         return rawTab;
     };
 
-    const activeTab = resolveTab(tab);
+    const requestedTab = resolveTab(tab);
+    const deniedOrgTab = ORGANIZATION_TABS.has(requestedTab) && !hasOrgAccess;
+    // Never mount a restricted child while the URL replacement is pending.
+    const activeTab = deniedOrgTab ? 'profile' : requestedTab;
 
     const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => {
         try {
@@ -103,7 +101,9 @@ export default function SettingsPage() {
             const next = !prev;
             try {
                 localStorage.setItem('settings_sub_sidebar_collapsed', String(next));
-            } catch {}
+            } catch {
+                // The current layout remains usable when storage is unavailable.
+            }
             return next;
         });
     };
@@ -119,12 +119,10 @@ export default function SettingsPage() {
             return;
         }
 
-        const activeDef = ALL_TABS.find((t) => t.id === activeTab);
-        if (!activeDef) return;
-        if (activeDef.orgAdminOnly && !hasOrgAccess) {
+        if (deniedOrgTab) {
             navigate('/settings/profile', { replace: true });
         }
-    }, [tab, activeTab, isPlatformAdmin, hasOrgAccess, navigate]);
+    }, [tab, deniedOrgTab, isPlatformAdmin, navigate]);
 
     const handleTabClick = (tabId: string) => {
         navigate(`/settings/${tabId}`);
@@ -159,11 +157,13 @@ export default function SettingsPage() {
                             className="absolute -right-3 top-4 z-20 hidden md:flex h-6 w-6 items-center justify-center rounded-full border bg-background shadow-sm text-muted-foreground hover:text-foreground hover:bg-accent opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                             title={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
                             aria-label={isSidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                            aria-expanded={!isSidebarCollapsed}
+                            aria-controls={navigationId}
                         >
                             {isSidebarCollapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronLeft className="h-3.5 w-3.5" />}
                         </button>
 
-                        <nav className="flex md:flex-col gap-2.5 overflow-x-auto p-1.5 bg-muted/60 rounded-xl border border-border/50">
+                        <nav id={navigationId} aria-label="Settings navigation" className="flex md:flex-col gap-2.5 overflow-x-auto p-1.5 bg-muted/60 rounded-xl border border-border/50">
                             {visibleSections.map((section, sectionIdx) => (
                                 <div key={section.id} className="space-y-1 w-full">
                                     {!isSidebarCollapsed && (
@@ -192,15 +192,17 @@ export default function SettingsPage() {
                                                             type="button"
                                                             data-testid={tabItem.testId ?? `settings-tab-${tabItem.id}`}
                                                             onClick={() => handleTabClick(tabItem.id)}
+                                                            aria-label={tabItem.label}
+                                                            aria-current={isSelected ? 'page' : undefined}
                                                             className={cn(
-                                                                'w-full flex items-center rounded-lg py-[var(--density-sidebar-item-py)] text-sm font-medium transition-all whitespace-nowrap min-h-[var(--density-sidebar-item-h)]',
+                                                                'w-full flex items-center rounded-lg py-[var(--density-sidebar-item-py)] text-sm font-medium transition-colors whitespace-nowrap min-h-[var(--density-sidebar-item-h)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 motion-reduce:transition-none',
                                                                 isSidebarCollapsed ? 'justify-center px-0' : 'gap-3 px-3',
                                                                 isSelected
                                                                     ? 'bg-background text-foreground shadow-sm font-semibold'
                                                                     : 'text-muted-foreground hover:bg-background/50 hover:text-foreground',
                                                             )}
                                                         >
-                                                            <tabItem.icon className={cn('h-4 w-4 shrink-0', isSelected ? 'text-primary' : 'text-muted-foreground')} />
+                                                            <tabItem.icon aria-hidden className={cn('h-4 w-4 shrink-0', isSelected ? 'text-primary' : 'text-muted-foreground')} />
                                                             {!isSidebarCollapsed && <span>{tabItem.label}</span>}
                                                         </button>
                                                     </TooltipTrigger>
@@ -283,16 +285,16 @@ export default function SettingsPage() {
                         )}
 
                         {/* 3. Organization Branding Tab */}
-                        {activeTab === 'branding' && (
-                            <div className="rounded-xl border bg-card p-[var(--density-card-p)] animate-in fade-in slide-in-from-bottom-2 duration-300">
+                        {activeTab === 'branding' && orgScope !== null && (
+                            <div key={orgScope} className="rounded-xl border bg-card p-[var(--density-card-p)] motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-2 motion-safe:duration-300">
                                 <OrgBrandingSettings />
                                 <OrgWebhookSettings />
                             </div>
                         )}
 
                         {/* 4. Organization Members Tab */}
-                        {activeTab === 'members' && (
-                            <div className="rounded-xl border bg-card p-[var(--density-card-p)] animate-in fade-in slide-in-from-bottom-2 duration-300">
+                        {activeTab === 'members' && orgScope !== null && (
+                            <div key={orgScope} className="rounded-xl border bg-card p-[var(--density-card-p)] motion-safe:animate-in motion-safe:fade-in motion-safe:slide-in-from-bottom-2 motion-safe:duration-300">
                                 <OrgMembersSettings />
                             </div>
                         )}
