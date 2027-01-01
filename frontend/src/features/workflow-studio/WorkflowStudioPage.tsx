@@ -1172,7 +1172,7 @@ export default function WorkflowStudioPage() {
             setIsUnpublishing(true);
             setMessage(null);
             const unpublishStartEpoch = dirtyEpochRef.current;
-            const updated = await workflowApi.unpublish(workflowId, note);
+            const updated = await workflowApi.unpublish(workflowId, note, savedDefinition ?? undefined);
             if (generation !== persistGenerationRef.current) {
                 return;
             }
@@ -1183,7 +1183,7 @@ export default function WorkflowStudioPage() {
                 setIsDirty(false);
             }
             setUnpublishDialogOpen(false);
-            setMessage('Workflow unpublished. Live triggers deactivated.');
+            setMessage(updated.status === 'DRAFT' ? 'Workflow unpublished. Current workflow state refreshed.' : 'Unpublish accepted. Current workflow state refreshed.');
             setHistoryRefreshKey((k) => k + 1);
         } finally {
             activeMutationRef.current = false;

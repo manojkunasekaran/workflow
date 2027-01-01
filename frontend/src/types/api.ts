@@ -252,6 +252,18 @@ export interface PublishWorkflowRequest {
 
 export interface UnpublishWorkflowRequest {
     note?: string;
+    expectedDraftVersion?: number;
+    expectedPublishedVersion?: number;
+    expectedUpdatedAt?: string;
+}
+
+/** Confirmed guarded transition, not a current workflow graph or execution-cancellation claim. */
+export interface GuardedUnpublishReceipt {
+    status: 'ACCEPTED';
+    eventId: string;
+    draftVersion: number;
+    previousPublishedVersion: number;
+    committedUpdatedAt: string;
 }
 
 export interface PublishWorkflowResponse {

@@ -54,6 +54,29 @@ describe('workflowApi versioning & workflowAuditApi', () => {
             expect(result.status).toBe('DRAFT');
         });
 
+        it('[Happy] guarded unpublish sends exact observed revision and refreshes the current workflow', async () => {
+            const updatedAt = '2027-01-01T00:00:00.123456789Z';
+            const refreshed = { id: 'wf-1', name: 'Flow', tasks: [], status: 'DRAFT', publishedVersion: null };
+            mockedAxios.post.mockResolvedValueOnce({ data: {
+                status: 'ACCEPTED', eventId: '12345678-1234-1234-1234-123456789abc',
+                draftVersion: 7, previousPublishedVersion: 3, committedUpdatedAt: '2027-01-01T00:00:01.000Z',
+            } });
+            mockedAxios.get.mockResolvedValueOnce({ data: refreshed });
+            expect(await workflowApi.unpublish('wf-1', undefined, { draftVersion: 7, publishedVersion: 3, updatedAt }))
+                .toEqual(refreshed);
+            expect(mockedAxios.post).toHaveBeenCalledWith(`${API_BASE_URL}/workflows/wf-1/unpublish`, {
+                expectedDraftVersion: 7, expectedPublishedVersion: 3, expectedUpdatedAt: '2027-01-01T00:00:00.123Z',
+            });
+            expect(mockedAxios.get).toHaveBeenCalledWith(`${API_BASE_URL}/workflows/wf-1`);
+        });
+
+        it('[Security] invalid observed revision is rejected before sending unpublish', async () => {
+            await expect(workflowApi.unpublish('wf-1', undefined, {
+                draftVersion: 7, publishedVersion: 3, updatedAt: 'invalid-date',
+            })).rejects.toThrow('Current workflow revision is unavailable');
+            expect(mockedAxios.post).not.toHaveBeenCalled();
+        });
+
         it('[Happy] listVersions cleans undefined params and normalizes PageResponse', async () => {
             mockedAxios.get.mockResolvedValueOnce({
                 data: {

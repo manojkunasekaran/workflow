@@ -15,6 +15,10 @@ import com.app.api.dto.WorkflowVersionResponse;
 import com.app.api.dto.WorkflowVersionSummaryResponse;
 import com.app.api.service.WorkflowAuditService;
 import com.app.api.service.WorkflowDefinitionService;
+import com.app.api.service.GuardedManualUnpublishService;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.persistence.admission.GuardedManualUnpublishWriter;
+import jakarta.servlet.http.HttpServletRequest;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.enums.WorkflowAuditAction;
 import com.app.common.exception.ResourceNotFoundException;
@@ -25,6 +29,10 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.lang.NonNull;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -36,6 +44,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/workflows")
@@ -44,6 +54,8 @@ public class WorkflowDefinitionController {
 
     private final WorkflowDefinitionService service;
     private final WorkflowAuditService auditService;
+    private final WorkflowApiProperties workflow;
+    private final GuardedManualUnpublishService guardedUnpublish;
 
     @PostMapping
     public WorkflowDefinitionResponse create(@NonNull @RequestBody WorkflowDefinitionRequest request) {
@@ -93,10 +105,43 @@ public class WorkflowDefinitionController {
     }
 
     @PostMapping("/{id}/unpublish")
-    public WorkflowDefinitionResponse unpublish(
+    public ResponseEntity<?> unpublish(
             @NonNull @PathVariable String id,
-            @Valid @RequestBody(required = false) UnpublishWorkflowRequest request) {
-        return service.unpublishWorkflow(id, request);
+            @Valid @RequestBody(required = false) UnpublishWorkflowRequest request, HttpServletRequest servletRequest) {
+        if (workflow.legacySourceWritesAvailable()) {
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON).body(service.unpublishWorkflow(id, request));
+        }
+        // Required/unknown mode cannot reach the legacy deactivation or full-document writer.
+        var result = guardedUnpublish.unpublish(servletRequest, id, request);
+        if (result == null || result.status() == null) return manualUnpublishUnavailable();
+        return switch (result.status()) {
+            case ACCEPTED -> canonicalUuid(result.eventId()) && result.draftVersion() != null
+                    && result.previousPublishedVersion() != null && result.committedUpdatedAt() != null
+                    ? ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON).body(result)
+                    : manualUnpublishUnavailable();
+            case DENIED -> manualUnpublishError(HttpStatus.NOT_FOUND, "Workflow unavailable.");
+            case CONFLICT -> manualUnpublishError(HttpStatus.CONFLICT, "Workflow revision has changed. Refresh before retrying.");
+            case UNSUPPORTED -> manualUnpublishError(HttpStatus.CONFLICT,
+                    "Guarded unpublish requires a MANUAL workflow without trigger or form registrations.");
+            case UNAVAILABLE -> manualUnpublishUnavailable();
+            case RECONCILIATION_REQUIRED -> manualUnpublishError(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Workflow change not confirmed. Refresh and reconcile before retrying.");
+        };
+    }
+
+    private static boolean canonicalUuid(String value) {
+        if (value == null || value.length() != 36) return false;
+        try { return UUID.fromString(value).toString().equals(value); }
+        catch (IllegalArgumentException invalid) { return false; }
+    }
+
+    private static ResponseEntity<Map<String, String>> manualUnpublishUnavailable() {
+        return manualUnpublishError(HttpStatus.SERVICE_UNAVAILABLE, "Guarded manual unpublish unavailable.");
+    }
+
+    private static ResponseEntity<Map<String, String>> manualUnpublishError(HttpStatus status, String message) {
+        return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("message", message));
     }
 
     @GetMapping("/{id}/versions")

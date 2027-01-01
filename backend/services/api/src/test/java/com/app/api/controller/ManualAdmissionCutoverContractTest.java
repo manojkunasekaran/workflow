@@ -112,7 +112,8 @@ class ManualAdmissionCutoverContractTest {
                 executions, insights, service, properties, organizations);
         mvc = MockMvcBuilders.standaloneSetup(
                         new WorkflowExecutionController(service, mock(ExecutionStreamService.class)),
-                        new WorkflowDefinitionController(workflowService, audit),
+                        new WorkflowDefinitionController(workflowService, audit, properties,
+                                mock(com.app.api.service.GuardedManualUnpublishService.class)),
                         new IntegrationController(mock(IntegrationService.class), insights, insightsOperations))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();

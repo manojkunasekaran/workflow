@@ -75,8 +75,9 @@ function UnpublishWorkflowDialogBody({
                 </DialogHeader>
 
                 <div className="rounded-lg border border-warning/30 bg-warning-muted/30 px-3.5 py-2.5 text-xs leading-relaxed text-foreground">
-                    Live Schedule, Poll, Webhook, Inbound MCP, and Production Form triggers will stop
-                    running. All published version snapshots and audit logs remain preserved.
+                    Existing executions are not cancelled by unpublishing. Version snapshots and audit history remain
+                    preserved. Guarded mode supports MANUAL workflows without trigger or form registrations; other
+                    trigger types need coordinated deactivation.
                 </div>
 
                 <div className="space-y-1.5">
@@ -98,7 +99,7 @@ function UnpublishWorkflowDialogBody({
                         data-testid="unpublish-note-input"
                         value={note}
                         onChange={(e) => setNote(e.target.value)}
-                        placeholder="Optional note for the audit log (e.g. Pausing external webhook ingestion)..."
+                        placeholder="Optional note (leave blank for guarded manual unpublish)"
                         rows={2}
                         disabled={isUnpublishing}
                         aria-invalid={noteTooLong}

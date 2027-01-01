@@ -1,6 +1,8 @@
 package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.service.GuardedManualUnpublishService;
 import com.app.api.dto.PublishWorkflowResponse;
 import com.app.api.dto.RestoreWorkflowVersionResponse;
 import com.app.api.dto.WorkflowAuditLogResponse;
@@ -67,6 +69,12 @@ class WorkflowDefinitionControllerTest {
 
     @MockBean
     private WorkflowAuditService auditService;
+
+    @MockBean
+    private GuardedManualUnpublishService guardedUnpublish;
+
+    @MockBean
+    private WorkflowApiProperties workflow;
 
     @Test
     void getWorkflow_masksWebhookSecretAndPollHeadersAndIncludesLifecycleFields() throws Exception {
@@ -142,6 +150,7 @@ class WorkflowDefinitionControllerTest {
                 .andExpect(jsonPath("$.workflow.status").value("PUBLISHED"))
                 .andExpect(jsonPath("$.version.version").value(1));
 
+        when(workflow.legacySourceWritesAvailable()).thenReturn(true);
         when(service.unpublishWorkflow(eq("wf-1"), any())).thenReturn(
                 WorkflowDefinitionResponse.builder().id("wf-1").status(WorkflowStatus.DRAFT).hasUnpublishedChanges(true).build());
 
@@ -149,6 +158,7 @@ class WorkflowDefinitionControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"note\":\"maintenance\"}"))
                 .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
                 .andExpect(jsonPath("$.status").value("DRAFT"));
 
         when(service.listVersions(eq("wf-1"), anyBoolean(), any()))
