@@ -172,6 +172,9 @@ jobs:
       - name: Strict lint (integration detail and aggregate insights scope)
         run: yarn eslint src/features/integrations/IntegrationDetailPage.tsx src/features/integrations/components/IntegrationInsightsTab.tsx src/features/integrations/__tests__/IntegrationDetailPage.test.tsx --max-warnings 0
 
+      - name: Strict lint (test form sharing boundary)
+        run: yarn eslint src/features/workflow-studio/task-config/FormTriggerTab.tsx src/features/workflow-studio/task-config/formTriggerDefaults.ts src/features/workflow-studio/task-config/__tests__/FormTriggerTab.test.tsx src/api/formPublicApi.ts src/api/__tests__/formPublicApi.test.ts --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

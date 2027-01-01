@@ -31,7 +31,8 @@ import {
     McpTriggerTab,
 } from '@/features/workflow-studio/task-config/McpTriggerTab';
 import { TRIGGER_TYPE_LABELS } from '@/features/workflow-studio/constants/triggerCopy';
-import { createDefaultFormTriggerConfig, FormTriggerTab } from '@/features/workflow-studio/task-config/FormTriggerTab';
+import { FormTriggerTab } from '@/features/workflow-studio/task-config/FormTriggerTab';
+import { createDefaultFormTriggerConfig } from '@/features/workflow-studio/task-config/formTriggerDefaults';
 import type { FormTriggerConfig } from '@/types/form';
 import type {
     McpTriggerConfig,

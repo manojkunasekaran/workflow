@@ -46,6 +46,7 @@ export async function fetchPublicForm(slug: string, testMode: boolean): Promise<
     const prefix = testMode ? `${API_BASE_URL}/forms/public/test` : `${API_BASE_URL}/forms/public`;
     const response = await fetch(`${prefix}/${encodeURIComponent(slug)}`, {
         method: 'GET',
+        ...(testMode ? { credentials: 'include' as const, cache: 'no-store' as const } : {}),
         headers: { Accept: 'application/json' },
     });
     return parseJson(response);
@@ -59,6 +60,7 @@ export async function submitPublicForm(
     const prefix = testMode ? `${API_BASE_URL}/forms/public/test` : `${API_BASE_URL}/forms/public`;
     const response = await fetch(`${prefix}/${encodeURIComponent(slug)}/submit`, {
         method: 'POST',
+        ...(testMode ? { credentials: 'include' as const, cache: 'no-store' as const } : {}),
         headers: {
             Accept: 'application/json',
             'Content-Type': 'application/json',

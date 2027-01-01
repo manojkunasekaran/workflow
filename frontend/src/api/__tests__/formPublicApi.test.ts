@@ -48,3 +48,23 @@ describe('Public form HTTP errors', () => {
         );
     });
 });
+
+describe('Private organization test form transport', () => {
+    it('sends cookies to the configured test API without changing production fetch options', async () => {
+        const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')));
+        vi.stubGlobal('fetch', fetchMock);
+        await fetchPublicForm('sample', true);
+        await submitPublicForm('sample', true, { answers: {} });
+        await fetchPublicForm('sample', false);
+        await submitPublicForm('sample', false, { answers: {} });
+        expect(fetchMock.mock.calls[0]?.[0]).toMatch(/\/forms\/public\/test\/sample$/);
+        expect(fetchMock.mock.calls[1]?.[0]).toMatch(/\/forms\/public\/test\/sample\/submit$/);
+        for (const call of fetchMock.mock.calls.slice(0, 2)) {
+            expect(call[1]).toMatchObject({ credentials: 'include', cache: 'no-store' });
+        }
+        for (const call of fetchMock.mock.calls.slice(2)) {
+            expect(call[1]).not.toHaveProperty('credentials');
+            expect(call[1]).not.toHaveProperty('cache');
+        }
+    });
+});

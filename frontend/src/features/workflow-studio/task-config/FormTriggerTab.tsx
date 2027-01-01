@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Info } from 'lucide-react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -7,33 +7,31 @@ import { FormSchemaBuilder } from '@/features/forms/builder/FormSchemaBuilder';
 import { defaultLandingFormSchema } from '@/types/form';
 import type { FormTriggerConfig } from '@/types/form';
 
-export function createDefaultFormTriggerConfig(): FormTriggerConfig {
-    return {
-        active: true,
-        slug: '',
-        landingPage: defaultLandingFormSchema(),
-        authMode: 'PUBLIC',
-    };
-}
-
 interface FormTriggerTabProps {
     config: FormTriggerConfig;
     onChange: (next: FormTriggerConfig) => void;
 }
 
 export function FormTriggerTab({ config, onChange }: FormTriggerTabProps) {
-    const [copied, setCopied] = useState<string | null>(null);
+    const [copyFeedback, setCopyFeedback] = useState<{ slug: string; message: string } | null>(null);
+    const copyAttempt = useRef(0);
     const slug = config.slug ?? '';
-    const publicUrl = slug ? `${window.location.origin}/f/${slug}` : '';
-    const testUrl = slug ? `${window.location.origin}/f/${slug}?test=1` : '';
+    const publicUrl = slug ? `${window.location.origin}/f/${encodeURIComponent(slug)}` : '';
+    const testUrl = slug ? `${window.location.origin}/f/${encodeURIComponent(slug)}?test=1` : '';
     const embedCode = slug
         ? `<iframe src="${publicUrl}" title="Form" width="100%" height="640" style="border:0;" loading="lazy"></iframe>`
         : '';
 
     const copy = async (label: string, text: string) => {
-        await navigator.clipboard.writeText(text);
-        setCopied(label);
-        setTimeout(() => setCopied(null), 2000);
+        const attempt = ++copyAttempt.current;
+        let message: string;
+        try {
+            await navigator.clipboard.writeText(text);
+            message = `${label} copied.`;
+        } catch {
+            message = 'Could not copy. Try again in a secure browser context.';
+        }
+        if (copyAttempt.current === attempt) setCopyFeedback({ slug, message });
     };
 
     return (
@@ -46,28 +44,41 @@ export function FormTriggerTab({ config, onChange }: FormTriggerTabProps) {
             </div>
 
             <div className="space-y-1.5">
-                <Label>Form URL slug</Label>
+                <Label htmlFor="form-url-slug">Form URL slug</Label>
                 <Input
+                    id="form-url-slug"
                     value={slug}
                     placeholder="contact-us"
                     onChange={(e) => onChange({ ...config, slug: e.target.value.trim().toLowerCase().replace(/\s+/g, '-') })}
                 />
-                <p className="text-xs text-muted-foreground break-all">
-                    Public: {publicUrl || '—'} · Test: {testUrl || '—'}
-                </p>
                 {publicUrl ? (
-                    <div className="flex flex-wrap gap-2">
-                        <Button type="button" variant="outline" size="sm" onClick={() => void copy('public', publicUrl)}>
-                            {copied === 'public' ? 'Copied' : 'Copy public URL'}
-                        </Button>
-                        <Button type="button" variant="outline" size="sm" onClick={() => void copy('test', testUrl)}>
-                            {copied === 'test' ? 'Copied' : 'Copy test URL'}
-                        </Button>
-                        <Button type="button" variant="outline" size="sm" onClick={() => void copy('embed', embedCode)}>
-                            {copied === 'embed' ? 'Copied' : 'Copy embed HTML'}
-                        </Button>
+                    <div className="grid gap-3">
+                        <section aria-labelledby="form-production-link" className="rounded-lg border bg-card p-3 space-y-2">
+                            <h3 id="form-production-link" className="text-sm font-medium">Production form · Public</h3>
+                            <p className="text-xs text-muted-foreground">Available to anyone with the link after publishing.</p>
+                            <p className="text-xs break-all">{publicUrl}</p>
+                            <div className="flex flex-wrap gap-2">
+                                <Button type="button" variant="outline" size="sm" onClick={() => void copy('Public URL', publicUrl)}>
+                                    Copy public URL
+                                </Button>
+                                <Button type="button" variant="outline" size="sm" onClick={() => void copy('Embed HTML', embedCode)}>
+                                    Copy embed HTML
+                                </Button>
+                            </div>
+                        </section>
+                        <section aria-labelledby="form-private-test-link" className="rounded-lg border bg-card p-3 space-y-2">
+                            <h3 id="form-private-test-link" className="text-sm font-medium">Test form · Organization only</h3>
+                            <p className="text-xs text-muted-foreground">Sign in to the same organization to test the saved draft. External test links are not available yet; this link is not for external recipients.</p>
+                            <p className="text-xs break-all">{testUrl}</p>
+                            <Button type="button" variant="outline" size="sm" onClick={() => void copy('Organization test URL', testUrl)}>
+                                Copy organization test URL
+                            </Button>
+                        </section>
                     </div>
-                ) : null}
+                ) : (
+                    <p className="text-xs text-muted-foreground">Set a URL slug to access the saved form.</p>
+                )}
+                <p role="status" className="text-xs text-muted-foreground">{copyFeedback?.slug === slug ? copyFeedback.message : ''}</p>
             </div>
 
             <div className="space-y-2">
@@ -79,15 +90,17 @@ export function FormTriggerTab({ config, onChange }: FormTriggerTabProps) {
             </div>
 
             <div className="space-y-1.5">
-                <Label>Completion message (optional)</Label>
+                <Label htmlFor="form-completion-message">Completion message (optional)</Label>
                 <Input
+                    id="form-completion-message"
                     value={config.completionMessage ?? ''}
                     onChange={(e) => onChange({ ...config, completionMessage: e.target.value })}
                 />
             </div>
             <div className="space-y-1.5">
-                <Label>Redirect URL after submit (optional)</Label>
+                <Label htmlFor="form-completion-redirect">Redirect URL after submit (optional)</Label>
                 <Input
+                    id="form-completion-redirect"
                     value={config.redirectUrl ?? ''}
                     onChange={(e) => onChange({ ...config, redirectUrl: e.target.value })}
                 />
