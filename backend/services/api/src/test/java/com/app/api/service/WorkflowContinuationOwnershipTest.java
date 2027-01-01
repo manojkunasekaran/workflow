@@ -78,7 +78,7 @@ class WorkflowContinuationOwnershipTest {
         auth.getOauth().setClientId("synthetic-client");
         auth.getOauth().setClientSecret("synthetic-secret");
         var users = new UserAuthService(accounts, mock(OrganizationRepository.class),
-                mock(OrganizationMembershipService.class), auth, mock(WorkflowSourceWriteGuard.class), sessions);
+                mock(OrganizationMembershipService.class), auth, mock(WorkflowSourceWriteGuard.class), sessions, java.util.Optional.empty());
         service = new WorkflowExecutionService(roots, definitions, tasks, versions,
                 dispatcher, waiter, new HumanTaskResponseService(tasks, sessions, users, memberships),
                 new WorkflowApiProperties(), organizationAccess);

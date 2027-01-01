@@ -1,6 +1,8 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
+import com.app.persistence.admission.GuardedOidcSessionWriter;
 import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.persistence.repository.AuthSessionRepository;
 import org.springframework.dao.DuplicateKeyException;
@@ -22,6 +24,7 @@ import org.springframework.stereotype.Service;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -34,6 +37,7 @@ public class UserAuthService {
     private final AuthProperties authProperties;
     private final WorkflowSourceWriteGuard sourceWriteGuard;
     private final AuthSessionRepository authSessionRepository;
+    private final Optional<GuardedOidcSessionWriter> guardedRestrictions;
 
     /** All session-backed entrypoints must bind the same current account grant. */
     public UserAccount requireUser(AuthSession session) {
@@ -67,15 +71,25 @@ public class UserAuthService {
             // The persisted flag is only a sign-in grant, never current authority.
             // A changed policy can remove privilege from every existing session.
             if (user.isPlatformAdmin() && !hasConfiguredAuthority(user)) {
-                // Revocation is always restrictive, including cutover mode. No
-                // stale session may survive an observed authority removal.
-                authSessionRepository.deleteByUserId(userId);
-                // Do not continue the current request using the deleted session.
-                // Re-authentication creates a new grant under the current policy.
+                revokeObservedOperatorGrant(user);
+                // A policy-rejected grant never continues, even if revocation
+                // persistence was unavailable or its commit outcome was unknown.
                 throw new UnauthorizedException("Sign in required.");
             }
         }
         return user;
+    }
+
+    private void revokeObservedOperatorGrant(UserAccount user) {
+        try {
+            sourceWriteGuard.requireLegacyWrites();
+        } catch (WorkflowSourceWriterUnavailableException coordinatedMode) {
+            guardedRestrictions.ifPresent(writer -> writer.revokeObservedOperatorGrant(user.getId(),
+                    user.getAuthenticationGrantEpoch(), user.getProviderUserId(), user.getEmail(),
+                    user.getOauthEmailVerified()));
+            return; // No uncoordinated write when the guarded writer is absent or failed.
+        }
+        authSessionRepository.deleteByUserId(user.getId());
     }
 
     private boolean hasConfiguredAuthority(UserAccount user) {

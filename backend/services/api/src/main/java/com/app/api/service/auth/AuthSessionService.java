@@ -1,6 +1,8 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
+import com.app.persistence.admission.GuardedOidcSessionWriter;
 import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.AuthSession;
 import com.app.common.auth.AuthenticationProtocol;
@@ -11,7 +13,6 @@ import com.app.persistence.repository.AuthSessionRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
-import org.bson.types.ObjectId;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
@@ -29,6 +30,7 @@ public class AuthSessionService {
     private final AuthProperties authProperties;
     private final OrganizationMembershipService membershipService;
     private final WorkflowSourceWriteGuard sourceWriteGuard;
+    private final Optional<GuardedOidcSessionWriter> guardedRestrictions;
 
     /**
      * Starts a session after a successful sign-in. A session already presented by this browser is revoked
@@ -39,7 +41,8 @@ public class AuthSessionService {
         sourceWriteGuard.requireLegacyWrites();
         AuthenticationProtocol protocol = expectedProtocol();
         if (!matchesAccount(user, protocol)) throw invalidSession();
-        readSessionTokenFromCookie(request).ifPresent(this::revokeSession);
+        readSessionTokenFromCookie(request).filter(AuthTokens::isCanonicalToken)
+                .ifPresent(token -> sessionRepository.deleteById(AuthTokens.sha256Hex(token)));
 
         String token = AuthTokens.newToken();
         AuthSession session = new AuthSession();
@@ -67,21 +70,33 @@ public class AuthSessionService {
                 .orElseThrow(() -> new UnauthorizedException("Session is invalid or expired."));
     }
 
-    /** Deletes the session identified by the raw cookie token (sign-out). */
-    public void revokeSession(String token) {
-        if (AuthTokens.isCanonicalToken(token)) {
-            sessionRepository.deleteById(AuthTokens.sha256Hex(token));
+    /** Clears the browser cookie even if the server cannot verify revocation. */
+    public void logout(HttpServletRequest request, HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-store");
+        try {
+            readSessionTokenFromCookie(request).ifPresent(this::revokeSession);
+        } finally {
+            clearSessionCookie(response);
         }
     }
 
-    /**
-     * Revokes every session of a user ("sign out everywhere"). Call this on password change, role change
-     * or any other privilege change.
-     *
-     * @return number of sessions deleted
-     */
-    public long revokeAllSessionsForUser(ObjectId userId) {
-        return sessionRepository.deleteByUserId(userId);
+    /** Deletes only the session identified by the presented cookie. */
+    void revokeSession(String token) {
+        if (!AuthTokens.isCanonicalToken(token)) return;
+        String digest = AuthTokens.sha256Hex(token);
+        try {
+            sourceWriteGuard.requireLegacyWrites();
+        } catch (WorkflowSourceWriterUnavailableException coordinatedMode) {
+            var writer = guardedRestrictions.orElseThrow(WorkflowSourceWriterUnavailableException::new);
+            var status = writer.revokeCookieSession(digest);
+            if (status != GuardedOidcSessionWriter.Status.REVOKED
+                    && status != GuardedOidcSessionWriter.Status.ALREADY_INACTIVE) {
+                // An unavailable or uncertain transaction is not server-side logout.
+                throw new WorkflowSourceWriterUnavailableException();
+            }
+            return;
+        }
+        sessionRepository.deleteById(digest);
     }
 
     public AuthSession switchActiveOrganization(

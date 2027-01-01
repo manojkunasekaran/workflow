@@ -123,19 +123,48 @@ final class ScopedSourceWriteFence {
         }
     }
 
+    /**
+     * An account-wide restriction must serialize against every session-dependent
+     * admission, not just the tenant currently selected by one browser. Every such
+     * admission fences this actor. A PREPARED actor may be revoked before cutover;
+     * this cannot authorize anything and never creates or promotes a guard.
+     */
+    void fenceAccountRestriction(ClientSession session, ObjectId actor) {
+        try {
+            requireTransaction(session);
+            var scope = Scope.actor(actor);
+            var row = rows.find(session, eq("_id", scope.guardId())).first();
+            if (row == null || !scope.guardId().equals(row.get("_id")) || !Integer.valueOf(PROTOCOL).equals(row.get("protocol"))
+                    || !("READY".equals(row.get("state")) || "PREPARED".equals(row.get("state")))
+                    || !(row.get("authorityRevision") instanceof Long rev) || rev < 1 || rev == Long.MAX_VALUE
+                    || !(row.get("serialization") instanceof Long serial) || serial < 0 || serial == Long.MAX_VALUE
+                    || ("PREPARED".equals(row.get("state")) && rev - 1 != serial)) throw new NotReady();
+            var filter = and(eq("_id", scope.guardId()), eq("state", row.get("state")), eq("protocol", PROTOCOL),
+                    eq("authorityRevision", rev), eq("serialization", serial));
+            if (rows.updateOne(session, filter, combine(inc("serialization", 1L), inc("authorityRevision", 1L)))
+                    .getModifiedCount() != 1L) throw new NotReady();
+        } catch (RuntimeException failed) {
+            abort(session);
+            throw failed;
+        }
+    }
+
     private static void abort(ClientSession session) {
         // Discard the caller-owned session on failure even if abort itself is uncertain.
         try { if (session != null && session.hasActiveTransaction()) session.abortTransaction(); }
         catch (RuntimeException ignored) { /* preserve original failure; caller closes session */ }
     }
 
-    private void mutate(ClientSession session, List<Scope> ordered, boolean authorityChange) {
+    private static void requireTransaction(ClientSession session) {
         if (session == null || !session.hasActiveTransaction()) throw new NotReady();
         TransactionOptions tx = session.getTransactionOptions();
         if (!ReadPreference.primary().equals(tx.getReadPreference())
                 || !ReadConcern.SNAPSHOT.equals(tx.getReadConcern())
-                || !WriteConcern.MAJORITY.withJournal(true).equals(tx.getWriteConcern()))
-            throw new NotReady();
+                || !WriteConcern.MAJORITY.withJournal(true).equals(tx.getWriteConcern())) throw new NotReady();
+    }
+
+    private void mutate(ClientSession session, List<Scope> ordered, boolean authorityChange) {
+        requireTransaction(session);
         // Validate ALL rows before modifying any. A later CAS failure throws, so the
         // entire transaction must abort instead of committing a partial guard set.
         var revisions = ordered.stream().map(scope -> read(session, scope)).toList();

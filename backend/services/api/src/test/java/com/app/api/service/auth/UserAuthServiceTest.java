@@ -3,6 +3,7 @@ package com.app.api.service.auth;
 import com.app.api.config.AuthProperties;
 import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.persistence.repository.AuthSessionRepository;
+import com.app.persistence.admission.GuardedOidcSessionWriter;
 import com.app.common.entity.Organization;
 import com.app.common.auth.OrganizationRole;
 import org.mockito.ArgumentCaptor;
@@ -54,7 +55,7 @@ class UserAuthServiceTest {
         authProperties.getOauth().setClientId("synthetic-client");
         authProperties.getOauth().setClientSecret("synthetic-secret");
         service = new UserAuthService(userAccountRepository, organizationRepository, membershipService, authProperties,
-                sourceWriteGuard, authSessionRepository);
+                sourceWriteGuard, authSessionRepository, Optional.empty());
         lenient().when(userAccountRepository.save(any(UserAccount.class))).thenAnswer(inv -> inv.getArgument(0));
     }
 
@@ -161,6 +162,34 @@ class UserAuthServiceTest {
         authProperties.setPlatformAdminIdentities(List.of("sub-1=admin@example.com"));
         assertThrows(UnauthorizedException.class, () -> service.requireUser(id));
         verify(authSessionRepository, times(2)).deleteByUserId(id);
+    }
+
+    @Test
+    void policyDeniedOperatorCannotProceedOrDeleteSessionsOutsideTheGuardedWriter() {
+        ObjectId id = new ObjectId();
+        var account = new UserAccount();
+        account.setId(id);
+        account.setSignInMethod(SignInMethod.OAUTH);
+        account.setAuthenticationProtocol(AuthenticationProtocol.OIDC_ID_TOKEN_V1);
+        account.setAuthenticationGrantEpoch(EPOCH);
+        account.setProviderUserId("sub-1");
+        account.setEmail("admin@example.com");
+        account.setOauthEmailVerified(true);
+        account.setPlatformAdmin(true);
+        authProperties.setPlatformAdminIdentities(List.of());
+        when(userAccountRepository.findById(id)).thenReturn(Optional.of(account));
+        doThrow(new com.app.api.exception.WorkflowSourceWriterUnavailableException())
+                .when(sourceWriteGuard).requireLegacyWrites();
+        var writer = mock(GuardedOidcSessionWriter.class);
+        when(writer.revokeObservedOperatorGrant(id, EPOCH, "sub-1", "admin@example.com", true))
+                .thenReturn(GuardedOidcSessionWriter.Status.RECONCILIATION_REQUIRED);
+        var guarded = new UserAuthService(userAccountRepository, organizationRepository, membershipService,
+                authProperties, sourceWriteGuard, authSessionRepository, Optional.of(writer));
+
+        assertThrows(UnauthorizedException.class, () -> guarded.requireUser(id));
+
+        verify(writer).revokeObservedOperatorGrant(id, EPOCH, "sub-1", "admin@example.com", true);
+        verifyNoInteractions(authSessionRepository, membershipService);
     }
 
     @Test

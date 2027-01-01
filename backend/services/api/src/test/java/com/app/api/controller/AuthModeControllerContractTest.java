@@ -40,7 +40,7 @@ class AuthModeControllerContractTest {
     private final OrganizationMembershipRepository membershipRepository = mock(OrganizationMembershipRepository.class);
     private final AuthSessionService sessions = mock(AuthSessionService.class);
     private final UserAuthService users = new UserAuthService(accounts, organizations, memberships, properties,
-            mock(com.app.api.service.WorkflowSourceWriteGuard.class), mock(AuthSessionRepository.class));
+            mock(com.app.api.service.WorkflowSourceWriteGuard.class), mock(AuthSessionRepository.class), java.util.Optional.empty());
 
     private MockMvc mvc(UserAuthService auth) {
         return MockMvcBuilders.standaloneSetup(new AuthController(

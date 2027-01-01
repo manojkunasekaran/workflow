@@ -112,7 +112,7 @@ class ConnectorOAuthCallbackSessionBindingTest {
                 authSessionService,
                 new UserAuthService(userAccountRepository, organizationRepository, membershipService, authProperties,
                         mock(com.app.api.service.WorkflowSourceWriteGuard.class),
-                        mock(com.app.persistence.repository.AuthSessionRepository.class)),
+                        mock(com.app.persistence.repository.AuthSessionRepository.class), java.util.Optional.empty()),
                 membershipService,
                 new WorkflowSecurityProperties());
         when(stateRepository.findById(STATE_ID)).thenReturn(Optional.of(pendingState()));

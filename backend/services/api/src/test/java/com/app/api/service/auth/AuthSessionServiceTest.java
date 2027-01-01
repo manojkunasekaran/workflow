@@ -1,6 +1,9 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
+import com.app.api.service.WorkflowSourceWriteGuard;
+import com.app.persistence.admission.GuardedOidcSessionWriter;
 import com.app.common.entity.AuthSession;
 import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.auth.SignInMethod;
@@ -24,6 +27,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
@@ -50,7 +55,7 @@ class AuthSessionServiceTest {
         authProperties.getOauth().setClientId("synthetic-client");
         authProperties.getOauth().setClientSecret("synthetic-secret");
         service = new AuthSessionService(sessionRepository, authProperties, membershipService,
-                org.mockito.Mockito.mock(com.app.api.service.WorkflowSourceWriteGuard.class));
+                mock(WorkflowSourceWriteGuard.class), Optional.empty());
     }
 
     @Test
@@ -126,11 +131,43 @@ class AuthSessionServiceTest {
     }
 
     @Test
-    void revokeAllSessionsForUser_deletesEverySessionOfTheUser() {
-        ObjectId userId = new ObjectId();
-        when(sessionRepository.deleteByUserId(userId)).thenReturn(3L);
+    void cutoverLogoutRevokesTheExactCookieWithNoLegacyDeleteAndClearsCookie() {
+        var guard = mock(WorkflowSourceWriteGuard.class);
+        doThrow(new WorkflowSourceWriterUnavailableException()).when(guard).requireLegacyWrites();
+        var writer = mock(GuardedOidcSessionWriter.class);
+        when(writer.revokeCookieSession(AuthTokens.sha256Hex(RAW_TOKEN)))
+                .thenReturn(GuardedOidcSessionWriter.Status.REVOKED);
+        var guarded = new AuthSessionService(sessionRepository, authProperties, membershipService, guard, Optional.of(writer));
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie(authProperties.getSessionCookieName(), RAW_TOKEN));
+        var response = new MockHttpServletResponse();
 
-        assertThat(service.revokeAllSessionsForUser(userId)).isEqualTo(3L);
+        guarded.logout(request, response);
+
+        verify(writer).revokeCookieSession(AuthTokens.sha256Hex(RAW_TOKEN));
+        verifyNoInteractions(sessionRepository);
+        assertThat(response.getHeader(HttpHeaders.CACHE_CONTROL)).isEqualTo("no-store");
+        assertThat(response.getHeader(HttpHeaders.SET_COOKIE)).contains("Max-Age=0").doesNotContain(RAW_TOKEN);
+    }
+
+    @Test
+    void uncertainOrMissingCutoverRevocationClearsLocalCookieButNeverClaimsSuccess() {
+        var guard = mock(WorkflowSourceWriteGuard.class);
+        doThrow(new WorkflowSourceWriterUnavailableException()).when(guard).requireLegacyWrites();
+        var writer = mock(GuardedOidcSessionWriter.class);
+        when(writer.revokeCookieSession(AuthTokens.sha256Hex(RAW_TOKEN)))
+                .thenReturn(GuardedOidcSessionWriter.Status.RECONCILIATION_REQUIRED);
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie(authProperties.getSessionCookieName(), RAW_TOKEN));
+        for (Optional<GuardedOidcSessionWriter> binding : java.util.List.of(Optional.of(writer),
+                Optional.<GuardedOidcSessionWriter>empty())) {
+            var response = new MockHttpServletResponse();
+            var guarded = new AuthSessionService(sessionRepository, authProperties, membershipService, guard, binding);
+            assertThatThrownBy(() -> guarded.logout(request, response))
+                    .isInstanceOf(WorkflowSourceWriterUnavailableException.class);
+            assertThat(response.getHeader(HttpHeaders.SET_COOKIE)).contains("Max-Age=0").doesNotContain(RAW_TOKEN);
+        }
+        verifyNoInteractions(sessionRepository);
     }
 
     @Test

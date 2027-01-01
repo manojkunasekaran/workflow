@@ -42,7 +42,7 @@ class AuthCookiePolicyTest {
         AuthProperties properties = new AuthProperties();
         var repository = mock(AuthSessionRepository.class);
         var service = new AuthSessionService(repository, properties, mock(OrganizationMembershipService.class),
-                mock(WorkflowSourceWriteGuard.class));
+                mock(WorkflowSourceWriteGuard.class), java.util.Optional.empty());
         String token = AuthTokens.newToken();
         String name = properties.getSessionCookieName();
         for (Cookie[] cookies : java.util.List.of(

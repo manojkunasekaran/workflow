@@ -164,7 +164,7 @@ public final class CanonicalRequestAuditStore {
         }
     }
 
-    private static void verifyIndexes(MongoDatabase db) {
+    static void verifyIndexes(MongoDatabase db) {
         // Exactly one bounded metadata scan per collection per refresh, not per request.
         requireUnique(db, AcceptedRootPublication.JOURNAL, Map.of(
                 AcceptedRootPublication.EVENT_INDEX, new Document("partitionType", 1)

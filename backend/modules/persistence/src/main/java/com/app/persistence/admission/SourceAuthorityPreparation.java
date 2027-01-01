@@ -155,7 +155,7 @@ final class SourceAuthorityPreparation {
                     ScopedSourceWriteFence.Scope.organization(context.organization()));
             for (var scope : scopes) {
                 var row = guards.find(session,eq("_id",scope.guardId())).first();
-                if (row != null && !prepared(scope).equals(row))
+                if (row != null && !isPrepared(scope, row))
                     throw new ScopedSourceWriteFence.NotReady();
             }
             for (var scope : scopes) {
@@ -167,6 +167,15 @@ final class SourceAuthorityPreparation {
             catch (RuntimeException ignored) { /* caller discards session */ }
             throw failure;
         }
+    }
+
+    private static boolean isPrepared(ScopedSourceWriteFence.Scope scope, Document row) {
+        if (prepared(scope).equals(row)) return true;
+        // Only account revocations can advance a PREPARED guard. Preparation remains
+        // insert-only and will not reset this history or grant authority.
+        return scope.guardId().startsWith("actor:") && row.get("authorityRevision") instanceof Long rev
+                && row.get("serialization") instanceof Long serial && rev >= 1 && serial == rev - 1
+                && prepared(scope).append("authorityRevision", rev).append("serialization", serial).equals(row);
     }
 
     private static Document prepared(ScopedSourceWriteFence.Scope scope) {

@@ -56,7 +56,7 @@ class HumanTaskResponseServiceTest {
     private final UserAccount account = new UserAccount();
     private final AuthProperties auth = new AuthProperties();
     private final UserAuthService users = new UserAuthService(accounts, mock(OrganizationRepository.class),
-            mock(OrganizationMembershipService.class), auth, mock(WorkflowSourceWriteGuard.class), sessions);
+            mock(OrganizationMembershipService.class), auth, mock(WorkflowSourceWriteGuard.class), sessions, java.util.Optional.empty());
     private final HumanTaskResponseService service = new HumanTaskResponseService(tasks, sessions, users, members);
     private final WorkflowExecution run = new WorkflowExecution();
     private final WorkflowTaskExecution task = new WorkflowTaskExecution();

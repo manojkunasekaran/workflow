@@ -115,8 +115,7 @@ public class AuthController {
 
     @PostMapping("/logout")
     public void logout(HttpServletRequest request, HttpServletResponse response) {
-        authSessionService.readSessionTokenFromCookie(request).ifPresent(authSessionService::revokeSession);
-        authSessionService.clearSessionCookie(response);
+        authSessionService.logout(request, response);
     }
 
     @PostMapping("/session/organization")
