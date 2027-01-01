@@ -86,6 +86,11 @@ final class MongoDurableGraphResolver {
         return resolveValidated(session, pin).map(ResolvedSnapshot::plan);
     }
 
+    /** Fresh exclusively owned mapped snapshot for exact deterministic effect composition. */
+    Optional<WorkflowVersion> resolveSnapshot(ClientSession session, Pin pin) {
+        return resolveValidated(session,pin).map(ResolvedSnapshot::snapshot);
+    }
+
     private record ResolvedSnapshot(WorkflowVersion snapshot, CompatiblePlan plan) {
         @Override public String toString() { return "ResolvedNativeSnapshot[redacted]"; }
     }

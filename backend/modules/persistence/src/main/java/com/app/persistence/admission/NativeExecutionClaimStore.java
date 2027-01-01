@@ -1,14 +1,23 @@
 package com.app.persistence.admission;
 
+import com.app.common.graph.DurableLinearGraphValidator;
 import com.app.common.graph.DurableLinearGraphValidator.Pin;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.util.DataTransformUtils;
+import com.app.crypto.payload.ClassifiedPayloadProtection;
 import com.app.common.model.dispatch.DispatchPublishPort.Envelope;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
+import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
 import org.bson.Document;
 import org.bson.types.ObjectId;
+import org.bson.types.Binary;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.time.Clock;
@@ -31,6 +40,9 @@ import static com.mongodb.client.model.Updates.*;
 final class NativeExecutionClaimStore {
     static final String SLOTS="execution_concurrency_slots";
     static final String MARKER="native-execution-claim-preparation-v1";
+    static final String RESULTS="native_execution_results";
+    static final String RESULT_INDEX="native_result_root_attempt_ordinal_unique";
+    static final String TERMINAL_MARKER="native-execution-terminal-preparation-v1";
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
     private final Clock clock;
@@ -91,6 +103,8 @@ final class NativeExecutionClaimStore {
                     || !Long.valueOf(0).equals(root.get("wakeGeneration")) || !Long.valueOf(0).equals(root.get("workerFence"))
                     || root.containsKey("workerOwner") || root.containsKey("workerLeaseUntil")
                     || root.containsKey("workerAttempt") || root.containsKey("nativeTaskIds")
+                    || root.containsKey("nativeSnapshotId") || root.containsKey("nativeSourceDigest")
+                    || root.containsKey("nativeAttemptState")
                     || root.containsKey("concurrencySlotHeld") || root.containsKey("concurrencySlotEpoch")
                     || root.get("targetTaskId")!=null || !(root.get("organizationId") instanceof String org) || !opaque(org)
                     || !(root.get("workflowId") instanceof String workflow) || !opaque(workflow)
@@ -133,8 +147,10 @@ final class NativeExecutionClaimStore {
                     || !(dispatch.get("publisherFence") instanceof Long fence) || fence<1
                     || dispatch.containsKey("publisherOwner") || dispatch.containsKey("leaseUntil")) return Optional.<Lease>empty();
             var pin=new Pin(org,workflow,version);
-            var plan=resolver.resolve(session,pin);
+            var snapshot=resolver.resolveSnapshot(session,pin).orElse(null);
+            var plan=DurableLinearGraphValidator.validate(pin,snapshot);
             if(plan.isEmpty())return Optional.<Lease>empty();
+            String sourceDigest=sourceDigest(pin,snapshot);
             var guards=db.getCollection(GUARDS);
             var guard=guards.find(session,eq("_id",org)).first();
             if(guard==null || !org.equals(guard.get("organizationId")) || !"ACTIVE".equals(guard.get("state"))
@@ -158,7 +174,8 @@ final class NativeExecutionClaimStore {
             var tasks=plan.orElseThrow().orderedTaskIds();
             require(roots.updateOne(session,and(eq("_id",executionId),eq("organizationId",org),eq("status","QUEUED"),eq("workerFence",0L),eq("wakeGeneration",0L)),combine(set("status","RUNNING"),set("workerOwner",owner),
                     set("workerLeaseUntil",expiry),set("workerFence",1L),set("workerAttempt",1L),
-                    set("nativeTaskIds",tasks),set("concurrencySlotHeld",true),set("concurrencySlotEpoch",epoch),
+                    set("nativeTaskIds",tasks),set("nativeSnapshotId",snapshot.getId()),set("nativeSourceDigest",sourceDigest),
+                    set("nativeAttemptState","CLAIMED"),set("concurrencySlotHeld",true),set("concurrencySlotEpoch",epoch),
                     set("updatedAt",time))).getModifiedCount()==1L);
             String eventId=UUID.randomUUID().toString();
             db.getCollection(JOURNAL).insertOne(session,new Document("_id",eventId).append("eventId",eventId)
@@ -180,6 +197,277 @@ final class NativeExecutionClaimStore {
         if(result instanceof AdmissionTransactionRunner.Committed<Optional<Lease>> committed)
             return committed.value().filter(lease->lease.expiresAt().isAfter(clock.instant()));
         throw new Unavailable();
+    }
+
+    enum CompletionOutcome { COMPLETED, NOT_ELIGIBLE, RECONCILIATION_REQUIRED }
+
+    static Document terminalPreparationMarker() {
+        return new Document("_id",TERMINAL_MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",1)
+                .append("results",RESULTS).append("resultIdentityIndex",RESULT_INDEX);
+    }
+
+    private String sourceDigest(Pin pin,WorkflowVersion snapshot) {
+        var parts=new ArrayList<String>();
+        parts.add("native-immutable-literal-graph-v1");
+        parts.add(pin.organizationId()); parts.add(pin.definitionId()); parts.add(Integer.toString(pin.version()));
+        parts.add(snapshot.getId());
+        for(var task:snapshot.getTasks()) {
+            var parameters=(DataTransformTaskParameters)task.getParameters();
+            parts.add(task.getTaskId()); parts.add(task.getNextTaskId()==null?"":task.getNextTaskId());
+            parts.add("DATA_TRANSFORM"); parts.add("CALCULATE_HASH"); parts.add("SHA-256");
+            parts.add((String)parameters.getInputData());
+        }
+        // A domain-separated keyed digest binds the exact native source without persisting its literal.
+        return hmac.digest(parts.toArray(String[]::new));
+    }
+
+    private record Prepared(WorkflowVersion snapshot,String digest,String admittedActor,long slotEpoch,long policyRevision) {
+        @Override public String toString(){return "NativePrepared[redacted]";}
+    }
+
+    /**
+     * Executes only the closed native deterministic subset. A durable prepare fence is
+     * required before any computation; no external connector/tool side effects or ACK.
+     * Actual classified seals occur OUTSIDE the replayable database callback.
+     * Any ambiguous preparation, key error or commit outcome leaves the held slot
+     * for reconciliation. No retry, re-execution or successful duplicate response.
+     */
+    CompletionOutcome complete(Lease lease,ClassifiedPayloadProtection protection,Duration resultRetention) {
+        Objects.requireNonNull(lease); Objects.requireNonNull(protection);
+        if(resultRetention==null || resultRetention.compareTo(Duration.ofSeconds(1))<0
+                || resultRetention.compareTo(Duration.ofHours(24))>0)throw new IllegalArgumentException("Invalid result retention");
+        final String invocation=UUID.randomUUID().toString();
+        try {
+            requireIndexes();
+            requireResultCollection();
+            var prepared=runner.run((session,now)->{
+                var exact=readAttempt(session,lease,now,"CLAIMED",null);
+                if(exact.isEmpty())return Optional.<Prepared>empty();
+                var state=exact.orElseThrow();
+                if(db.getCollection(RESULTS).find(session,eq("rootExecutionId",lease.executionId()))
+                        .hintString(RESULT_INDEX).limit(1).first()!=null)return Optional.<Prepared>empty();
+                Date written=Date.from(clock.instant());
+                if(!lease.expiresAt().isAfter(written.toInstant()))return Optional.<Prepared>empty();
+                sourceFence.fenceExecutionClaim(session,new ObjectId(state.admittedActor()),lease.organizationId());
+                require(db.getCollection(ROOTS).updateOne(session,active(lease,"CLAIMED",null,written),
+                        combine(set("nativeAttemptState","EFFECT_PREPARED"),set("nativeInvocation",invocation),
+                                set("nativePreparedAt",written),set("updatedAt",written))).getModifiedCount()==1L);
+                terminalAudit(session,lease,"NATIVE_EFFECT_PREPARED","native-effect-prepared-event-v1",state.policyRevision(),
+                        written,0);
+                return Optional.of(state);
+            });
+            if(!(prepared instanceof AdmissionTransactionRunner.Committed<Optional<Prepared>> committed))
+                return CompletionOutcome.RECONCILIATION_REQUIRED;
+            if(committed.value().isEmpty())return CompletionOutcome.NOT_ELIGIBLE;
+            var state=committed.value().orElseThrow();
+            if(!lease.expiresAt().isAfter(clock.instant()))return CompletionOutcome.RECONCILIATION_REQUIRED;
+            var results=new ArrayList<Document>();
+            Instant sealedAt=clock.instant();
+            Date expiry=Date.from(sealedAt.plus(resultRetention));
+            for(int ordinal=0;ordinal<state.snapshot().getTasks().size();ordinal++) {
+                if(!lease.expiresAt().isAfter(clock.instant()))return CompletionOutcome.RECONCILIATION_REQUIRED;
+                var task=state.snapshot().getTasks().get(ordinal);
+                var parameters=(DataTransformTaskParameters)task.getParameters();
+                Object nativeResult=DataTransformUtils.calculateStringHash(parameters.getInputData(),"SHA-256");
+                if(!(nativeResult instanceof String digest) || !digest.matches("[0-9a-f]{64}"))
+                    return CompletionOutcome.RECONCILIATION_REQUIRED;
+                byte[] bytes=digest.getBytes(StandardCharsets.US_ASCII);
+                try {
+                    String resultId=resultIdentity(lease,ordinal,task.getTaskId(),state.digest());
+                    var envelope=protection.seal(resultContext(lease,resultId),bytes);
+                    require(envelope.formatVersion()==1 && envelope.ciphertext().length==80);
+                    results.add(new Document("_id",resultId).append("schemaVersion",1).append("organizationId",lease.organizationId())
+                            .append("rootExecutionId",lease.executionId()).append("workflowDefinitionId",lease.pin().definitionId())
+                            .append("workflowVersion",lease.pin().version()).append("snapshotId",state.snapshot().getId())
+                            .append("wakeGeneration",0L).append("workerFence",lease.fence()).append("workerAttempt",lease.attempt())
+                            .append("ordinal",(long)ordinal).append("taskRef",task.getTaskId())
+                            .append("effectClassification","DETERMINISTIC_LOCAL_SHA256").append("classification","CLASSIFIED_WORKFLOW_DATA")
+                            .append("purpose","WORKFLOW_RECOVERY").append("formatVersion",envelope.formatVersion())
+                            .append("keyVersion",envelope.keyVersion()).append("wrappedDataKey",new Binary(envelope.wrappedDataKey()))
+                            .append("nonce",new Binary(envelope.nonce())).append("ciphertext",new Binary(envelope.ciphertext()))
+                            .append("expiresAt",expiry));
+                } finally { Arrays.fill(bytes,(byte)0); }
+            }
+            var terminal=runner.run((session,now)->{
+                var exact=readAttempt(session,lease,now,"EFFECT_PREPARED",invocation);
+                if(exact.isEmpty())return false;
+                var latest=exact.orElseThrow();
+                if(!state.digest().equals(latest.digest()) || state.slotEpoch()!=latest.slotEpoch()
+                        || !state.admittedActor().equals(latest.admittedActor())
+                        || results.size()!=lease.taskIds().size())return false;
+                Date written=Date.from(clock.instant());
+                if(!lease.expiresAt().isAfter(written.toInstant()) || !expiry.after(written))return false;
+                var resultRows=db.getCollection(RESULTS);
+                if(resultRows.find(session,eq("rootExecutionId",lease.executionId())).hintString(RESULT_INDEX).limit(1).first()!=null)return false;
+                // Exact expected ordinal identities only, and no previous result for this attempt.
+                for(var row:results) if(resultRows.find(session,eq("_id",row.get("_id"))).first()!=null)return false;
+                sourceFence.fenceExecutionClaim(session,new ObjectId(latest.admittedActor()),lease.organizationId());
+                var slots=db.getCollection(SLOTS);
+                var slot=slots.find(session,eq("_id",lease.executionId())).first();
+                var guards=db.getCollection(GUARDS);
+                var guard=guards.find(session,eq("_id",lease.organizationId())).first();
+                require(slot!=null && guard!=null);
+                require(guards.updateOne(session,and(eq("_id",lease.organizationId()),eq("revision",latest.policyRevision()),
+                        eq("concurrencyEpoch",latest.slotEpoch()),eq("concurrencyInUse",guard.getLong("concurrencyInUse"))),
+                        inc("concurrencyInUse",-1L)).getModifiedCount()==1L);
+                require(slots.updateOne(session,and(eq("_id",lease.executionId()),eq("status","HELD"),
+                        eq("workerFence",lease.fence()),eq("workerAttempt",lease.attempt()),eq("inventoryEpoch",latest.slotEpoch())),
+                        combine(set("status","RELEASED"),set("releasedAt",written),
+                                set("releasePolicyRevision",latest.policyRevision()),set("releaseEvidenceKind","NATIVE_CLASSIFIED_TERMINAL_V1")))
+                        .getModifiedCount()==1L);
+                // The ciphertext and terminal state belong to the same all-or-nothing transaction.
+                for(var row:results)resultRows.insertOne(session,new Document(row).append("completedAt",written));
+                require(db.getCollection(ROOTS).updateOne(session,active(lease,"EFFECT_PREPARED",invocation,written),
+                        combine(set("status","COMPLETED"),set("nativeAttemptState","COMPLETED"),set("nativeResultCount",results.size()),
+                                set("concurrencySlotHeld",false),set("endTime",written),set("updatedAt",written),
+                                unset("workerOwner"),unset("workerLeaseUntil"))).getModifiedCount()==1L);
+                terminalAudit(session,lease,"NATIVE_EXECUTION_COMPLETED","native-execution-completed-event-v1",latest.policyRevision(),
+                        written,results.size());
+                return true;
+            });
+            return terminal instanceof AdmissionTransactionRunner.Committed<Boolean> finished && Boolean.TRUE.equals(finished.value())
+                    ? CompletionOutcome.COMPLETED : CompletionOutcome.RECONCILIATION_REQUIRED;
+        } catch(RuntimeException failure) {
+            // No raw source, result, provider failure or transaction exception is emitted.
+            return CompletionOutcome.RECONCILIATION_REQUIRED;
+        }
+    }
+
+    private Optional<Prepared> readAttempt(ClientSession session,Lease lease,Instant now,String attemptState,String invocation) {
+        if(lease.pin()==null || !lease.organizationId().equals(lease.pin().organizationId())
+                || !uuid(lease.executionId()) || !opaque(lease.owner()) || lease.fence()!=1L || lease.attempt()!=1L
+                || lease.expiresAt()==null || !lease.expiresAt().isAfter(now))return Optional.empty();
+        var markers=db.getCollection(SCHEMA);
+        if(!preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
+                || !terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
+                || !AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
+                || !DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first()))
+            throw new Unavailable();
+        var root=db.getCollection(ROOTS).find(session,active(lease,attemptState,invocation,Date.from(now))).first();
+        if(root==null || !"RUNNING".equals(root.get("status")) || !lease.organizationId().equals(root.get("organizationId"))
+                || !Long.valueOf(lease.fence()).equals(root.get("workerFence")) || !Long.valueOf(lease.attempt()).equals(root.get("workerAttempt"))
+                || !lease.owner().equals(root.get("workerOwner")) || !Date.from(lease.expiresAt()).equals(root.get("workerLeaseUntil"))
+                || !Long.valueOf(0).equals(root.get("wakeGeneration")) || !attemptState.equals(root.get("nativeAttemptState"))
+                || !Objects.equals(invocation,root.get("nativeInvocation"))
+                || !Boolean.TRUE.equals(root.get("concurrencySlotHeld"))
+                || !(root.get("concurrencySlotEpoch") instanceof Long epoch) || epoch<1
+                || !lease.pin().definitionId().equals(root.get("workflowDefinitionId"))
+                || !lease.pin().definitionId().equals(root.get("workflowId"))
+                || !Integer.valueOf(lease.pin().version()).equals(root.get("workflowVersion"))
+                || !lease.taskIds().equals(root.get("nativeTaskIds")) || root.containsKey("nativeResultCount")
+                || root.get("endTime")!=null || !(root.get("createdBy") instanceof String actor) || !actor.matches("[0-9a-f]{24}")
+                || !(root.get("admissionId") instanceof String admission) || !admission.matches("[0-9a-f]{64}"))
+            return Optional.empty();
+        var ledger=db.getCollection(ADMISSIONS).find(session,eq("_id",admission)).first();
+        if(ledger==null || !lease.organizationId().equals(ledger.get("organizationId"))
+                || !lease.executionId().equals(ledger.get("rootExecutionId")) || !actor.equals(ledger.get("actorRef"))
+                || !lease.pin().definitionId().equals(ledger.get("workflowDefinitionId"))
+                || !Integer.valueOf(lease.pin().version()).equals(ledger.get("workflowVersion"))
+                || !"MANUAL_V1".equals(ledger.get("originNamespace")) || !"PRODUCTION".equals(ledger.get("pool"))
+                || !"CHARGED".equals(ledger.get("quotaState")) || !(ledger.get("policyRevision") instanceof Long admittedRevision)
+                || admittedRevision<1) return Optional.empty();
+        if(!hasAuditEvidence(session,lease,"WORKER_CLAIM",hmac.digest("native-worker-claim-event-v1",
+                lease.organizationId(),lease.executionId(),"0","1")))return Optional.empty();
+        if("EFFECT_PREPARED".equals(attemptState) && !hasAuditEvidence(session,lease,"NATIVE_EFFECT_PREPARED",
+                hmac.digest("native-effect-prepared-event-v1",lease.organizationId(),lease.executionId(),"0","1","1")))
+            return Optional.empty();
+        var slot=db.getCollection(SLOTS).find(session,eq("_id",lease.executionId())).first();
+        if(slot==null || !lease.organizationId().equals(slot.get("organizationId"))
+                || !lease.executionId().equals(slot.get("rootExecutionId")) || !Long.valueOf(0).equals(slot.get("wakeGeneration"))
+                || !Long.valueOf(lease.fence()).equals(slot.get("workerFence")) || !Long.valueOf(lease.attempt()).equals(slot.get("workerAttempt"))
+                || !"HELD".equals(slot.get("status")) || !Long.valueOf(epoch).equals(slot.get("inventoryEpoch"))
+                || !(slot.get("policyRevision") instanceof Long slotRevision) || slotRevision<admittedRevision
+                || slot.containsKey("releasedAt")) return Optional.empty();
+        var guard=db.getCollection(GUARDS).find(session,eq("_id",lease.organizationId())).first();
+        if(guard==null || !lease.organizationId().equals(guard.get("organizationId")) || !"ACTIVE".equals(guard.get("state"))
+                || !"READY".equals(guard.get("concurrencyState")) || !Integer.valueOf(1).equals(guard.get("quotaAccountingProtocol"))
+                || !Boolean.TRUE.equals(guard.get("continuityReady")) || guard.containsKey("stagedTransition") || guard.containsKey("pendingEntitlement")
+                || !Long.valueOf(epoch).equals(guard.get("concurrencyEpoch"))
+                || !(guard.get("revision") instanceof Long revision) || revision<slotRevision || revision==Long.MAX_VALUE
+                || !(guard.get("concurrencyInUse") instanceof Long inUse) || inUse<1
+                || !(guard.get("concurrencyCap") instanceof Long cap) || cap<inUse) return Optional.empty();
+        var snapshot=resolver.resolveSnapshot(session,lease.pin()).orElse(null);
+        var plan=DurableLinearGraphValidator.validate(lease.pin(),snapshot);
+        if(plan.isEmpty() || !lease.taskIds().equals(plan.orElseThrow().orderedTaskIds())
+                || !snapshot.getId().equals(root.get("nativeSnapshotId")))return Optional.empty();
+        String digest=sourceDigest(lease.pin(),snapshot);
+        if(!digest.equals(root.get("nativeSourceDigest")))return Optional.empty();
+        return Optional.of(new Prepared(snapshot,digest,actor,epoch,revision));
+    }
+
+    private boolean hasAuditEvidence(ClientSession session,Lease lease,String action,String eventKey) {
+        var rows=db.getCollection(JOURNAL).find(session,and(eq("partitionType","VERIFIED_ORG"),
+                eq("partitionScopeId",lease.organizationId()),eq("operationEventKey",eventKey)))
+                .hintString(EVENT_INDEX).limit(2).maxTime(5,TimeUnit.SECONDS).into(new ArrayList<>());
+        if(rows.size()!=1)return false;
+        var event=rows.getFirst();
+        if(!eventKey.equals(event.get("operationEventKey")) || !"VERIFIED_ORG".equals(event.get("partitionType"))
+                || !lease.organizationId().equals(event.get("organizationId")) || !lease.organizationId().equals(event.get("partitionScopeId"))
+                || !lease.executionId().equals(event.get("rootRunId")) || !lease.pin().definitionId().equals(event.get("workflowId"))
+                || !Integer.valueOf(lease.pin().version()).equals(event.get("workflowVersion")) || !action.equals(event.get("action"))
+                || !"ACCEPTED".equals(event.get("outcome")) || !lease.owner().equals(event.get("actorRef"))
+                || !Long.valueOf(0).equals(event.get("wakeGeneration")) || !Long.valueOf(1).equals(event.get("workerFence"))
+                || !Long.valueOf(1).equals(event.get("workerAttempt")) || !(event.get("eventId") instanceof String eventId)
+                || !uuid(eventId) || !eventId.equals(event.get("_id")))return false;
+        var delivery=db.getCollection(DELIVERY).find(session,eq("_id",eventId)).first();
+        return delivery!=null && eventId.equals(delivery.get("eventId")) && "CANONICAL_PROJECTION".equals(delivery.get("sinkId"))
+                && "VERIFIED_ORG".equals(delivery.get("partitionType")) && lease.organizationId().equals(delivery.get("partitionScopeId"));
+    }
+
+    private static org.bson.conversions.Bson active(Lease lease,String state,String invocation,Date now) {
+        return and(eq("_id",lease.executionId()),eq("organizationId",lease.organizationId()),eq("status","RUNNING"),
+                eq("wakeGeneration",0L),eq("workerFence",lease.fence()),eq("workerAttempt",lease.attempt()),
+                eq("workerOwner",lease.owner()),eq("workerLeaseUntil",Date.from(lease.expiresAt())),gt("workerLeaseUntil",now),
+                eq("nativeAttemptState",state),invocation==null?exists("nativeInvocation",false):eq("nativeInvocation",invocation));
+    }
+
+    private String resultIdentity(Lease lease,int ordinal,String task,String source) {
+        return hmac.digest("native-result-ordinal-v1",lease.organizationId(),lease.executionId(),lease.pin().definitionId(),
+                Integer.toString(lease.pin().version()),source,"0",Long.toString(lease.fence()),
+                Long.toString(lease.attempt()),Integer.toString(ordinal),task);
+    }
+
+    static ClassifiedPayloadProtection.Context resultContext(Lease lease,String resultId) {
+        return new ClassifiedPayloadProtection.Context(lease.organizationId(),ClassifiedPayloadProtection.ResourceKind.TASK_ATTEMPT,
+                resultId,lease.pin().version(),"native-sha256-result-v1",
+                ClassifiedPayloadProtection.Classification.CLASSIFIED_WORKFLOW_DATA,ClassifiedPayloadProtection.Purpose.WORKFLOW_RECOVERY);
+    }
+
+    private void terminalAudit(ClientSession session,Lease lease,String action,String domain,long revision,Date written,int resultCount) {
+        String eventId=UUID.randomUUID().toString();
+        db.getCollection(JOURNAL).insertOne(session,new Document("_id",eventId).append("eventId",eventId)
+                .append("schemaVersion",1).append("partitionType","VERIFIED_ORG").append("partitionScopeId",lease.organizationId())
+                .append("organizationId",lease.organizationId()).append("operationEventKey",hmac.digest(domain,lease.organizationId(),
+                        lease.executionId(),"0",Long.toString(lease.fence()),Long.toString(lease.attempt())))
+                .append("operationId",lease.executionId()).append("correlationId",lease.executionId()).append("domain","EXECUTION")
+                .append("action",action).append("source","ENGINE").append("producer","native-worker").append("actorKind","SERVICE")
+                .append("actorRef",lease.owner()).append("resourceType","WORKFLOW_EXECUTION").append("resourceId",lease.executionId())
+                .append("rootRunId",lease.executionId()).append("workflowId",lease.pin().definitionId()).append("workflowVersion",lease.pin().version())
+                .append("wakeGeneration",0L).append("workerFence",lease.fence()).append("workerAttempt",lease.attempt())
+                .append("outcome","ACCEPTED").append("effectClassification","DETERMINISTIC_LOCAL_SHA256").append("resultCount",resultCount)
+                .append("policyVersion",revision).append("occurredAt",written).append("recordedAt",written));
+        db.getCollection(DELIVERY).insertOne(session,new Document("_id",eventId).append("schemaVersion",1)
+                .append("partitionType","VERIFIED_ORG").append("partitionScopeId",lease.organizationId()).append("eventId",eventId)
+                .append("sinkId","CANONICAL_PROJECTION").append("status","PENDING").append("dueAt",written)
+                .append("attempts",0L).append("publisherFence",0L));
+    }
+
+    private void requireResultCollection() {
+        // No implicit collection/index provisioning on execution.
+        int count=0,seen=0;
+        requireUniqueIndex(RESULTS,RESULT_INDEX,new Document("rootExecutionId",1).append("wakeGeneration",1)
+                .append("workerFence",1).append("workerAttempt",1).append("ordinal",1));
+        try(var cursor=db.getCollection(RESULTS).listIndexes().maxTime(5,TimeUnit.SECONDS).iterator()) {
+            while(cursor.hasNext()) {
+                var row=cursor.next();
+                require(++seen<=64);
+                if("_id_".equals(row.get("name")) && new Document("_id",1).equals(row.get("key"))
+                        && !row.containsKey("partialFilterExpression") && !row.containsKey("expireAfterSeconds")
+                        && (!row.containsKey("collation") || (row.get("collation") instanceof Document collation
+                        && "simple".equals(collation.get("locale")))))count++;
+            }
+        }
+        require(count==1);
     }
 
     private void requireIndexes() {

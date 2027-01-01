@@ -1,6 +1,8 @@
 package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
+import com.app.crypto.payload.ClassifiedPayloadProtection;
+import org.bson.types.Binary;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowStatus;
@@ -226,7 +228,7 @@ class DispatchPublisherMongoRabbitIT {
                 for(String collection:List.of(CollectionNames.AUTH_SESSIONS,CollectionNames.USER_ACCOUNTS,
                         CollectionNames.ORGANIZATIONS,CollectionNames.ORGANIZATION_MEMBERSHIPS,
                         CollectionNames.WORKFLOW_DEFINITIONS,CollectionNames.WORKFLOW_VERSIONS,
-                        GUARDS,USAGE,ADMISSIONS,ROOTS,ScopedSourceWriteFence.COLLECTION,JOURNAL,DELIVERY,DISPATCH,SCHEMA,NativeExecutionClaimStore.SLOTS))
+                        GUARDS,USAGE,ADMISSIONS,ROOTS,ScopedSourceWriteFence.COLLECTION,JOURNAL,DELIVERY,DISPATCH,SCHEMA,NativeExecutionClaimStore.SLOTS,NativeExecutionClaimStore.RESULTS))
                     db.createCollection(collection);
                 var memberships=db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS);
                 memberships.createIndex(new Document("userId",1).append("organizationId",1),
@@ -297,6 +299,10 @@ class DispatchPublisherMongoRabbitIT {
                 assertEquals(ManualRootAdmission.Decision.ACCEPTED,fresh.decision());
                 db.getCollection(SCHEMA).insertOne(DispatchOutboxStore.preparationMarker());
                 db.getCollection(SCHEMA).insertOne(NativeExecutionClaimStore.preparationMarker());
+                db.getCollection(SCHEMA).insertOne(NativeExecutionClaimStore.terminalPreparationMarker());
+                db.getCollection(NativeExecutionClaimStore.RESULTS).createIndex(new Document("rootExecutionId",1).append("wakeGeneration",1)
+                        .append("workerFence",1).append("workerAttempt",1).append("ordinal",1),
+                        new IndexOptions().name(NativeExecutionClaimStore.RESULT_INDEX).unique(true));
                 var clock=new MutableClock(now);
                 var dispatchStore=new DispatchOutboxStore(db,clock,Duration.ofSeconds(30),3);
                 var claims=new NativeExecutionClaimStore(client,name,clock,
@@ -356,23 +362,97 @@ class DispatchPublisherMongoRabbitIT {
                     assertMessage(next,fresh.executionId());
                     var second=new com.fasterxml.jackson.databind.ObjectMapper().readValue(next.getBody(),DispatchPublishPort.Envelope.class);
                     assertTrue(claims.claim(second,"capacity-denied").isEmpty());
+                    var keys=new TerminalFixtureKeys();
+                    var protection=new ClassifiedPayloadProtection(keys,(action,context)->org.equals(context.tenantId()),128);
+                    var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
+                            lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1));
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                            claims.complete(wrongLease,protection,Duration.ofHours(1)));
+                    // Same-version mutation that still passes graph validation must not change the claimed source.
+                    versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                            claims.complete(lease,protection,Duration.ofHours(1)));
+                    versions.replaceOne(eq("_id",v1.get("_id")),v1);
+                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.COMPLETED,
+                            claims.complete(lease,protection,Duration.ofHours(1)));
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                            claims.complete(lease,protection,Duration.ofHours(1)));
+                    assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                    var results=db.getCollection(NativeExecutionClaimStore.RESULTS).find().sort(new Document("ordinal",1))
+                            .into(new java.util.ArrayList<>());
+                    assertEquals(2,results.size());
+                    String expected=(String)com.app.common.util.DataTransformUtils.calculateStringHash("synthetic-literal","SHA-256");
+                    for(int ordinal=0;ordinal<results.size();ordinal++) {
+                        var row=results.get(ordinal);
+                        assertEquals((long)ordinal,row.getLong("ordinal"));
+                        assertEquals(lease.taskIds().get(ordinal),row.getString("taskRef"));
+                        assertEquals("DETERMINISTIC_LOCAL_SHA256",row.getString("effectClassification"));
+                        assertFalse(row.toJson().contains(expected));
+                        var encrypted=new ClassifiedPayloadProtection.Envelope(row.getInteger("formatVersion"),row.getString("keyVersion"),
+                                row.get("wrappedDataKey",Binary.class).getData(),row.get("nonce",Binary.class).getData(),
+                                row.get("ciphertext",Binary.class).getData());
+                        byte[] opened=protection.open(NativeExecutionClaimStore.resultContext(lease,row.getString("_id")),encrypted);
+                        try {assertEquals(expected,new String(opened,java.nio.charset.StandardCharsets.US_ASCII));}
+                        finally {java.util.Arrays.fill(opened,(byte)0);}
+                    }
+                    var nextLease=claims.claim(second,"worker-two").orElseThrow();
+                    // Actual policy-denied seal after durable prepare: freeze, no result, no release, no retry.
+                    var denied=new ClassifiedPayloadProtection(keys);
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.RECONCILIATION_REQUIRED,
+                            claims.complete(nextLease,denied,Duration.ofHours(1)));
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                            claims.complete(nextLease,protection,Duration.ofHours(1)));
                     clock.advance(Duration.ofMinutes(2));
                     assertTrue(claims.claim(actual,"expired-no-recovery").isEmpty());
                     assertTrue(claims.claim(second,"held-slot-no-recovery").isEmpty());
-                    // Fixture does not ACK a claim as terminal work; broker requeues on close.
+                    assertNotEquals(NativeExecutionClaimStore.CompletionOutcome.COMPLETED,
+                            claims.complete(nextLease,protection,Duration.ofHours(1)));
+                    // Fixture deliberately never ACKs; this isn't the production consumer boundary.
                 }
-                assertEquals("RUNNING",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
-                assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
-                assertEquals(1L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
+                assertEquals("RUNNING",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                assertEquals("EFFECT_PREPARED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("nativeAttemptState"));
+                assertEquals(2L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                assertEquals("RELEASED",db.getCollection(NativeExecutionClaimStore.SLOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
+                assertEquals("HELD",db.getCollection(NativeExecutionClaimStore.SLOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
                 assertEquals(1L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
-                assertEquals(3L,db.getCollection(JOURNAL).countDocuments());
-                assertEquals(3L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(7L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(7L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(2L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
                 assertEquals(2L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE).find(eq("_id",daily.get("_id"))).first()));
-                System.out.println("PASS: actual manual root, Rabbit delivery, historical deterministic graph, fenced claim, single slot, no effect or ACK");
+                System.out.println("PASS: actual manual root, Rabbit delivery, historical deterministic graph, fenced claim, encrypted native results and terminal slot release, denied seal freezes; no ACK");
             } finally { db.drop(); }
         }
     }
 
+    /** Ephemeral authenticated wrapping for synthetic integration data only. Not a managed deployment provider. */
+    private static final class TerminalFixtureKeys implements ClassifiedPayloadProtection.ManagedKeyProvider {
+        private final java.security.SecureRandom random=new java.security.SecureRandom();
+        private final byte[] kek=new byte[32];
+        TerminalFixtureKeys(){ random.nextBytes(kek); }
+        @Override public String currentKeyVersion(ClassifiedPayloadProtection.Context context){return "fixture-key-v1";}
+        @Override public byte[] wrapDataKey(ClassifiedPayloadProtection.Context context,String version,byte[] dataKey,byte[] aad)
+                throws java.security.GeneralSecurityException {
+            byte[] nonce=new byte[12]; random.nextBytes(nonce);
+            byte[] encrypted=cipher(javax.crypto.Cipher.ENCRYPT_MODE,version,nonce,aad).doFinal(dataKey);
+            byte[] output=java.util.Arrays.copyOf(nonce,nonce.length+encrypted.length);
+            System.arraycopy(encrypted,0,output,nonce.length,encrypted.length);
+            return output;
+        }
+        @Override public byte[] unwrapDataKey(ClassifiedPayloadProtection.Context context,String version,byte[] wrapped,byte[] aad)
+                throws java.security.GeneralSecurityException {
+            return cipher(javax.crypto.Cipher.DECRYPT_MODE,version,java.util.Arrays.copyOf(wrapped,12),aad)
+                    .doFinal(java.util.Arrays.copyOfRange(wrapped,12,wrapped.length));
+        }
+        private javax.crypto.Cipher cipher(int mode,String version,byte[] nonce,byte[] aad)
+                throws java.security.GeneralSecurityException {
+            if(!"fixture-key-v1".equals(version))throw new java.security.GeneralSecurityException("Fixture key unavailable");
+            var cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(mode,new javax.crypto.spec.SecretKeySpec(kek,"AES"),new javax.crypto.spec.GCMParameterSpec(128,nonce));
+            cipher.updateAAD(aad); return cipher;
+        }
+    }
     private static WorkflowVersion nativeSnapshot(String org,String id,int version) {
         var draft=new WorkflowDefinition();
         draft.setId(id); draft.setOrganizationId(org); draft.setName("Synthetic");
