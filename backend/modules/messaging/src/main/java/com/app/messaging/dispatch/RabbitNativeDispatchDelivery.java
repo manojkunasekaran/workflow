@@ -51,6 +51,8 @@ public final class RabbitNativeDispatchDelivery {
                 || props==null || !"application/json".equals(props.getContentType()) || !Integer.valueOf(2).equals(props.getDeliveryMode())
                 || props.getCorrelationId()==null || !props.getCorrelationId().matches(UUID)
                 || props.getContentEncoding()!=null || props.getExpiration()!=null
+                || props.getReplyTo()!=null || props.getTimestamp()!=null || props.getType()!=null
+                || props.getUserId()!=null || props.getAppId()!=null || props.getClusterId()!=null || props.getPriority()!=null
                 || (props.getHeaders()!=null && !props.getHeaders().isEmpty())
                 || body==null || body.length<1 || body.length>256)return Outcome.STOP_ACK_UNCONFIRMED;
         var match=BODY.matcher(new String(body,StandardCharsets.US_ASCII));

@@ -57,6 +57,11 @@ final class NativeExecutionClaimStore {
 
     NativeExecutionClaimStore(MongoClient client,String database,Clock clock,
                               AdmissionTransactionRunner.Limits limits,Duration leaseLength,byte[] stableKey) {
+        this(new AdmissionHmac(stableKey),client,database,clock,limits,leaseLength);
+    }
+
+    NativeExecutionClaimStore(AdmissionHmac sharedHmac,MongoClient client,String database,Clock clock,
+                              AdmissionTransactionRunner.Limits limits,Duration leaseLength) {
         db=Objects.requireNonNull(client).getDatabase(database).withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         this.clock=Objects.requireNonNull(clock);
@@ -64,7 +69,7 @@ final class NativeExecutionClaimStore {
         if(leaseLength.compareTo(Duration.ofSeconds(2))<0 || leaseLength.compareTo(Duration.ofMinutes(5))>0)
             throw new IllegalArgumentException("Invalid worker lease");
         runner=new AdmissionTransactionRunner(client,clock,limits);
-        hmac=new AdmissionHmac(stableKey);
+        hmac=Objects.requireNonNull(sharedHmac);
         sourceFence=new ScopedSourceWriteFence(client,database);
         resolver=MongoDurableGraphResolver.openVerified(client,database,new MongoTemplate(client,database).getConverter(),
                 Duration.ofSeconds(5)).orElseThrow(Unavailable::new);
@@ -572,7 +577,8 @@ final class NativeExecutionClaimStore {
      */
     private boolean nativeMarkersReady(ClientSession session) {
         var markers=db.getCollection(SCHEMA);
-        return preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
+        return ManagedAdmissionHmacPreparation.matchesRequired(session,db,hmac)
+                && preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
                 && terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
                 && markers.find(session,eq("_id",LEGACY_CLAIM_MARKER)).first()==null
                 && markers.find(session,eq("_id",LEGACY_TERMINAL_MARKER)).first()==null

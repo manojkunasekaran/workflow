@@ -126,7 +126,7 @@ public final class MountedPayloadKeyRing implements ClassifiedPayloadProtection.
         }
     }
 
-    private static byte[] readPrivateKey(Path file) throws IOException, GeneralSecurityException {
+    static byte[] readPrivateKey(Path file) throws IOException, GeneralSecurityException {
         if (file == null || !file.isAbsolute() || !file.equals(file.normalize())
                 || !file.equals(file.toRealPath())) throw unavailable();
         var before = Files.readAttributes(file, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
@@ -170,6 +170,23 @@ public final class MountedPayloadKeyRing implements ClassifiedPayloadProtection.
                 || permissions.equals(PosixFilePermissions.fromString("r--r-----"))
                 || permissions.equals(PosixFilePermissions.fromString("rw-------"))
                 || permissions.equals(PosixFilePermissions.fromString("rw-r-----")));
+    }
+
+    /**
+     * Ensure admission HMAC and all managed payload KEKs are distinct,
+     * including retired versions. This check never exports key material.
+     */
+    public boolean sharesMaterialWith(MountedAdmissionHmacKey admissionKey) {
+        var read = lifecycle.readLock();
+        read.lock();
+        try {
+            if (closed || admissionKey == null || !admissionKey.isOpen())
+                throw new IllegalStateException("Managed native payload key unavailable");
+            return tenants.values().stream().flatMap(tenant -> tenant.versions().values().stream())
+                    .anyMatch(admissionKey::matchesMaterial);
+        } finally {
+            read.unlock();
+        }
     }
 
     /** Lifecycle readiness only; exact tenant/context key selection is still required. */

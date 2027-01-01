@@ -34,8 +34,16 @@ final class DispatchOutboxStore {
     private final Clock clock;
     private final Duration leaseLength;
     private final int maxAttempts;
+    private final AdmissionHmac managedHmac;
 
     DispatchOutboxStore(MongoDatabase database, Clock clock, Duration leaseLength, int maxAttempts) {
+        this(null,database,clock,leaseLength,maxAttempts);
+    }
+
+    DispatchOutboxStore(AdmissionHmac managedHmac, MongoDatabase database, Clock clock, Duration leaseLength, int maxAttempts) {
+        if(managedHmac!=null && !managedHmac.usesManagedProvider())
+            throw new IllegalArgumentException("Managed admission HMAC required");
+        this.managedHmac=managedHmac;
         var db = Objects.requireNonNull(database).withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         rows = db.getCollection(AcceptedRootPublication.DISPATCH);
@@ -137,7 +145,8 @@ final class DispatchOutboxStore {
     private void requirePreparation() {
         try {
             if (!AcceptedRootPublication.preparationMarker().equals(preparation.find(eq("_id",AcceptedRootPublication.MARKER)).first())
-                    || !preparationMarker().equals(preparation.find(eq("_id",MARKER)).first())) throw new Unavailable();
+                    || !preparationMarker().equals(preparation.find(eq("_id",MARKER)).first())
+                    || !ManagedAdmissionHmacPreparation.matchesRequired(preparation,managedHmac)) throw new Unavailable();
         } catch (MongoException failure) { throw new Unavailable(); }
     }
     private boolean update(Bson filter,Bson change) {

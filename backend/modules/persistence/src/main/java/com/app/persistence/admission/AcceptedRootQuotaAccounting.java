@@ -33,11 +33,15 @@ final class AcceptedRootQuotaAccounting {
     private final AdmissionHmac hmac;
 
     AcceptedRootQuotaAccounting(MongoClient client, String database, byte[] stableKey) {
+        this(new AdmissionHmac(stableKey),client,database);
+    }
+
+    AcceptedRootQuotaAccounting(AdmissionHmac sharedHmac, MongoClient client, String database) {
         db = Objects.requireNonNull(client).getDatabase(database)
                 .withReadPreference(ReadPreference.primary()).withReadConcern(ReadConcern.MAJORITY)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         fence = new ScopedSourceWriteFence(client, database);
-        hmac = new AdmissionHmac(stableKey);
+        hmac=Objects.requireNonNull(sharedHmac);
     }
 
     enum Decision { CHARGED, ALREADY_CHARGED }
@@ -76,6 +80,7 @@ final class AcceptedRootQuotaAccounting {
                 && admissionId != null && admissionId.matches("[0-9a-f]{64}")
                 && rootId != null && rootId.matches("[A-Za-z0-9_-]{1,128}") && pool != null && now != null);
 
+        require(ManagedAdmissionHmacPreparation.matchesRequired(session,db,hmac));
         ActiveQuotaGuard guard;
         try {
             guard = ActiveQuotaGuard.find(db.getCollection(GUARDS), session, org);

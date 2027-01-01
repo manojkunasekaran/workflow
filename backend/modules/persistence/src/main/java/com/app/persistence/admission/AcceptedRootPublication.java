@@ -39,12 +39,16 @@ final class AcceptedRootPublication {
     private final AdmissionHmac hmac;
 
     AcceptedRootPublication(MongoClient client, String database, byte[] stableKey) {
+        this(new AdmissionHmac(stableKey),client,database);
+    }
+
+    AcceptedRootPublication(AdmissionHmac sharedHmac, MongoClient client, String database) {
         db = Objects.requireNonNull(client).getDatabase(database)
                 .withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY)
                 .withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
-        accounting = new AcceptedRootQuotaAccounting(client,database,stableKey);
-        hmac = new AdmissionHmac(stableKey);
+        accounting = new AcceptedRootQuotaAccounting(sharedHmac,client,database);
+        hmac=Objects.requireNonNull(sharedHmac);
     }
 
     record Receipt(AcceptedRootQuotaAccounting.Decision decision, String eventId) {}
@@ -71,6 +75,7 @@ final class AcceptedRootPublication {
             require(verifiedActor!=null && opaque(org) && admissionId!=null && admissionId.matches("[0-9a-f]{64}")
                     && uuid(rootId) && pool==Pool.PRODUCTION && evaluatedAt!=null);
             requireMarker(session);
+            require(ManagedAdmissionHmacPreparation.matchesRequired(session,db,hmac));
             // Read-only DDL inspection cannot be part of a Mongo transaction.
             // Deployment must freeze DDL and bound runtime principals; this verifies
             // current definitions, not a concurrent administrative drop/rebuild.

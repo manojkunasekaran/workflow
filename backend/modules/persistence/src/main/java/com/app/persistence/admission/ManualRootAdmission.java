@@ -49,6 +49,11 @@ final class ManualRootAdmission {
 
     ManualRootAdmission(MongoClient client,String database,Clock clock,
                         AdmissionTransactionRunner.Limits limits,byte[] stableKey) {
+        this(new AdmissionHmac(stableKey),client,database,clock,limits);
+    }
+
+    ManualRootAdmission(AdmissionHmac sharedHmac,MongoClient client,String database,Clock clock,
+                        AdmissionTransactionRunner.Limits limits) {
         this.client=Objects.requireNonNull(client);
         this.database=Objects.requireNonNull(database);
         converter=new MongoTemplate(client,database).getConverter();
@@ -56,8 +61,8 @@ final class ManualRootAdmission {
                 .withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         authority=new SourceAuthorityPreparation(client,database);
         runner=new AdmissionTransactionRunner(client,clock,limits);
-        publication=new AcceptedRootPublication(client,database,stableKey);
-        hmac=new AdmissionHmac(stableKey);
+        publication=new AcceptedRootPublication(sharedHmac,client,database);
+        hmac=Objects.requireNonNull(sharedHmac);
     }
 
     /** Bound context is supplied only by the authenticated server; request key is digested, never stored raw. */
@@ -90,9 +95,12 @@ final class ManualRootAdmission {
         // No arbitrary resolver/alternate database, draft fallback or graph proof fixture.
         var resolver=MongoDurableGraphResolver.openVerified(client,database,converter,Duration.ofSeconds(5));
         if(resolver.isEmpty())return none(Decision.UNAVAILABLE);
-        String id=hmac.digest("manual-root-admission-v1",context.organization(),context.actor().toHexString(),command.idempotencyKey());
-        String fingerprint=hmac.digest("manual-root-fingerprint-v1",command.workflowId(),
-                command.requestedVersion()==null ? "CURRENT" : command.requestedVersion().toString());
+        final String id,fingerprint;
+        try {
+            id=hmac.digest("manual-root-admission-v1",context.organization(),context.actor().toHexString(),command.idempotencyKey());
+            fingerprint=hmac.digest("manual-root-fingerprint-v1",command.workflowId(),
+                    command.requestedVersion()==null ? "CURRENT" : command.requestedVersion().toString());
+        } catch(RuntimeException unavailable) { return none(Decision.UNAVAILABLE); }
         var result=runner.run((session,now)->execute(session,now,command,id,fingerprint,resolver.orElseThrow()));
         if(result instanceof AdmissionTransactionRunner.Committed<Outcome> committed) return committed.value();
         return none(result instanceof AdmissionTransactionRunner.Uncertain<?> ? Decision.RECONCILIATION_REQUIRED : Decision.UNAVAILABLE);
@@ -100,6 +108,7 @@ final class ManualRootAdmission {
 
     private Outcome execute(ClientSession session,Instant now,Command cmd,String id,String fingerprint,
                             MongoDurableGraphResolver resolver) {
+        if(!ManagedAdmissionHmacPreparation.matchesRequired(session,db,hmac))return none(Decision.UNAVAILABLE);
         var context=cmd.context();
         String org=context.organization(),actorRef=context.actor().toHexString();
         if(!authority.hasCurrentOrganizationMember(session,context,now)) return none(Decision.DENIED);

@@ -3,6 +3,7 @@ package com.app.persistence.admission;
 import com.app.common.constant.CollectionNames;
 import com.app.crypto.payload.ClassifiedPayloadProtection;
 import com.app.crypto.payload.MountedPayloadKeyRing;
+import com.app.crypto.payload.MountedAdmissionHmacKey;
 import org.bson.types.Binary;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowVersion;
@@ -24,6 +25,8 @@ import com.mongodb.ConnectionString;
 import com.app.common.model.dispatch.DispatchPublishPort;
 import com.app.messaging.dispatch.RabbitDispatchPublishPort;
 import com.app.messaging.dispatch.RabbitNativeDispatchDelivery;
+import com.app.messaging.dispatch.RabbitNativeDispatchPublisher;
+import com.app.messaging.dispatch.RabbitNativeDispatchPullWorker;
 import com.app.common.model.dispatch.NativeDispatchDeliveryPort;
 import com.rabbitmq.client.ConnectionFactory;
 import java.util.concurrent.atomic.AtomicLong;
@@ -216,7 +219,7 @@ class DispatchPublisherMongoRabbitIT {
                 +"/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
                 +"&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
                 +"&connectTimeoutMS=5000&socketTimeoutMS=10000");
-        try(var client=MongoClients.create(uri)) {
+        try(var client=MongoClients.create(uri); var managedAdmission=mountedAdmissionHmac("admission-key-v1")) {
             var hello=client.getDatabase("admin").runCommand(new Document("hello",1));
             assertEquals("wap-qa-rs",hello.getString("setName"));
             assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
@@ -226,15 +229,14 @@ class DispatchPublisherMongoRabbitIT {
             Instant now=Instant.parse("2026-12-31T12:00:00Z");
             ObjectId actor=new ObjectId(),memberId=new ObjectId(),orgId=new ObjectId(),workflow=new ObjectId();
             String org=orgId.toHexString(),wf=workflow.toHexString(),hash="a".repeat(64);
-            byte[] key=new byte[32];
-            var hmac=new AdmissionHmac(key);
+            var hmac=AdmissionHmac.managed(managedAdmission);
             var policy=new ExecutionQuotaPolicy(1,ZoneId.of("UTC"),new ExecutionQuotaPolicy.Limits(3,3),
                     new ExecutionQuotaPolicy.Limits(0,0));
             var windows=CalendarQuotaWindows.at(policy,now);
             var daily=UsageBucketIdentity.document(hmac,org,Pool.PRODUCTION,"UTC",UsageBucketIdentity.Metric.DAILY,windows.daily());
             var monthly=UsageBucketIdentity.document(hmac,org,Pool.PRODUCTION,"UTC",UsageBucketIdentity.Metric.MONTHLY,windows.monthly());
-            var store=new ManualRootAdmission(client,name,Clock.fixed(now,ZoneOffset.UTC),
-                    new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20)),key);
+            var store=new ManualRootAdmission(hmac,client,name,Clock.fixed(now,ZoneOffset.UTC),
+                    new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20)));
             var context=new SourceAuthorityPreparation.BoundContext(actor,org,hash);
             try {
                 for(String collection:List.of(CollectionNames.AUTH_SESSIONS,CollectionNames.USER_ACCOUNTS,
@@ -285,6 +287,12 @@ class DispatchPublisherMongoRabbitIT {
                     db.getCollection(USAGE).insertOne(new Document(bucket).append("count",0L));
 
                 var command=new ManualRootAdmission.Command(context,wf,null,"opaque-request-key");
+                // Managed identity must be operator-prepared, never silently initialized by admission.
+                assertEquals(ManualRootAdmission.Decision.UNAVAILABLE,store.admit(command).decision());
+                var hmacMarker=ManagedAdmissionHmacPreparation.expected(hmac);
+                db.getCollection(SCHEMA).insertOne(new Document(hmacMarker).append("keyBinding","0".repeat(64)));
+                assertEquals(ManualRootAdmission.Decision.UNAVAILABLE,store.admit(command).decision());
+                db.getCollection(SCHEMA).replaceOne(eq("_id",ManagedAdmissionHmacPreparation.MARKER),hmacMarker);
                 assertEquals(ManualRootAdmission.Decision.UNAVAILABLE,store.admit(command).decision()); // PREPARED is not READY
                 assertEquals(0L,db.getCollection(ROOTS).countDocuments());
                 assertEquals(0L,db.getCollection(ADMISSIONS).countDocuments());
@@ -322,18 +330,37 @@ class DispatchPublisherMongoRabbitIT {
                         .append("workerFence",1).append("workerAttempt",1).append("ordinal",1),
                         new IndexOptions().name(NativeExecutionClaimStore.RESULT_INDEX).unique(true));
                 var clock=new MutableClock(now);
-                var dispatchStore=new DispatchOutboxStore(db,clock,Duration.ofSeconds(30),3);
-                var claims=new NativeExecutionClaimStore(client,name,clock,
-                        new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20)),Duration.ofMinutes(1),key);
+                var dispatchStore=new DispatchOutboxStore(hmac,db,clock,Duration.ofSeconds(30),3);
+                var limits=new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20));
+                var claims=new NativeExecutionClaimStore(hmac,client,name,clock,limits,Duration.ofMinutes(1));
                 try (var keys=mountedFixtureKeys(org,"fixture-key-v1");
                      var foreignKeys=mountedFixtureKeys("foreign-tenant","fixture-key-v1");
                      var rotatedKeys=mountedFixtureKeys(org,"fixture-key-v2");
-                     var substitutedKeys=mountedFixtureKeys(org,"fixture-key-v1")) {
+                     var substitutedKeys=mountedFixtureKeys(org,"fixture-key-v1");
+                     var substitutedAdmission=mountedAdmissionHmac("admission-key-v1")) {
                 var protection=new ClassifiedPayloadProtection(keys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
                 var foreignProtection=new ClassifiedPayloadProtection(foreignKeys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
                 var rotatedProtection=new ClassifiedPayloadProtection(rotatedKeys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
                 var substitutedProtection=new ClassifiedPayloadProtection(substitutedKeys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
+                assertFalse(keys.sharesMaterialWith(managedAdmission));
+                assertEquals(NativeDispatchRuntimePreparation.Status.SOURCE_PREPARATION_UNAVAILABLE,
+                        NativeDispatchRuntimePreparation.inspect(client,name,clock,limits,hmac,keys));
+                // Synthetic schema only; does not prove drain, payload policy, or broker topology.
+                guards.insertOne(new Document("_id",SourceAuthorityPreparation.PREPARATION_MARKER)
+                        .append("state","PREPARATION_SCHEMA").append("protocol",1));
+                assertEquals(NativeDispatchRuntimePreparation.Status.SOURCE_DRAIN_POLICY_TOPOLOGY_UNPROVEN,
+                        NativeDispatchRuntimePreparation.inspect(client,name,clock,limits,hmac,keys));
+                var substitutedHmac=AdmissionHmac.managed(substitutedAdmission);
+                assertEquals(NativeDispatchRuntimePreparation.Status.ADMISSION_HMAC_BINDING_UNAVAILABLE,
+                        NativeDispatchRuntimePreparation.inspect(client,name,clock,limits,substitutedHmac,keys));
+                var substitutedStore=new ManualRootAdmission(substitutedHmac,client,name,clock,limits);
+                assertEquals(ManualRootAdmission.Decision.UNAVAILABLE,substitutedStore.admit(command).decision());
+                assertThrows(DispatchOutboxStore.Unavailable.class,()->new DispatchOutboxStore(substitutedHmac,db,clock,Duration.ofSeconds(30),3)
+                        .claim(new DispatchOutboxStore.Intent(org,accepted.executionId(),0),"substitute"));
+                var substitutedClaims=new NativeExecutionClaimStore(substitutedHmac,client,name,clock,limits,Duration.ofMinutes(1));
+                assertFalse(substitutedClaims.deliveryPrepared());
                 var early=new DispatchPublishPort.Envelope(1,accepted.executionId(),0,accepted.executionId()+":0");
+                assertThrows(NativeExecutionClaimStore.Unavailable.class,()->substitutedClaims.claim(early,"substitute",protection));
                 assertTrue(claims.claim(early,"not-delivered",protection).isEmpty());
                 String rabbitPort=System.getenv("WAP_QA_RABBIT_PORT");
                 assertNotNull(rabbitPort);
@@ -347,14 +374,39 @@ class DispatchPublisherMongoRabbitIT {
                 try(var connection=factory.newConnection("wap-native-claim")) {
                     String exchange=RabbitNativeDispatchDelivery.EXCHANGE,queue=RabbitNativeDispatchDelivery.QUEUE;
                     try(var channel=connection.createChannel()) {
+                    // Passive readiness must never create missing broker topology.
+                    assertThrows(IllegalStateException.class,()->new RabbitNativeDispatchPublisher(connection));
                     channel.exchangeDeclare(exchange,"direct",true);
                     channel.queueDeclare(queue,true,false,false,null);
+                    // Both names exist, but passive presence does not prove this binding.
+                    String synthetic=UUID.randomUUID().toString();
+                    var syntheticEnvelope=new DispatchPublishPort.Envelope(1,synthetic,0,synthetic+":0");
+                    try(var unbound=new RabbitNativeDispatchPublisher(connection)) {
+                        assertEquals(DispatchPublishPort.Result.UNROUTABLE,unbound.publish(syntheticEnvelope,Duration.ofSeconds(10)));
+                        assertTrue(unbound.stopped());
+                        assertEquals(DispatchPublishPort.Result.UNAVAILABLE,unbound.publish(syntheticEnvelope,Duration.ofSeconds(10)));
+                    }
+                    assertNull(channel.basicGet(queue,true));
                     channel.queueBind(queue,exchange,RabbitNativeDispatchDelivery.ROUTING_KEY);
-                    var publisher=new DispatchLeasePublisher(dispatchStore,new RabbitDispatchPublishPort(connection,exchange,RabbitNativeDispatchDelivery.ROUTING_KEY),clock);
-                    for(var acceptedRoot:List.of(accepted,fresh,unknown)) {
-                        var intent=new DispatchOutboxStore.Intent(org,acceptedRoot.executionId(),0);
-                        assertEquals(DispatchLeasePublisher.Outcome.SENT,publisher.publish(
-                                dispatchStore.claim(intent,"publish").orElseThrow(),Duration.ofSeconds(10)));
+                    try(var idle=new RabbitNativeDispatchPullWorker(connection,envelope->{
+                        fail("An empty native queue must not invoke the handler");
+                        return NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED;
+                    })) {
+                        assertEquals(RabbitNativeDispatchPullWorker.Outcome.IDLE,idle.pollOne());
+                    }
+                    try(var badEnvelope=new RabbitNativeDispatchPublisher(connection)) {
+                        assertEquals(DispatchPublishPort.Result.UNAVAILABLE,badEnvelope.publish(
+                                new DispatchPublishPort.Envelope(1,synthetic,1,synthetic+":1"),Duration.ofSeconds(10)));
+                        assertTrue(badEnvelope.stopped());
+                    }
+                    assertNull(channel.basicGet(queue,true));
+                    try(var nativePublisher=new RabbitNativeDispatchPublisher(connection)) {
+                        var publisher=new DispatchLeasePublisher(dispatchStore,nativePublisher,clock);
+                        for(var acceptedRoot:List.of(accepted,fresh,unknown)) {
+                            var intent=new DispatchOutboxStore.Intent(org,acceptedRoot.executionId(),0);
+                            assertEquals(DispatchLeasePublisher.Outcome.SENT,publisher.publish(
+                                    dispatchStore.claim(intent,"publish").orElseThrow(),Duration.ofSeconds(10)));
+                        }
                     }
                     var first=channel.basicGet(queue,false);
                     assertMessage(first,accepted.executionId());
@@ -440,9 +492,7 @@ class DispatchPublisherMongoRabbitIT {
                     assertEquals(1L,lease.fence());
                     assertEquals(1L,lease.attempt());
                     assertTrue(claims.claim(actual,"duplicate",protection).isEmpty());
-                    var next=channel.basicGet(queue,false);
-                    assertMessage(next,fresh.executionId());
-                    var second=new com.fasterxml.jackson.databind.ObjectMapper().readValue(next.getBody(),DispatchPublishPort.Envelope.class);
+                    var second=new DispatchPublishPort.Envelope(1,fresh.executionId(),0,fresh.executionId()+":0");
                     assertTrue(claims.claim(second,"capacity-denied",protection).isEmpty());
                         var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
                                 lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1),
@@ -527,8 +577,11 @@ class DispatchPublisherMongoRabbitIT {
                         var disabled=new NativeExecutionDeliveryHandler(claims,java.util.Optional.empty(),Duration.ofHours(1),"disabled-handler");
                         assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,disabled.onDelivery(second));
                         assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
-                        // Actual product handler claims, runs and seals the second broker delivery, then adapter ACKs.
-                        assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,next));
+                        // Actual fixed-queue pull lifecycle owns its dedicated channel, fetches one delivery and ACKs only terminal evidence.
+                        try(var pull=new RabbitNativeDispatchPullWorker(connection,rotatedHandler)) {
+                            assertEquals(RabbitNativeDispatchPullWorker.Outcome.ACK_SENT,pull.pollOne());
+                            assertFalse(pull.stopped());
+                        }
                         var rotatedRoot=db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first();
                         assertEquals("COMPLETED",rotatedRoot.getString("status"));
                         assertEquals("fixture-key-v2",rotatedRoot.getString("nativePayloadKeyVersion"));
@@ -536,13 +589,15 @@ class DispatchPublisherMongoRabbitIT {
                                 .append("keyVersion","fixture-key-v2")));
                         assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
                         // Actual policy-denied seal after durable prepare: no result, no release, no ACK.
-                        var third=channel.basicGet(queue,false);
-                        assertMessage(third,unknown.executionId());
-                        var thirdEnvelope=new com.fasterxml.jackson.databind.ObjectMapper().readValue(third.getBody(),DispatchPublishPort.Envelope.class);
+                        var thirdEnvelope=new DispatchPublishPort.Envelope(1,unknown.executionId(),0,unknown.executionId()+":0");
                         var denied=new ClassifiedPayloadProtection(rotatedKeys);
                         var deniedHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(denied),Duration.ofHours(1),"denied");
-                        var deniedAdapter=new RabbitNativeDispatchDelivery(deniedHandler);
-                        assertEquals(RabbitNativeDispatchDelivery.Outcome.STOP_ACK_UNCONFIRMED,deniedAdapter.handle(channel,third));
+                        try(var stopped=new RabbitNativeDispatchPullWorker(connection,deniedHandler)) {
+                            assertEquals(RabbitNativeDispatchPullWorker.Outcome.STOPPED,stopped.pollOne());
+                            assertTrue(stopped.stopped());
+                            // No second get, ACK, NACK, retry or channel reopen after unknown.
+                            assertEquals(RabbitNativeDispatchPullWorker.Outcome.STOPPED,stopped.pollOne());
+                        }
                         // Handler does not republish; explicit read-only duplicate classification remains denied after expiry.
                         assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
                         clock.advance(Duration.ofMinutes(2));
@@ -575,9 +630,20 @@ class DispatchPublisherMongoRabbitIT {
         }
     }
 
+    private MountedAdmissionHmacKey mountedAdmissionHmac(String version) throws Exception {
+        Path key=privateSyntheticKey("admission-hmac-");
+        return MountedAdmissionHmacKey.load(version,key);
+    }
+
     /** Generate synthetic KEK once in a private POSIX file; exercise the actual mounted provider. */
     private MountedPayloadKeyRing mountedFixtureKeys(String org,String version) throws Exception {
-        Path key=Files.createTempFile(keyDirectory.toRealPath(),"native-kek-",".key",
+        Path key=privateSyntheticKey("native-kek-");
+        return MountedPayloadKeyRing.load(List.of(new MountedPayloadKeyRing.TenantFiles(org,version,
+                List.of(new MountedPayloadKeyRing.VersionFile(version,key)))));
+    }
+
+    private Path privateSyntheticKey(String prefix) throws Exception {
+        Path key=Files.createTempFile(keyDirectory.toRealPath(),prefix,".key",
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         byte[] generated=new byte[32];
         try {
@@ -587,8 +653,7 @@ class DispatchPublisherMongoRabbitIT {
             java.util.Arrays.fill(generated,(byte)0);
         }
         Files.setPosixFilePermissions(key,PosixFilePermissions.fromString("r--------"));
-        return MountedPayloadKeyRing.load(List.of(new MountedPayloadKeyRing.TenantFiles(org,version,
-                List.of(new MountedPayloadKeyRing.VersionFile(version,key)))));
+        return key;
     }
     private static WorkflowVersion nativeSnapshot(String org,String id,int version) {
         var draft=new WorkflowDefinition();
