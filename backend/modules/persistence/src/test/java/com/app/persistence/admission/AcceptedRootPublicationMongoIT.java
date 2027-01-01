@@ -94,7 +94,28 @@ class AcceptedRootPublicationMongoIT {
                 });
                 assertInstanceOf(AdmissionTransactionRunner.Failed.class,unprepared);
                 assertEquals(0L,db.getCollection(ROOTS).countDocuments());
-                db.getCollection(SCHEMA).insertOne(preparationMarker());
+                var oldMarker=preparationMarker();
+                oldMarker.remove("admittedGraphProtocol");
+                db.getCollection(SCHEMA).insertOne(oldMarker);
+                var oldSchema=runner.run((session,time)->{
+                    prepare(db,session,actor,org,idA,rootA);
+                    return publication.chargeAndRecord(session,actor,org,idA,rootA,Pool.PRODUCTION,time);
+                });
+                assertInstanceOf(AdmissionTransactionRunner.Failed.class,oldSchema);
+                db.getCollection(SCHEMA).replaceOne(eq("_id",MARKER),preparationMarker());
+                var mismatchedGraph=runner.run((session,time)->{
+                    prepare(db,session,actor,org,idA,rootA);
+                    db.getCollection(ADMISSIONS).updateOne(session,eq("_id",idA),
+                            set("admittedSourceDigest","0".repeat(64)));
+                    return publication.chargeAndRecord(session,actor,org,idA,rootA,Pool.PRODUCTION,time);
+                });
+                assertInstanceOf(AdmissionTransactionRunner.Failed.class,mismatchedGraph);
+                assertEquals(0L,db.getCollection(ROOTS).countDocuments());
+                assertEquals(0L,db.getCollection(ADMISSIONS).countDocuments());
+                assertEquals(0L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("admissionSequence"));
+                assertEquals(0L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE)
+                        .find(eq("_id",daily.get("_id"))).first()));
 
                 var accepted=runner.run((session,time)->{
                     prepare(db,session,actor,org,idA,rootA);
@@ -153,15 +174,17 @@ class AcceptedRootPublicationMongoIT {
                 .append("authorityRevision",1L).append("serialization",0L);
     }
     private static void prepare(MongoDatabase db,ClientSession session,ObjectId actor,String org,String id,String root) {
-        db.getCollection(ADMISSIONS).insertOne(session,new Document("_id",id)
+        // Non-worker synthetic publication fixture; never an actual source authorization.
+        var graph=NativeGraphAdmissionFixture.syntheticBinding(org);
+        db.getCollection(ADMISSIONS).insertOne(session,graph.stamp(new Document("_id",id)
                 .append("organizationId",org).append("actorRef",actor.toHexString()).append("originNamespace","MANUAL_V1")
                 .append("rootExecutionId",root).append("workflowId","wf").append("workflowDefinitionId","wf")
-                .append("workflowVersion",1).append("pool","PRODUCTION").append("quotaAccountingProtocol",1).append("quotaState","PREPARED"));
-        db.getCollection(ROOTS).insertOne(session,new Document("_id",root).append("organizationId",org)
+                .append("workflowVersion",1).append("pool","PRODUCTION").append("quotaAccountingProtocol",1).append("quotaState","PREPARED")));
+        db.getCollection(ROOTS).insertOne(session,graph.stamp(new Document("_id",root).append("organizationId",org)
                 .append("createdBy",actor.toHexString()).append("admissionId",id).append("workflowId","wf")
                 .append("workflowDefinitionId","wf").append("workflowVersion",1).append("pool","PRODUCTION")
                 .append("status","QUEUED").append("executionType","ASYNC").append("triggeredBy","MANUAL")
-                .append("wakeGeneration",0L).append("workerFence",0L));
+                .append("wakeGeneration",0L).append("workerFence",0L)));
     }
     private static void assertTotals(MongoDatabase db,Document daily,Document monthly) {
         assertEquals(1L,db.getCollection(ROOTS).countDocuments());

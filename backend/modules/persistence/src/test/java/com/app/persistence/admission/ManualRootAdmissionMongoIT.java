@@ -10,6 +10,7 @@ import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -91,7 +92,8 @@ class ManualRootAdmissionMongoIT {
                 var definitions=db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
                 definitions.insertOne(new Document("_id",workflow).append("organizationId",org)
                         .append("status","PUBLISHED").append("publishedVersion",1));
-                versions.insertOne(snapshot(org,wf,1));
+                var template=new MongoTemplate(client,name);
+                template.insert(NativeGraphAdmissionFixture.compatible(org,wf,1));
                 db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
                         .append("revision",1L).append("admissionSequence",0L).append("quotaReadSequence",0L).append("zone","UTC")
@@ -122,19 +124,54 @@ class ManualRootAdmissionMongoIT {
                 assertEquals("CHARGED",stored.getString("quotaState"));
                 assertFalse(stored.containsValue("opaque-request-key"));
                 assertFalse(stored.containsValue(hash));
-                assertEquals(accepted.executionId(),db.getCollection(JOURNAL).find(eq("_id",stored.getString("eventId"))).first().getString("rootRunId"));
+                var event=db.getCollection(JOURNAL).find(eq("_id",stored.getString("eventId"))).first();
+                assertEquals(accepted.executionId(),event.getString("rootRunId"));
+                var graph=NativeGraphBinding.readPair(root,stored).orElseThrow();
+                assertTrue(graph.matches(event));
+                assertEquals(1,stored.getInteger("admittedGraphProtocol"));
+                assertFalse(root.toJson().contains("synthetic-literal"));
+                assertFalse(stored.toJson().contains("synthetic-literal"));
+                assertFalse(event.toJson().contains("synthetic-literal"));
+
+                // The same version and compatible operation with a changed literal
+                // must not be treated as an exact historical pending replay.
+                var priorSnapshot=versions.find(eq("version",1)).first();
+                versions.updateOne(eq("_id",priorSnapshot.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
+                assertEquals(ManualRootAdmission.Decision.DENIED,store.admit(command).decision());
+                versions.replaceOne(eq("_id",priorSnapshot.get("_id")),priorSnapshot);
+                db.getCollection(ADMISSIONS).updateOne(eq("_id",admission),set("admittedSourceDigest","0".repeat(64)));
+                assertEquals(ManualRootAdmission.Decision.DENIED,store.admit(command).decision());
+                db.getCollection(ADMISSIONS).updateOne(eq("_id",admission),set("admittedSourceDigest",graph.digest()));
                 assertEquals(ManualRootAdmission.Decision.REPLAYED,store.admit(command).decision());
                 assertEquals(ManualRootAdmission.Decision.CONFLICT,store.admit(new Command(context,wf,1,"opaque-request-key")).decision());
                 assertEquals(1L,db.getCollection(ROOTS).countDocuments());
 
-                // Existing immutable pin survives republish for an exact pending replay.
-                versions.insertOne(snapshot(org,wf,2));
+                // A legitimate no-input manual WAIT graph is not in this native
+                // deterministic subset. Rejection must precede any quota/root/audit mutation.
+                template.insert(NativeGraphAdmissionFixture.unsupportedWait(org,wf,2));
                 definitions.updateOne(eq("_id",workflow),set("publishedVersion",2));
+                var guardBefore=db.getCollection(GUARDS).find(eq("_id",org)).first();
+                var sourceBefore=guards.find(eq("_id","actor:"+actor.toHexString())).first();
+                assertEquals(ManualRootAdmission.Decision.DENIED,store.admit(
+                        new Command(context,wf,null,"unsupported-wait")).decision());
+                assertEquals(guardBefore,db.getCollection(GUARDS).find(eq("_id",org)).first());
+                assertEquals(sourceBefore,guards.find(eq("_id","actor:"+actor.toHexString())).first());
+                assertEquals(1L,db.getCollection(ROOTS).countDocuments());
+                assertEquals(1L,db.getCollection(ADMISSIONS).countDocuments());
+                assertEquals(1L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(1L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(1L,db.getCollection(DISPATCH).countDocuments());
+                assertEquals(1L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE)
+                        .find(eq("_id",daily.get("_id"))).first()));
+
+                // Historical exact admitted graph remains independently replayable after republish.
+                template.insert(NativeGraphAdmissionFixture.compatible(org,wf,3));
+                definitions.updateOne(eq("_id",workflow),set("publishedVersion",3));
                 assertEquals(1,store.admit(command).version());
                 assertEquals(ManualRootAdmission.Decision.DENIED,store.admit(new Command(context,wf,1,"stale-explicit-pin")).decision());
                 var fresh=store.admit(new Command(context,wf,null,"second-request"));
                 assertEquals(ManualRootAdmission.Decision.ACCEPTED,fresh.decision());
-                assertEquals(2,fresh.version());
+                assertEquals(3,fresh.version());
                 assertEquals(ManualRootAdmission.Decision.UNAVAILABLE,store.admit(new Command(context,wf,null,"over-cap")).decision());
                 assertEquals(ManualRootAdmission.Decision.DENIED,store.admit(new Command(
                         new SourceAuthorityPreparation.BoundContext(actor,"foreign-org",hash),wf,null,"foreign")).decision());
@@ -151,11 +188,6 @@ class ManualRootAdmissionMongoIT {
         }
     }
 
-    private static Document snapshot(String org,String wf,int version) {
-        return new Document("_id",new ObjectId()).append("organizationId",org).append("workflowDefinitionId",wf)
-                .append("version",version).append("snapshotType","PUBLISHED").append("trigger",new Document("type","MANUAL"))
-                .append("inputs",List.of());
-    }
     private static Document guard(String id) {
         return new Document("_id",id).append("state","PREPARED").append("protocol",1)
                 .append("authorityRevision",1L).append("serialization",0L);

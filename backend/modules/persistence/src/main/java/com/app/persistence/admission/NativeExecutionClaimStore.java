@@ -80,7 +80,8 @@ final class NativeExecutionClaimStore {
     }
     static Document preparationMarker() {
         return new Document("_id",MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",2)
-                .append("slots",SLOTS).append("payloadKeyProtocol","MOUNTED_CONTEXT_PIN_V1");
+                .append("slots",SLOTS).append("payloadKeyProtocol","MOUNTED_CONTEXT_PIN_V1")
+                .append("admittedGraphProtocol",NativeGraphBinding.SCHEMA);
     }
 
     /**
@@ -139,6 +140,8 @@ final class NativeExecutionClaimStore {
                     || !Long.valueOf(0).equals(event.get("wakeGeneration")) || !policyRevision.equals(event.get("policyVersion"))
                     || !entitlementRevision.equals(event.get("entitlementVersion")))
                 return Optional.<Lease>empty();
+            var admittedGraph=NativeGraphBinding.readPair(root,ledger).orElse(null);
+            if(admittedGraph==null || !admittedGraph.matches(event))return Optional.<Lease>empty();
             var initialDelivery=db.getCollection(DELIVERY).find(session,eq("_id",acceptedEvent)).first();
             if(initialDelivery==null || !acceptedEvent.equals(initialDelivery.get("eventId"))
                     || !"CANONICAL_PROJECTION".equals(initialDelivery.get("sinkId"))
@@ -158,6 +161,10 @@ final class NativeExecutionClaimStore {
             var plan=DurableLinearGraphValidator.validate(pin,snapshot);
             if(plan.isEmpty())return Optional.<Lease>empty();
             String sourceDigest=sourceDigest(pin,snapshot);
+            // A graph that is still compatible but different from the one
+            // actually charged is NOT a claimable execution.
+            if(!admittedGraph.snapshotId().equals(snapshot.getId()) || !admittedGraph.digest().equals(sourceDigest))
+                return Optional.<Lease>empty();
             var guards=db.getCollection(GUARDS);
             var guard=guards.find(session,eq("_id",org)).first();
             if(guard==null || !org.equals(guard.get("organizationId")) || !"ACTIVE".equals(guard.get("state"))
@@ -220,22 +227,12 @@ final class NativeExecutionClaimStore {
     static Document terminalPreparationMarker() {
         return new Document("_id",TERMINAL_MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",2)
                 .append("results",RESULTS).append("resultIdentityIndex",RESULT_INDEX)
-                .append("payloadKeyProtocol","MOUNTED_CONTEXT_PIN_V1");
+                .append("payloadKeyProtocol","MOUNTED_CONTEXT_PIN_V1")
+                .append("admittedGraphProtocol",NativeGraphBinding.SCHEMA);
     }
 
     private String sourceDigest(Pin pin,WorkflowVersion snapshot) {
-        var parts=new ArrayList<String>();
-        parts.add("native-immutable-literal-graph-v1");
-        parts.add(pin.organizationId()); parts.add(pin.definitionId()); parts.add(Integer.toString(pin.version()));
-        parts.add(snapshot.getId());
-        for(var task:snapshot.getTasks()) {
-            var parameters=(DataTransformTaskParameters)task.getParameters();
-            parts.add(task.getTaskId()); parts.add(task.getNextTaskId()==null?"":task.getNextTaskId());
-            parts.add("DATA_TRANSFORM"); parts.add("CALCULATE_HASH"); parts.add("SHA-256");
-            parts.add((String)parameters.getInputData());
-        }
-        // A domain-separated keyed digest binds the exact native source without persisting its literal.
-        return hmac.digest(parts.toArray(String[]::new));
+        return NativeGraphBinding.fromSnapshot(hmac,pin,snapshot).orElseThrow(Unavailable::new).digest();
     }
 
     private record Prepared(WorkflowVersion snapshot,String digest,String admittedActor,String admissionId,long slotEpoch,long policyRevision) {
@@ -397,6 +394,26 @@ final class NativeExecutionClaimStore {
                 || !"CHARGED".equals(ledger.get("quotaState")) || !(ledger.get("policyRevision") instanceof Long admittedRevision)
                 || admittedRevision<1 || !(ledger.get("entitlementRevision") instanceof Long admittedEntitlement)
                 || admittedEntitlement<1) return Optional.empty();
+        var admittedGraph=NativeGraphBinding.readPair(root,ledger).orElse(null);
+        if(admittedGraph==null || !(ledger.get("eventId") instanceof String acceptedEvent) || !uuid(acceptedEvent))
+            return Optional.empty();
+        var admissionAudit=db.getCollection(JOURNAL).find(session,eq("_id",acceptedEvent)).hintString("_id_")
+                .maxTime(5,TimeUnit.SECONDS).first();
+        if(admissionAudit==null || !acceptedEvent.equals(admissionAudit.get("eventId"))
+                || !hmac.digest("accepted-event-v1",admission).equals(admissionAudit.get("operationEventKey"))
+                || !"VERIFIED_ORG".equals(admissionAudit.get("partitionType"))
+                || !lease.organizationId().equals(admissionAudit.get("partitionScopeId"))
+                || !lease.organizationId().equals(admissionAudit.get("organizationId"))
+                || !lease.executionId().equals(admissionAudit.get("rootRunId"))
+                || !lease.pin().definitionId().equals(admissionAudit.get("workflowId"))
+                || !Integer.valueOf(lease.pin().version()).equals(admissionAudit.get("workflowVersion"))
+                || !actor.equals(admissionAudit.get("actorRef"))
+                || !"ROOT_ADMISSION".equals(admissionAudit.get("action"))
+                || !"ACCEPTED".equals(admissionAudit.get("outcome"))
+                || !admittedRevision.equals(admissionAudit.get("policyVersion"))
+                || !admittedEntitlement.equals(admissionAudit.get("entitlementVersion"))
+                || !admittedGraph.matches(admissionAudit)
+                || !hasAcceptedDelivery(session,acceptedEvent,lease.organizationId()))return Optional.empty();
         if(!hasAuditEvidence(session,lease,"WORKER_CLAIM",nativeEventKey("native-worker-claim-event-v2",lease)))
             return Optional.empty();
         if("EFFECT_PREPARED".equals(attemptState) && !hasAuditEvidence(session,lease,"NATIVE_EFFECT_PREPARED",
@@ -425,8 +442,18 @@ final class NativeExecutionClaimStore {
         if(plan.isEmpty() || !lease.taskIds().equals(plan.orElseThrow().orderedTaskIds())
                 || !snapshot.getId().equals(root.get("nativeSnapshotId")))return Optional.empty();
         String digest=sourceDigest(lease.pin(),snapshot);
-        if(!digest.equals(root.get("nativeSourceDigest")))return Optional.empty();
+        if(!digest.equals(root.get("nativeSourceDigest")) || !admittedGraph.digest().equals(digest)
+                || !admittedGraph.snapshotId().equals(snapshot.getId()))return Optional.empty();
         return Optional.of(new Prepared(snapshot,digest,actor,admission,epoch,revision));
+    }
+
+    private boolean hasAcceptedDelivery(ClientSession session,String eventId,String org) {
+        var delivery=db.getCollection(DELIVERY).find(session,eq("_id",eventId)).hintString("_id_")
+                .maxTime(5,TimeUnit.SECONDS).first();
+        return delivery!=null && Integer.valueOf(1).equals(delivery.get("schemaVersion"))
+                && eventId.equals(delivery.get("_id")) && eventId.equals(delivery.get("eventId"))
+                && "CANONICAL_PROJECTION".equals(delivery.get("sinkId"))
+                && "VERIFIED_ORG".equals(delivery.get("partitionType")) && org.equals(delivery.get("partitionScopeId"));
     }
 
     private boolean hasAuditEvidence(ClientSession session,Lease lease,String action,String eventKey) {
@@ -602,12 +629,23 @@ final class NativeExecutionClaimStore {
                         || !"CHARGED".equals(ledger.get("quotaState")) || !"PRODUCTION".equals(ledger.get("pool"))
                         || !"MANUAL_V1".equals(ledger.get("originNamespace"))
                         || !(ledger.get("entitlementRevision") instanceof Long admittedEntitlement) || admittedEntitlement<1
+                        || !(ledger.get("policyRevision") instanceof Long admittedRevision) || admittedRevision<1 || admittedRevision>revision
                         || !(ledger.get("eventId") instanceof String admissionEvent) || !uuid(admissionEvent))return false;
-                var admissionAudit=db.getCollection(JOURNAL).find(session,eq("_id",admissionEvent)).first();
-                if(admissionAudit==null || !hmac.digest("accepted-event-v1",admission).equals(admissionAudit.get("operationEventKey"))
+                var admittedGraph=NativeGraphBinding.readPair(root,ledger).orElse(null);
+                if(admittedGraph==null)return false;
+                var admissionAudit=db.getCollection(JOURNAL).find(session,eq("_id",admissionEvent)).hintString("_id_")
+                        .maxTime(5,TimeUnit.SECONDS).first();
+                if(admissionAudit==null || !admissionEvent.equals(admissionAudit.get("eventId"))
+                        || !hmac.digest("accepted-event-v1",admission).equals(admissionAudit.get("operationEventKey"))
+                        || !"VERIFIED_ORG".equals(admissionAudit.get("partitionType")) || !org.equals(admissionAudit.get("partitionScopeId"))
                         || !org.equals(admissionAudit.get("organizationId")) || !id.equals(admissionAudit.get("rootRunId"))
+                        || !actor.equals(admissionAudit.get("actorRef")) || !definition.equals(admissionAudit.get("workflowId"))
+                        || !Integer.valueOf(version).equals(admissionAudit.get("workflowVersion"))
                         || !admittedEntitlement.equals(admissionAudit.get("entitlementVersion"))
-                        || !"ROOT_ADMISSION".equals(admissionAudit.get("action")) || !"ACCEPTED".equals(admissionAudit.get("outcome")))return false;
+                        || !admittedRevision.equals(admissionAudit.get("policyVersion"))
+                        || !admittedGraph.matches(admissionAudit)
+                        || !"ROOT_ADMISSION".equals(admissionAudit.get("action")) || !"ACCEPTED".equals(admissionAudit.get("outcome"))
+                        || !hasAcceptedDelivery(session,admissionEvent,org))return false;
                 var dispatch=db.getCollection(DISPATCH).find(session,eq("_id",envelope.intentId())).first();
                 if(dispatch==null || !org.equals(dispatch.get("organizationId")) || !id.equals(dispatch.get("executionId"))
                         || !Integer.valueOf(1).equals(dispatch.get("schemaVersion")) || !Long.valueOf(0).equals(dispatch.get("wakeGeneration"))
@@ -626,6 +664,7 @@ final class NativeExecutionClaimStore {
                 var snapshot=resolver.resolveSnapshot(session,pin).orElse(null);
                 var plan=DurableLinearGraphValidator.validate(pin,snapshot);
                 if(plan.isEmpty() || !snapshot.getId().equals(root.get("nativeSnapshotId"))
+                        || !admittedGraph.snapshotId().equals(snapshot.getId()) || !admittedGraph.digest().equals(source)
                         || !sourceDigest(pin,snapshot).equals(source) || !plan.orElseThrow().orderedTaskIds().equals(root.get("nativeTaskIds"))
                         || plan.orElseThrow().orderedTaskIds().size()!=count)return false;
                 // Lease is reconstructed only as immutable identity for audit/result verification;

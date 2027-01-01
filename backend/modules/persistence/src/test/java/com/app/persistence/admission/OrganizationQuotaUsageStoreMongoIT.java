@@ -200,15 +200,17 @@ class OrganizationQuotaUsageStoreMongoIT {
                 .append("authorityRevision",1L).append("serialization",0L);
     }
     private static void prepare(MongoDatabase db,ClientSession session,ObjectId actor,String org,String id,String root) {
-        db.getCollection(ADMISSIONS).insertOne(session,new Document("_id",id)
+        // Non-worker synthetic publication fixture; never an actual source authorization.
+        var graph=NativeGraphAdmissionFixture.syntheticBinding(org);
+        db.getCollection(ADMISSIONS).insertOne(session,graph.stamp(new Document("_id",id)
                 .append("organizationId",org).append("actorRef",actor.toHexString()).append("originNamespace","MANUAL_V1")
                 .append("rootExecutionId",root).append("workflowId","wf").append("workflowDefinitionId","wf")
-                .append("workflowVersion",1).append("pool","PRODUCTION").append("quotaAccountingProtocol",1).append("quotaState","PREPARED"));
-        db.getCollection(ROOTS).insertOne(session,new Document("_id",root).append("organizationId",org)
+                .append("workflowVersion",1).append("pool","PRODUCTION").append("quotaAccountingProtocol",1).append("quotaState","PREPARED")));
+        db.getCollection(ROOTS).insertOne(session,graph.stamp(new Document("_id",root).append("organizationId",org)
                 .append("createdBy",actor.toHexString()).append("admissionId",id).append("workflowId","wf")
                 .append("workflowDefinitionId","wf").append("workflowVersion",1).append("pool","PRODUCTION")
                 .append("status","QUEUED").append("executionType","ASYNC").append("triggeredBy","MANUAL")
-                .append("wakeGeneration",0L).append("workerFence",0L));
+                .append("wakeGeneration",0L).append("workerFence",0L)));
     }
     private static void assertTotals(MongoDatabase db,String org,Document daily,Document monthly,
                                      Document testDaily,Document testMonthly,long readSequence,long events) {

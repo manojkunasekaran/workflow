@@ -2,7 +2,7 @@ package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
 import com.app.common.enums.WorkflowStatus;
-import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.graph.DurableLinearGraphValidator.Pin;
 import com.app.common.model.quota.ExecutionQuotaPolicy.Pool;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
@@ -14,7 +14,11 @@ import com.mongodb.client.model.Collation;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.convert.MongoConverter;
+
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
@@ -28,12 +32,15 @@ import static com.mongodb.client.model.Projections.include;
 
 /**
  * Dormant actual mapped manual-root composition, deliberately not exposed as a
- * bean or API. Narrow published MANUAL no-input ASYNC PRODUCTION only. No current
+ * bean or API. Narrow published native-compatible deterministic MANUAL no-input ASYNC PRODUCTION only. No current
  * source writer/migration/key/worker activation and no external dispatch call.
  */
 final class ManualRootAdmission {
     static final String VERSION_INDEX="org_workflow_version_unique";
     private static final Collation BINARY=Collation.builder().locale("simple").build();
+    private final MongoClient client;
+    private final String database;
+    private final MongoConverter converter;
     private final MongoDatabase db;
     private final SourceAuthorityPreparation authority;
     private final AdmissionTransactionRunner runner;
@@ -42,7 +49,10 @@ final class ManualRootAdmission {
 
     ManualRootAdmission(MongoClient client,String database,Clock clock,
                         AdmissionTransactionRunner.Limits limits,byte[] stableKey) {
-        db=Objects.requireNonNull(client).getDatabase(database).withReadPreference(ReadPreference.primary())
+        this.client=Objects.requireNonNull(client);
+        this.database=Objects.requireNonNull(database);
+        converter=new MongoTemplate(client,database).getConverter();
+        db=client.getDatabase(database).withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         authority=new SourceAuthorityPreparation(client,database);
         runner=new AdmissionTransactionRunner(client,clock,limits);
@@ -76,15 +86,20 @@ final class ManualRootAdmission {
             requireIndex(AcceptedRootQuotaAccounting.ADMISSIONS,"_id_",new Document("_id",1),false);
             requireIndex(AcceptedRootQuotaAccounting.ROOTS,"_id_",new Document("_id",1),false);
         } catch(RuntimeException unavailable) { return none(Decision.UNAVAILABLE); }
+        // Verify the actual Spring-mapped graph reader against the same client/database.
+        // No arbitrary resolver/alternate database, draft fallback or graph proof fixture.
+        var resolver=MongoDurableGraphResolver.openVerified(client,database,converter,Duration.ofSeconds(5));
+        if(resolver.isEmpty())return none(Decision.UNAVAILABLE);
         String id=hmac.digest("manual-root-admission-v1",context.organization(),context.actor().toHexString(),command.idempotencyKey());
         String fingerprint=hmac.digest("manual-root-fingerprint-v1",command.workflowId(),
                 command.requestedVersion()==null ? "CURRENT" : command.requestedVersion().toString());
-        var result=runner.run((session,now)->execute(session,now,command,id,fingerprint));
+        var result=runner.run((session,now)->execute(session,now,command,id,fingerprint,resolver.orElseThrow()));
         if(result instanceof AdmissionTransactionRunner.Committed<Outcome> committed) return committed.value();
         return none(result instanceof AdmissionTransactionRunner.Uncertain<?> ? Decision.RECONCILIATION_REQUIRED : Decision.UNAVAILABLE);
     }
 
-    private Outcome execute(ClientSession session,Instant now,Command cmd,String id,String fingerprint) {
+    private Outcome execute(ClientSession session,Instant now,Command cmd,String id,String fingerprint,
+                            MongoDurableGraphResolver resolver) {
         var context=cmd.context();
         String org=context.organization(),actorRef=context.actor().toHexString();
         if(!authority.hasCurrentOrganizationMember(session,context,now)) return none(Decision.DENIED);
@@ -100,9 +115,10 @@ final class ManualRootAdmission {
             if(!cmd.workflowId().equals(prior.get("workflowId")) || !cmd.workflowId().equals(prior.get("workflowDefinitionId"))
                     || !(prior.get("workflowVersion") instanceof Integer version) || version<1
                     || !(prior.get("rootExecutionId") instanceof String root)
-                    || !"CHARGED".equals(prior.get("quotaState"))
-                    || !publishedSnapshot(session,org,cmd.workflowId(),version)) return none(Decision.DENIED);
-            // Historical immutable pin, never today's pointer. The publication
+                    || !"CHARGED".equals(prior.get("quotaState"))) return none(Decision.DENIED);
+            var historical=resolveBinding(session,resolver,org,cmd.workflowId(),version);
+            if(historical.isEmpty() || !historical.orElseThrow().matches(prior))return none(Decision.DENIED);
+            // Historical immutable pin and exact admitted graph, never today's pointer. The publication
             // boundary permits only exact initial PENDING/QUEUED replay.
             var receipt=publication.chargeAndRecord(session,context.actor(),org,id,root,Pool.PRODUCTION,now);
             if(receipt.decision()!=AcceptedRootQuotaAccounting.Decision.ALREADY_CHARGED)
@@ -111,23 +127,27 @@ final class ManualRootAdmission {
         }
         if(!WorkflowStatus.PUBLISHED.name().equals(definition.get("status"))
                 || !(definition.get("publishedVersion") instanceof Integer version) || version<1
-                || (cmd.requestedVersion()!=null && !cmd.requestedVersion().equals(version))
-                || !publishedSnapshot(session,org,cmd.workflowId(),version)) return none(Decision.DENIED);
+                || (cmd.requestedVersion()!=null && !cmd.requestedVersion().equals(version))) return none(Decision.DENIED);
+        // Graph compatibility and keyed immutable identity are proven BEFORE
+        // inserting either provisional root/admission or attempting any quota charge.
+        var resolved=resolveBinding(session,resolver,org,cmd.workflowId(),version);
+        if(resolved.isEmpty())return none(Decision.DENIED);
+        var graph=resolved.orElseThrow();
 
         String root=UUID.randomUUID().toString();
         Date time=Date.from(now);
-        admissions.insertOne(session,new Document("_id",id).append("organizationId",org)
+        admissions.insertOne(session,graph.stamp(new Document("_id",id).append("organizationId",org)
                 .append("originNamespace","MANUAL_V1").append("actorRef",actorRef).append("workflowId",cmd.workflowId())
                 .append("fingerprint",fingerprint).append("digestVersion",1).append("rootExecutionId",root)
                 .append("workflowDefinitionId",cmd.workflowId()).append("workflowVersion",version).append("pool","PRODUCTION")
-                .append("quotaAccountingProtocol",1).append("quotaState","PREPARED").append("acceptedAt",time));
-        db.getCollection(AcceptedRootQuotaAccounting.ROOTS).insertOne(session,new Document("_id",root)
+                .append("quotaAccountingProtocol",1).append("quotaState","PREPARED").append("acceptedAt",time)));
+        db.getCollection(AcceptedRootQuotaAccounting.ROOTS).insertOne(session,graph.stamp(new Document("_id",root)
                 .append("organizationId",org).append("workflowId",cmd.workflowId()).append("workflowDefinitionId",cmd.workflowId())
                 .append("workflowVersion",version).append("executionType","ASYNC").append("status","QUEUED").append("triggeredBy","MANUAL")
                 .append("startTime",time).append("createdAt",time).append("updatedAt",time).append("createdBy",actorRef)
                 .append("lastModifiedBy",actorRef).append("taskExecutionSummaries",List.of())
                 .append("triggerInputs",new Document()).append("taskOutputs",new Document())
-                .append("admissionId",id).append("pool","PRODUCTION").append("wakeGeneration",0L).append("workerFence",0L));
+                .append("admissionId",id).append("pool","PRODUCTION").append("wakeGeneration",0L).append("workerFence",0L)));
         var receipt=publication.chargeAndRecord(session,context.actor(),org,id,root,Pool.PRODUCTION,now);
         if(receipt.decision()!=AcceptedRootQuotaAccounting.Decision.CHARGED)
             throw new IllegalStateException("Unexpected new root replay");
@@ -147,21 +167,11 @@ final class ManualRootAdmission {
                 || (WorkflowStatus.PUBLISHED.name().equals(status) && pointer instanceof Integer v && v>0) ? row : null;
     }
 
-    private boolean publishedSnapshot(ClientSession session,String org,String id,int version) {
-        var rows=db.getCollection(CollectionNames.WORKFLOW_VERSIONS).find(session,
-                        and(eq("organizationId",org),eq("workflowDefinitionId",id),eq("version",version)))
-                .projection(include("_id","organizationId","workflowDefinitionId","version","snapshotType","trigger.type","inputs"))
-                .collation(BINARY).hintString(VERSION_INDEX).limit(2).maxTime(5,TimeUnit.SECONDS).into(new ArrayList<>());
-        if(rows.size()!=1) return false;
-        var row=rows.getFirst();
-        Object snapshotId=row.get("_id");
-        if(!(snapshotId instanceof ObjectId || (snapshotId instanceof String value && opaque(value) && !ObjectId.isValid(value)))
-                || !org.equals(row.get("organizationId")) || !id.equals(row.get("workflowDefinitionId"))
-                || !Integer.valueOf(version).equals(row.get("version"))
-                || !WorkflowVersionSnapshotType.PUBLISHED.name().equals(row.get("snapshotType"))) return false;
-        Object trigger=row.get("trigger"),inputs=row.get("inputs");
-        return (trigger==null || (trigger instanceof Document t && "MANUAL".equals(t.get("type"))))
-                && (inputs==null || (inputs instanceof List<?> list && list.isEmpty()));
+    private java.util.Optional<NativeGraphBinding.Binding> resolveBinding(ClientSession session,
+                            MongoDurableGraphResolver resolver,String org,String workflow,int version) {
+        if(!resolver.isBoundTo(client,database))return java.util.Optional.empty();
+        Pin pin=new Pin(org,workflow,version);
+        return resolver.resolveSnapshot(session,pin).flatMap(snapshot->NativeGraphBinding.fromSnapshot(hmac,pin,snapshot));
     }
 
     private void requireIndex(String collection,String name,Document keys,boolean unique) {

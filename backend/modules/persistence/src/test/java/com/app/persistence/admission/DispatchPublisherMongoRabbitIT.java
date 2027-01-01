@@ -362,6 +362,24 @@ class DispatchPublisherMongoRabbitIT {
                     versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.expression","MD5"));
                     assertTrue(claims.claim(actual,"worker",protection).isEmpty());
                     versions.replaceOne(eq("_id",v1.get("_id")),v1);
+                    // Compatibility alone no longer allows a changed but still valid
+                    // same-version literal or a modified admission binding.
+                    versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","changed-valid-before-claim"));
+                    assertTrue(claims.claim(actual,"worker",protection).isEmpty());
+                    versions.replaceOne(eq("_id",v1.get("_id")),v1);
+                    var originalLedger=db.getCollection(ADMISSIONS).find(eq("rootExecutionId",accepted.executionId())).first();
+                    var originalRoot=db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first();
+                    var admittedGraph=NativeGraphBinding.readPair(originalRoot,originalLedger).orElseThrow();
+                    var acceptedAudit=db.getCollection(JOURNAL).find(eq("_id",originalLedger.getString("eventId"))).first();
+                    assertTrue(admittedGraph.matches(acceptedAudit));
+                    db.getCollection(ADMISSIONS).updateOne(eq("_id",originalLedger.get("_id")),set("admittedSourceDigest","0".repeat(64)));
+                    assertTrue(claims.claim(actual,"worker",protection).isEmpty());
+                    db.getCollection(ADMISSIONS).replaceOne(eq("_id",originalLedger.get("_id")),originalLedger);
+                    db.getCollection(JOURNAL).updateOne(eq("_id",acceptedAudit.get("_id")),set("admittedSnapshotId","substituted"));
+                    assertTrue(claims.claim(actual,"worker",protection).isEmpty());
+                    db.getCollection(JOURNAL).replaceOne(eq("_id",acceptedAudit.get("_id")),acceptedAudit);
+                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                    assertEquals(0L,db.getCollection(JOURNAL).countDocuments(eq("action","WORKER_CLAIM")));
                     // Missing canonical audit uniqueness must fail before any write.
                     db.getCollection(JOURNAL).dropIndex(EVENT_INDEX);
                     assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker",protection));
@@ -446,6 +464,11 @@ class DispatchPublisherMongoRabbitIT {
                         assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
                                 claims.complete(lease,protection,Duration.ofHours(1)));
                         db.getCollection(GUARDS).updateOne(eq("_id",org),set("entitlementRevision",1L));
+                        db.getCollection(JOURNAL).updateOne(eq("_id",acceptedAudit.get("_id")),set("admittedSourceDigest","0".repeat(64)));
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(lease,protection,Duration.ofHours(1)));
+                        db.getCollection(JOURNAL).replaceOne(eq("_id",acceptedAudit.get("_id")),acceptedAudit);
+                        assertEquals(0L,db.getCollection(JOURNAL).countDocuments(eq("action","NATIVE_EFFECT_PREPARED")));
                         // Same-version mutation that still passes graph validation must not change the claimed source.
                         versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
                         assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
@@ -480,6 +503,9 @@ class DispatchPublisherMongoRabbitIT {
                         var adapter=new RabbitNativeDispatchDelivery(rotatedHandler);
                         // Root/slot key pin and exact row key label cannot be silently substituted.
                         var terminalRoot=db.getCollection(ROOTS).find(eq("_id",lease.executionId())).first();
+                        db.getCollection(ROOTS).updateOne(eq("_id",lease.executionId()),set("admittedSourceDigest","0".repeat(64)));
+                        assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
+                        db.getCollection(ROOTS).replaceOne(eq("_id",lease.executionId()),terminalRoot);
                         db.getCollection(ROOTS).updateOne(eq("_id",lease.executionId()),set("nativePayloadKeyBinding","0".repeat(64)));
                         assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
                         db.getCollection(ROOTS).replaceOne(eq("_id",lease.executionId()),terminalRoot);
@@ -613,14 +639,16 @@ class DispatchPublisherMongoRabbitIT {
                 .append("authorityRevision",1L).append("serialization",0L);
     }
     private static void prepare(MongoDatabase db,ClientSession session,ObjectId actor,String org,String id,String root) {
-        db.getCollection(ADMISSIONS).insertOne(session,new Document("_id",id)
+        // Non-worker synthetic publication fixture; never an actual source authorization.
+        var graph=NativeGraphAdmissionFixture.syntheticBinding(org);
+        db.getCollection(ADMISSIONS).insertOne(session,graph.stamp(new Document("_id",id)
                 .append("organizationId",org).append("actorRef",actor.toHexString()).append("originNamespace","MANUAL_V1")
                 .append("rootExecutionId",root).append("workflowId","wf").append("workflowDefinitionId","wf")
-                .append("workflowVersion",1).append("pool","PRODUCTION").append("quotaAccountingProtocol",1).append("quotaState","PREPARED"));
-        db.getCollection(ROOTS).insertOne(session,new Document("_id",root).append("organizationId",org)
+                .append("workflowVersion",1).append("pool","PRODUCTION").append("quotaAccountingProtocol",1).append("quotaState","PREPARED")));
+        db.getCollection(ROOTS).insertOne(session,graph.stamp(new Document("_id",root).append("organizationId",org)
                 .append("createdBy",actor.toHexString()).append("admissionId",id).append("workflowId","wf")
                 .append("workflowDefinitionId","wf").append("workflowVersion",1).append("pool","PRODUCTION")
                 .append("status","QUEUED").append("executionType","ASYNC").append("triggeredBy","MANUAL")
-                .append("wakeGeneration",0L).append("workerFence",0L));
+                .append("wakeGeneration",0L).append("workerFence",0L)));
     }
 }

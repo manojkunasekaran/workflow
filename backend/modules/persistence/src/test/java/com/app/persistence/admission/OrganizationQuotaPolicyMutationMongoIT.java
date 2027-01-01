@@ -13,6 +13,7 @@ import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -106,9 +107,7 @@ class OrganizationQuotaPolicyMutationMongoIT {
                         .append("organizationId", org).append("role", "ORGANIZATION_ADMIN"));
                 db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS).insertOne(new Document("_id", workflowId)
                         .append("organizationId", org).append("status", "PUBLISHED").append("publishedVersion", 1));
-                versions.insertOne(new Document("_id", new ObjectId()).append("organizationId", org)
-                        .append("workflowDefinitionId", workflow).append("version", 1).append("snapshotType", "PUBLISHED")
-                        .append("trigger", new Document("type", "MANUAL")).append("inputs", List.of()));
+                new MongoTemplate(client,name).insert(NativeGraphAdmissionFixture.compatible(org,workflow,1));
                 var guards = db.getCollection(GUARDS);
                 guards.insertOne(new Document("_id", org).append("organizationId", org).append("state", "ACTIVE")
                         .append("quotaAccountingProtocol", 1).append("continuityReady", true)

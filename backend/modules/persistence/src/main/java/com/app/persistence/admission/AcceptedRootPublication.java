@@ -80,12 +80,18 @@ final class AcceptedRootPublication {
             requireUniqueIndex(DELIVERY,DELIVERY_INDEX,new Document("partitionType",1)
                     .append("partitionScopeId",1).append("eventId",1).append("sinkId",1));
             requireUniqueIndex(DISPATCH,DISPATCH_INDEX,new Document("executionId",1).append("wakeGeneration",1));
+            // The trusted source adapter must stamp the same exact admitted graph on
+            // both provisional rows; reject an absent/mismatched identity before charging.
+            var graph=NativeGraphBinding.readPair(
+                    db.getCollection(AcceptedRootQuotaAccounting.ROOTS).find(session,eq("_id",rootId)).first(),
+                    db.getCollection(AcceptedRootQuotaAccounting.ADMISSIONS).find(session,eq("_id",admissionId)).first())
+                    .orElseThrow(Unavailable::new);
             var decision=accounting.charge(session,verifiedActor,org,admissionId,rootId,pool,evaluatedAt);
             Document ledger=db.getCollection(AcceptedRootQuotaAccounting.ADMISSIONS)
                     .find(session,eq("_id",admissionId)).first();
             Document root=db.getCollection(AcceptedRootQuotaAccounting.ROOTS)
                     .find(session,eq("_id",rootId)).first();
-            require(ledger!=null && root!=null && "MANUAL_V1".equals(ledger.get("originNamespace"))
+            require(graph.matches(ledger) && graph.matches(root) && "MANUAL_V1".equals(ledger.get("originNamespace"))
                     && "CHARGED".equals(ledger.get("quotaState")) && "QUEUED".equals(root.get("status"))
                     && "ASYNC".equals(root.get("executionType")) && "MANUAL".equals(root.get("triggeredBy"))
                     && Long.valueOf(0).equals(root.get("wakeGeneration")) && Long.valueOf(0).equals(root.get("workerFence"))
@@ -115,6 +121,7 @@ final class AcceptedRootPublication {
                     .append("rootRunId",rootId).append("wakeGeneration",0L).append("outcome","ACCEPTED")
                     .append("policyVersion",ledger.getLong("policyRevision")).append("entitlementVersion",ledger.getLong("entitlementRevision"))
                     .append("occurredAt",time).append("recordedAt",time);
+            graph.stamp(journal);
             Document delivery=new Document("_id",event).append("schemaVersion",1)
                     .append("partitionType","VERIFIED_ORG").append("partitionScopeId",org)
                     .append("eventId",event).append("sinkId","CANONICAL_PROJECTION")
@@ -158,6 +165,7 @@ final class AcceptedRootPublication {
     static Document preparationMarker() {
         return new Document("_id",MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",1)
                 .append("journal",JOURNAL).append("delivery",DELIVERY).append("dispatch",DISPATCH)
+                .append("admittedGraphProtocol",NativeGraphBinding.SCHEMA)
                 .append("journalIdentityIndex",EVENT_INDEX).append("journalEventIndex","eventId_1")
                 .append("deliveryIdentityIndex",DELIVERY_INDEX).append("dispatchIdentityIndex",DISPATCH_INDEX);
     }
