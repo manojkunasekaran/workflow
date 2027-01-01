@@ -34,6 +34,7 @@ public class PollHttpResult {
 
     public enum FailureReason {
         URL_REQUIRED("Poll HTTP URL is required"),
+        UNBOUND_CREDENTIAL("Saved credentials require a destination-bound connector"),
         DESTINATION_DENIED("Outbound destination is not allowed"),
         HTTP_STATUS("HTTP request failed"),
         NETWORK_FAILURE("Network request failed"),

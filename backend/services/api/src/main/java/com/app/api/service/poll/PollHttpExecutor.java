@@ -1,7 +1,6 @@
 package com.app.api.service.poll;
 
 import com.app.api.config.properties.WorkflowSecurityProperties;
-import com.app.api.service.auth.CredentialAuthResolver;
 import com.app.common.exception.ValidationException;
 import com.app.common.net.OutboundUrlGuard;
 import com.app.common.model.trigger.PollHttpConfig;
@@ -28,18 +27,17 @@ import java.time.Duration;
 import java.util.Objects;
 
 /**
- * Executes HTTP requests for poll triggers using API RestTemplate and credential auth.
+ * Executes HTTP requests for poll triggers using only request-provided headers; generic URLs have no stored credential binding.
  */
 @Component
 @RequiredArgsConstructor
 public class PollHttpExecutor {
 
-    private final CredentialAuthResolver credentialAuthResolver;
     private final ObjectMapper objectMapper;
     private final WorkflowSecurityProperties securityProperties;
 
     /**
-     * @param organizationId the organization that owns the trigger; credentials are resolved within it
+     * @param organizationId the organization that owns the trigger (not authority to disclose a credential)
      */
     public PollHttpResult execute(PollHttpConfig httpConfig, String organizationId) {
         return execute(httpConfig, organizationId, null);
@@ -52,20 +50,22 @@ public class PollHttpExecutor {
                     .failureReason(PollHttpResult.FailureReason.URL_REQUIRED)
                     .build();
         }
-        // Reject an unapproved target before resolving/refreshing any credential or building a request.
         long start = System.currentTimeMillis();
+        // The destination is controlled by the workflow, not the credential owner.
+        if (httpConfig.getCredentialId() != null && !httpConfig.getCredentialId().isEmpty()) {
+            return failedRequest(PollHttpResult.FailureReason.UNBOUND_CREDENTIAL, start);
+        }
         URI target;
         try {
             target = OutboundUrlGuard.requireAllowed(httpConfig.getUrl(), securityProperties.isAllowPrivateOutbound());
         } catch (ValidationException e) {
             return failedRequest(PollHttpResult.FailureReason.DESTINATION_DENIED, start);
         }
-        return executeRequest(httpConfig, organizationId, lastEtag, target);
+        return executeRequest(httpConfig, lastEtag, target);
     }
 
-    private PollHttpResult executeRequest(PollHttpConfig httpConfig, String organizationId, String lastEtag, URI target) {
+    private PollHttpResult executeRequest(PollHttpConfig httpConfig, String lastEtag, URI target) {
         HttpHeaders headers = buildHeaders(httpConfig, lastEtag);
-        credentialAuthResolver.applyAuth(httpConfig.getCredentialId(), organizationId, headers);
 
         Object body = buildBody(httpConfig);
         HttpEntity<Object> requestEntity = new HttpEntity<>(body, headers);

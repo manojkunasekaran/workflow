@@ -281,7 +281,6 @@ class PollExecutionServiceTest {
                 .seenKeys(new ArrayList<>()).build();
         // Actual producer rejects malformed destination syntax before opening a connection.
         PollHttpExecutor actual = new PollHttpExecutor(
-                org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
                 new com.fasterxml.jackson.databind.ObjectMapper(), new WorkflowSecurityProperties());
         PollHttpResult failed = actual.execute(PollHttpConfig.builder()
                 .url("http://127.0.0.1:1/{synthetic-secret-query}").method("GET").build(), "org-poll");

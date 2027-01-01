@@ -29,6 +29,9 @@ export const httpTaskPlugin = defineTaskPlugin({
         return next;
     },
     validate(parameters, _context, errors) {
+        if (parameters.credentialId) {
+            errors.credentialId = 'Saved credentials require a destination-bound connector.';
+        }
         if (typeof parameters.body === 'string' && parameters.body.trim()) {
             const trimmed = parameters.body.trim();
             if (trimmed.startsWith('{') || trimmed.startsWith('[')) {

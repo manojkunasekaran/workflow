@@ -287,7 +287,6 @@ class WebhookSubscribeServiceTest {
         WorkflowDefinition definition = subscribeDefinition();
         TriggerRegistration registration = registration("reg-failure", null, null);
         PollHttpExecutor actual = new PollHttpExecutor(
-                org.mockito.Mockito.mock(com.app.api.service.auth.CredentialAuthResolver.class),
                 new ObjectMapper(), new WorkflowSecurityProperties());
         // Synthetic malformed URI is denied by the outbound guard before any network access.
         PollHttpResult failed = actual.execute(PollHttpConfig.builder()

@@ -1,7 +1,6 @@
 package com.app.api.service.poll;
 
 import com.app.api.config.properties.WorkflowSecurityProperties;
-import com.app.api.service.auth.CredentialAuthResolver;
 import com.app.common.exception.ValidationException;
 import com.app.common.net.OutboundUrlGuard;
 import com.app.common.model.trigger.PollHttpConfig;
@@ -33,10 +32,9 @@ import static org.mockito.Mockito.*;
 class PollHttpExecutorTest {
 
     private static final String SECRET = "synthetic-audit-credential-do-not-record";
-    private final CredentialAuthResolver credentialAuthResolver = mock(CredentialAuthResolver.class);
     private final WorkflowSecurityProperties securityProperties = new WorkflowSecurityProperties();
     private final PollHttpExecutor executor = new PollHttpExecutor(
-            credentialAuthResolver, new ObjectMapper(), securityProperties);
+            new ObjectMapper(), securityProperties);
     private HttpServer server;
     private HttpServer redirectTarget;
 
@@ -134,7 +132,6 @@ class PollHttpExecutorTest {
         assertFalse(result.isSuccess());
         assertEquals(PollHttpResult.FailureReason.DESTINATION_DENIED, result.getFailureReason());
         assertEquals("Outbound destination is not allowed", result.getError());
-        verifyNoInteractions(credentialAuthResolver);
         assertFalse(result.toString().contains(SECRET));
         assertEquals("Poll HTTP URL is required", executor.execute(null, "org-a").getError());
         assertEquals("HTTP request failed", PollHttpResult.builder()
@@ -153,13 +150,12 @@ class PollHttpExecutorTest {
                 "http://[fc00::1]/", "https://user:" + SECRET + "@8.8.8.8/",
                 "file:///tmp/synthetic", "ftp://8.8.8.8/")) {
             PollHttpResult denied = checked.execute(PollHttpConfig.builder().url(rejected).method("GET")
-                    .credentialId("synthetic-credential-id").timeoutMs(2000).build(), "org-a");
+                    .timeoutMs(2000).build(), "org-a");
             assertFalse(denied.isSuccess());
             assertEquals(PollHttpResult.FailureReason.DESTINATION_DENIED, denied.getFailureReason());
             assertEquals("Outbound destination is not allowed", denied.getError());
             assertFalse(denied.toString().contains(SECRET));
         }
-        verifyNoInteractions(credentialAuthResolver);
         verify(checked, never()).restTemplateFor(any(PollHttpConfig.class));
     }
 
@@ -238,7 +234,7 @@ class PollHttpExecutorTest {
                     .thenReturn(approved, approved)
                     .thenThrow(new ValidationException("synthetic DNS change " + SECRET));
             PollHttpResult denied = checked.execute(PollHttpConfig.builder().url(url).method("GET")
-                    .credentialId("synthetic-credential-id").timeoutMs(2000).build(), "org-a");
+                    .timeoutMs(2000).build(), "org-a");
 
             assertFalse(denied.isSuccess());
             assertEquals(PollHttpResult.FailureReason.DESTINATION_DENIED, denied.getFailureReason());
@@ -246,8 +242,21 @@ class PollHttpExecutorTest {
             assertFalse(denied.toString().contains(SECRET));
             guard.verify(() -> OutboundUrlGuard.requireAllowed(url, false), times(3));
             verify(transport, times(1)).exchange(eq(approved), eq(HttpMethod.GET), any(HttpEntity.class), eq(String.class));
-            verify(credentialAuthResolver, times(1)).applyAuth(eq("synthetic-credential-id"), eq("org-a"), any());
         }
+    }
+
+    @Test
+    void storedCredentialIsRejectedEvenWithExplicitLoopbackOptInBeforeAnyTransport() throws IOException {
+        String url = fixture(200, "unused", null);
+        PollHttpExecutor checked = spy(executor);
+        for (String reference : List.of("saved", " ", "{{reference}}")) {
+            PollHttpResult denied = checked.execute(PollHttpConfig.builder()
+                    .url(url).method("GET").credentialId(reference).build(), "org-a");
+            assertFalse(denied.isSuccess());
+            assertEquals(PollHttpResult.FailureReason.UNBOUND_CREDENTIAL, denied.getFailureReason());
+            assertNull(denied.getRawBody());
+        }
+        verify(checked, never()).restTemplateFor(any());
     }
 
     private PollHttpConfig config(String url) {

@@ -1,13 +1,11 @@
 package com.app.core.executors;
 
-import com.app.common.entity.IntegrationCredential;
 import com.app.common.model.task.execution.HttpTaskExecutionData;
 import com.app.common.model.task.parameters.HttpTaskParameters;
 import com.app.common.model.task.execution.TaskExecutionResult;
 import com.app.common.model.task.TaskType;
 import com.app.common.model.task.WorkflowTask;
 import com.app.core.model.ExecutionContext;
-import com.app.core.service.CredentialProvider;
 import com.app.core.service.HttpExecutionMetadata;
 import com.app.core.service.TaskExecutor;
 import com.app.core.service.VariableResolver;
@@ -29,7 +27,6 @@ import org.springframework.web.client.RestTemplate;
 
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 
 @Slf4j
 @Component
@@ -37,7 +34,6 @@ import java.util.Optional;
 public class HttpTaskExecutor implements TaskExecutor {
 
     private final RestTemplate restTemplate;
-    private final CredentialProvider credentialProvider;
     private final VariableResolver variableResolver;
     private final ObjectMapper objectMapper;
 
@@ -52,6 +48,13 @@ public class HttpTaskExecutor implements TaskExecutor {
 
         if (!(task.getParameters() instanceof HttpTaskParameters params)) {
             throw new IllegalArgumentException("Invalid parameters for HTTP task");
+        }
+
+        // A workflow URL is not an approved destination for a saved secret. Explicitly fail
+        // existing definitions instead of silently making an unauthenticated request.
+        if (params.getCredentialId() != null && !params.getCredentialId().isEmpty()) {
+            return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
+                    .errorMessage("Saved credentials require a destination-bound connector").build();
         }
 
         // Resolve variables in URL
@@ -76,45 +79,6 @@ public class HttpTaskExecutor implements TaskExecutor {
         }
 
         HttpExecutionMetadata metadata = new HttpExecutionMetadata();
-
-        // Apply credentials if provided
-        String credentialId = params.getCredentialId();
-        if (credentialId != null && !credentialId.isEmpty()) {
-            String resolvedCredentialId = variableResolver.resolveString(credentialId, context);
-            Optional<IntegrationCredential> credentialOpt = credentialProvider.resolveCredential(resolvedCredentialId, null, context);
-            if (credentialOpt.isPresent()) {
-                IntegrationCredential credential = credentialOpt.get();
-                Map<String, String> creds = credential.getCredentials();
-                if (creds != null) {
-                    if ("BEARER_TOKEN".equals(credential.getType())) {
-                        String token = creds.get("token");
-                        if (token != null) {
-                            metadata.addCredentialValue(token);
-                            headers.add(HttpHeaders.AUTHORIZATION, "Bearer " + token);
-                        }
-                    } else if ("BASIC_AUTH".equals(credential.getType())) {
-                        String username = creds.get("username");
-                        String password = creds.get("password");
-                        if (username != null && password != null) {
-                            metadata.addCredentialValue(password);
-                            String auth = username + ":" + password;
-                            String encoded = java.util.Base64.getEncoder().encodeToString(auth.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                            headers.add(HttpHeaders.AUTHORIZATION, "Basic " + encoded);
-                        }
-                    } else {
-                        // For Custom or unknown types, every supplied value is a credential header.
-                        metadata.addCredentialValues(creds.values());
-                        creds.forEach((name, value) -> {
-                            metadata.addSensitiveHeader(name);
-                            headers.add(name, value);
-                        });
-                    }
-                }
-                log.info("Applied credentials to HTTP task");
-            } else {
-                log.warn("Provided HTTP credential was not found or accessible");
-            }
-        }
 
         // Resolve body (could be a string with expressions or a Map)
         Object resolvedBody = resolveBody(params.getBody(), context);
