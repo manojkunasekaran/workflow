@@ -72,7 +72,8 @@ class RabbitNativeDispatchRuntimeTest {
             when(handler.onDelivery(any())).thenReturn(unknownAck
                     ? NativeDispatchDeliveryPort.Disposition.ACK_CONFIRMED_TERMINAL
                     : NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED);
-            when(fixture.channel().basicGet(queue,false)).thenReturn(valid());
+            var received=valid();
+            when(fixture.channel().basicGet(queue,false)).thenReturn(received);
             if(unknownAck)doThrow(new IOException("synthetic-ack-unknown")).when(fixture.channel()).basicAck(7L,false);
             try(var worker=new RabbitNativeDispatchPullWorker(fixture.connection(),handler)) {
                 assertEquals(RabbitNativeDispatchPullWorker.Outcome.STOPPED,worker.pollOne());
@@ -92,7 +93,8 @@ class RabbitNativeDispatchRuntimeTest {
     @Test
     void oneInFlightAcrossThreadsAndReentrancyWithoutAnInternalQueue() throws Exception {
         var fixture=present();
-        when(fixture.channel().basicGet(queue,false)).thenReturn(valid());
+        var received=valid();
+        when(fixture.channel().basicGet(queue,false)).thenReturn(received);
         var entered=new CountDownLatch(1);
         var release=new CountDownLatch(1);
         var ref=new AtomicReference<RabbitNativeDispatchPullWorker>();
@@ -124,7 +126,8 @@ class RabbitNativeDispatchRuntimeTest {
     @Test
     void anEscapingFatalHandlerErrorStillAbortsAndPreventsAnotherDelivery() throws Exception {
         var fixture=present();
-        when(fixture.channel().basicGet(queue,false)).thenReturn(valid());
+        var received=valid();
+        when(fixture.channel().basicGet(queue,false)).thenReturn(received);
         try(var worker=new RabbitNativeDispatchPullWorker(fixture.connection(),envelope->{
             throw new AssertionError("synthetic fatal failure");
         })) {
@@ -163,7 +166,8 @@ class RabbitNativeDispatchRuntimeTest {
         when(connection.isOpen()).thenReturn(true);
         when(connection.createChannel()).thenReturn(channel);
         when(channel.isOpen()).thenReturn(true);
-        when(channel.exchangeDeclarePassive(exchange)).thenReturn(mock(AMQP.Exchange.DeclareOk.class));
+        var declaredExchange=mock(AMQP.Exchange.DeclareOk.class);
+        when(channel.exchangeDeclarePassive(exchange)).thenReturn(declaredExchange);
         var declared=mock(AMQP.Queue.DeclareOk.class);
         when(declared.getQueue()).thenReturn(queue);
         when(declared.getConsumerCount()).thenReturn(0);
