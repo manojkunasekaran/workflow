@@ -114,7 +114,7 @@ public class ConnectorOAuthController {
 
         // Login CSRF defence: the browser completing the callback must hold a session of the user who started it.
         // The callback path is excluded from SessionOrganizationContextFilter, so the session is resolved here.
-        if (!isAuthorizedInitiatingSession(oauthState, request)) {
+        if (verifiedInitiatingSession(oauthState, request) == null) {
             log.warn("OAuth2 callback rejected: initiating session or tenant not authorized");
             return buildErrorRedirect("Connection could not be verified. Please start the connection again from this browser.");
         }
@@ -172,15 +172,21 @@ public class ConnectorOAuthController {
                 return buildErrorRedirect("Token exchange failed: provider returned an invalid response.");
             }
 
-            String savedCredentialId = saveCredential(manifest, oauthState, tokenResponse);
+            // Provider exchange may take time. Re-read current session/grant/membership
+            // before any credential write. Do not trust a stale pre-exchange principal.
+            AuthSession current = verifiedInitiatingSession(oauthState, request);
+            if (current == null) {
+                return buildErrorRedirect("Connection could not be verified. Please start the connection again from this browser.");
+            }
 
+            String savedCredentialId;
+            AuthContext.set(current.getUserId(), current.getId(), false);
+            OrganizationContext.setOrganizationId(orgId);
             try {
-                OrganizationContext.setOrganizationId(orgId);
-                credentialService.verifyConnection(savedCredentialId);
-            } catch (Exception verifyEx) {
-                log.warn("OAuth2 credential saved but verification failed");
+                savedCredentialId = saveCredential(manifest, oauthState, tokenResponse);
             } finally {
                 OrganizationContext.clear();
+                AuthContext.clear();
             }
 
             log.info("OAuth2 credential saved successfully");
@@ -200,11 +206,11 @@ public class ConnectorOAuthController {
      * The filter-exempt callback independently checks the same current account mode and
      * tenant access as a normal authenticated request, in addition to the state actor.
      */
-    private boolean isAuthorizedInitiatingSession(OAuthState oauthState, HttpServletRequest request) {
+    private AuthSession verifiedInitiatingSession(OAuthState oauthState, HttpServletRequest request) {
         String initiatingUserId = oauthState.getInitiatingUserId();
         String organizationId = oauthState.getOrganizationId();
         if (!hasText(initiatingUserId) || !hasText(organizationId)) {
-            return false;
+            return null;
         }
         AuthSession session = authSessionService.readSessionTokenFromCookie(request)
                 .flatMap(authSessionService::findValidSession)
@@ -212,18 +218,18 @@ public class ConnectorOAuthController {
         if (session == null || session.getUserId() == null
                 || !initiatingUserId.equals(session.getUserId().toHexString())
                 || !organizationId.equals(session.getActiveOrganizationId())) {
-            return false;
+            return null;
         }
         try {
             // requireUser enforces the current configured account sign-in mode.
             UserAccount account = userAuthService.requireUser(session);
             if (!session.getUserId().equals(account.getId())) {
-                return false;
+                return null;
             }
-            membershipService.assertCanAccessOrganization(account.getId(), organizationId, account.isPlatformAdmin());
-            return organizationRepository.existsById(organizationId);
+            membershipService.assertCanAccessOrganization(account.getId(), organizationId, false);
+            return organizationRepository.existsById(organizationId) ? session : null;
         } catch (UnauthorizedException | AccessDeniedException denied) {
-            return false;
+            return null;
         }
     }
 
@@ -336,11 +342,9 @@ public class ConnectorOAuthController {
     private String saveCredential(
             ConnectorManifest manifest, OAuthState oauthState, Map<String, Object> tokenData) {
         IntegrationCredential credential = new IntegrationCredential();
-        credential.setId(UUID.randomUUID().toString());
         credential.setOrganizationId(oauthState.getOrganizationId());
         credential.setConnectorId(manifest.getConnectorId());
-        // The connection belongs to the member who started it. The callback has no caller context, so the owner
-        // comes from the state, which is bound to that user's session.
+        // Bind the owner to the same actor independently re-verified by the callback.
         credential.setCredentialScope(com.app.common.entity.CredentialScope.PERSONAL);
         credential.setUserId(oauthState.getInitiatingUserId());
         credential.setName(manifest.getDisplayName() + " OAuth2");
@@ -370,7 +374,7 @@ public class ConnectorOAuthController {
         }
 
         credential.setCredentials(creds);
-        IntegrationCredential saved = credentialService.createCredential(credential);
+        IntegrationCredential saved = credentialService.createOAuthCredential(credential);
         return saved.getId();
     }
 

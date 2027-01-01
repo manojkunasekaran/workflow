@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { isAxiosError } from 'axios';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -50,6 +51,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
     const [mcpAuthType, setMcpAuthType] = useState<McpAuthType>('NONE');
     const [isSaving, setIsSaving] = useState(false);
     const [isVerifying, setIsVerifying] = useState(false);
+    const [saveIssue, setSaveIssue] = useState<string | null>(null);
     const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
     const [credentialScope, setCredentialScope] = useState<'PERSONAL' | 'ORG_SHARED'>('PERSONAL');
 
@@ -68,6 +70,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
 
     useEffect(() => {
         if (open) {
+            setSaveIssue(null);
             loadConnectors();
             setSearchQuery('');
             setActiveTab('integrations');
@@ -87,7 +90,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                 setMcpEndpointPath(credential.mcpEndpointPath || '/mcp');
                 setMcpTransport(credential.mcpTransport || 'STREAMABLE_HTTP');
                 setMcpStdioCommand(credential.mcpStdioCommand || '');
-                setMcpStdioArgs(credential.mcpStdioArgs || '');
+                setMcpStdioArgs(credential.mcpStdioArgs?.join(', ') || '');
                 if (credential.type === 'MCP_SERVER') {
                     const credKeys = Object.keys(credential.credentials || {});
                     if (credKeys.includes('token')) {
@@ -181,6 +184,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
 
     const handleSave = async () => {
         if (allowedConnectorIds && !selectedConnector) return;
+        setSaveIssue(null);
         setIsSaving(true);
         try {
             if (selectedConnector) {
@@ -204,7 +208,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                     mcpEndpointPath: mcpTransport === 'STDIO' ? undefined : (mcpEndpointPath || '/mcp'),
                     mcpTransport,
                     mcpStdioCommand: mcpTransport === 'STDIO' ? mcpStdioCommand : undefined,
-                    mcpStdioArgs: mcpTransport === 'STDIO' ? mcpStdioArgs : undefined,
+                    mcpStdioArgs: mcpTransport === 'STDIO' ? mcpStdioArgs.split(',').map((arg) => arg.trim()).filter(Boolean) : undefined,
                 });
             } else if (selectedGenericAuth) {
                 const genericName = genericAuthOption?.name || 'Custom';
@@ -218,6 +222,19 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                 });
             }
             onOpenChange(false);
+        } catch (error) {
+            const status = isAxiosError(error) ? error.response?.status : undefined;
+            if (status === 409) {
+                setSaveIssue('This credential changed. Close the dialog and reload before editing again.');
+            } else if (status === 403) {
+                setSaveIssue('You do not have permission to manage this credential.');
+            } else if (status === 503) {
+                setSaveIssue('Saving this credential is unavailable. If this is a shared connection, use a personal credential where supported.');
+            } else if (status === 400 && credential?.id) {
+                setSaveIssue('Check the fields. To change a destination, create a new credential.');
+            } else {
+                setSaveIssue('Could not save the credential. Check the fields and try again.');
+            }
         } finally {
             setIsSaving(false);
         }
@@ -235,8 +252,10 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                 setVerifyMessage('Verification failed. Check server URL, transport, and auth settings.');
             }
         } catch (error) {
-            console.error('Failed to verify MCP connection', error);
-            setVerifyMessage('Verification failed. Check server URL, transport, and auth settings.');
+            const status = isAxiosError(error) ? error.response?.status : undefined;
+            setVerifyMessage(status === 503
+                ? 'Verification is unavailable for this connection.'
+                : 'Verification failed. Check server URL, transport, and auth settings.');
         } finally {
             setIsVerifying(false);
         }
@@ -306,6 +325,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                         {getDialogDescription()}
                     </DialogDescription>
                 </DialogHeader>
+                {saveIssue && <p role="alert" className="mx-6 mt-3 rounded border border-destructive/40 p-3 text-sm text-destructive">{saveIssue}</p>}
 
                 {isSelectorMode ? (
                     <div className="flex flex-col h-[450px]">
@@ -692,7 +712,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                     </Button>
                                 ) : (
                                     <Button onClick={handleSave} disabled={isSaving}>
-                                        {isSaving ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Verifying...</> : 'Save Credential'}
+                                        {isSaving ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Saving...</> : 'Save Credential'}
                                     </Button>
                                 )}
                             </div>

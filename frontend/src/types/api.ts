@@ -339,7 +339,7 @@ export interface IntegrationCredential {
     mcpEndpointPath?: string;
     mcpTransport?: McpTransport;
     mcpStdioCommand?: string;
-    mcpStdioArgs?: string;
+    mcpStdioArgs?: string[];
 }
 
 export interface McpToolDescriptor {

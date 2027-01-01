@@ -195,21 +195,43 @@ class ConnectorOAuthCallbackSessionBindingTest {
     }
 
     @Test
-    void credentialVerificationFailureStillRedirectsSuccessWithoutLoggingSecrets(CapturedOutput output) {
+    void verifiedCallbackUsesBoundPersonalCreationAndDoesNotForwardTokenToGenericVerify(CapturedOutput output) {
         String marker = "synthetic-oauth-verification-secret-74";
         prepareManagedCallback();
         when(restTemplate.exchange(eq(URI.create(SYSTEM_TOKEN_URL)), any(HttpMethod.class), any(), eq(Map.class)))
                 .thenReturn(ResponseEntity.ok(Map.of("access_token", marker)));
         IntegrationCredential saved = new IntegrationCredential();
         saved.setId("synthetic-credential-id-75");
-        when(credentialService.createCredential(any(IntegrationCredential.class))).thenReturn(saved);
-        doThrow(new IllegalStateException(marker)).when(credentialService).verifyConnection(saved.getId());
+        when(credentialService.createOAuthCredential(any(IntegrationCredential.class))).thenAnswer(call -> {
+            IntegrationCredential candidate = call.getArgument(0);
+            assertThat(candidate.getId()).isNull();
+            assertThat(candidate.getUserId()).isEqualTo(initiator.toHexString());
+            assertThat(candidate.getOrganizationId()).isEqualTo("org-1");
+            assertThat(AuthContext.currentUserIdOrNull()).isEqualTo(initiator);
+            return saved;
+        });
 
         RedirectView redirect = controller.callback("code-1", STATE_ID, sessionRequest());
 
         assertThat(redirect.getUrl()).contains("status=success", saved.getId()).doesNotContain(marker);
         assertThat(output.getAll()).doesNotContain(marker, saved.getId(), "code-1", "platform-secret");
-        verify(credentialService).createCredential(any(IntegrationCredential.class));
+        verify(credentialService).createOAuthCredential(any(IntegrationCredential.class));
+        verify(credentialService, never()).verifyConnection(any(String.class));
+        assertThat(AuthContext.currentUserIdOrNull()).isNull();
+    }
+
+    @Test
+    void revokedSessionAfterProviderExchangeDoesNotCreateCredential() {
+        prepareManagedCallback();
+        when(authSessionService.findValidSession("raw-token"))
+                .thenReturn(Optional.of(session(initiator)), Optional.empty());
+        when(restTemplate.exchange(eq(URI.create(SYSTEM_TOKEN_URL)), any(HttpMethod.class), any(), eq(Map.class)))
+                .thenReturn(ResponseEntity.ok(Map.of("access_token", "synthetic-provider-token")));
+
+        RedirectView redirect = controller.callback("code-1", STATE_ID, sessionRequest());
+
+        assertThat(redirect.getUrl()).contains("status=error");
+        verifyNoInteractions(credentialService);
     }
 
     @Test

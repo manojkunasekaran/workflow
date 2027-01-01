@@ -9,8 +9,6 @@ import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
 import com.app.common.connector.ConnectorScope;
 import com.app.common.constant.TriggerRegistrationStatus;
-import com.app.common.entity.CredentialScope;
-import com.app.common.entity.IntegrationCredential;
 import com.app.common.entity.Organization;
 import com.app.common.entity.OrganizationMembership;
 import com.app.common.entity.TriggerRegistration;
@@ -32,7 +30,6 @@ import com.app.persistence.repository.AuthSessionRepository;
 import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.FormRegistrationRepository;
 import com.app.persistence.repository.FormSubmissionRepository;
-import com.app.persistence.repository.IntegrationCredentialRepository;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.OAuthStateRepository;
 import com.app.persistence.repository.OrganizationMembershipRepository;
@@ -67,7 +64,7 @@ import java.util.stream.Collectors;
  * <p>Ensures:
  * <ul>
  *   <li>A default admin organization exists and all organizations have initialized settings.</li>
- *   <li>All orphan workflows, credentials, integrations, forms, executions, sessions, and OAuth states have a valid organizationId.</li>
+ *   <li>All orphan workflows, integrations, forms, sessions, and OAuth states have a valid organizationId.</li>
  *   <li>All existing users have an active organization membership (without modifying user emails or credentials).</li>
  * </ul>
  */
@@ -88,7 +85,6 @@ public class DataMigrationStartupRunner {
     private final TriggerRegistrationRepository triggerRegistrationRepository;
     private final TriggerActivationService triggerActivationService;
     private final FormRegistrationService formRegistrationService;
-    private final IntegrationCredentialRepository credentialRepository;
     private final IntegrationRepository integrationRepository;
     private final FormRegistrationRepository formRegistrationRepository;
     private final FormSubmissionRepository formSubmissionRepository;
@@ -125,7 +121,6 @@ public class DataMigrationStartupRunner {
         // Publication without a valid immutable snapshot is unsafe. Unlike best-effort legacy
         // cleanup, this step must fail application startup if its invariant cannot be established.
         migrateLegacyWorkflowVersioning();
-        executeMigrationStep("migrateOrphanCredentials", () -> migrateOrphanCredentials(defaultOrgId));
         // Execution ownership and worker identity are immutable here; historical rows require operator reconciliation.
         executeMigrationStep("migrateOrphanIntegrations", () -> migrateOrphanIntegrations(defaultOrgId));
         executeMigrationStep("migrateOrphanForms", () -> migrateOrphanForms(defaultOrgId));
@@ -187,17 +182,8 @@ public class DataMigrationStartupRunner {
             }
         }
 
-        // 3. Credentials
-        List<IntegrationCredential> credentials = credentialRepository.findAll();
-        for (IntegrationCredential c : credentials) {
-            if ("default-org".equals(c.getOrganizationId())) {
-                c.setOrganizationId("platform-admin-org");
-                if (c.getCredentialScope() == null) {
-                    c.setCredentialScope(CredentialScope.ORG_SHARED);
-                }
-                credentialRepository.save(c);
-            }
-        }
+        // Credentials are never adopted by a fallback tenant. Orphaned authority
+        // requires explicit reconciliation/re-issuance, not a startup rewrite.
 
         // Execution roots are deliberately excluded from this bulk legacy relabel.
 
@@ -637,37 +623,6 @@ public class DataMigrationStartupRunner {
         if (trigger.getType() != TriggerType.MANUAL
                 && triggerRegistrationRepository.findByWorkflowDefinitionId(publishedDef.getId()).isEmpty()) {
             triggerActivationService.sync(publishedDef);
-        }
-    }
-
-    private void migrateOrphanCredentials(String defaultOrgId) {
-        Set<String> validOrgIds = getValidOrganizationIds();
-        List<IntegrationCredential> credentials = credentialRepository.findAll();
-        int migrated = 0;
-        for (IntegrationCredential cred : credentials) {
-            if (cred.getCredentialScope() == CredentialScope.PLATFORM) {
-                continue; // Platform credentials do not have a tenant organization
-            }
-            String orgId = cred.getOrganizationId();
-            boolean needsUpdate = false;
-            if (orgId == null || orgId.isBlank() || !validOrgIds.contains(orgId.trim())) {
-                cred.setOrganizationId(defaultOrgId);
-                needsUpdate = true;
-            }
-            if (cred.getCredentialScope() == null) {
-                cred.setCredentialScope(CredentialScope.ORG_SHARED);
-                needsUpdate = true;
-            }
-            if (needsUpdate) {
-                credentialRepository.save(cred);
-                migrated++;
-                log.info("Migrated integration credential '{}' ('{}') to organization '{}'",
-                        cred.getId(), cred.getName(), defaultOrgId);
-            }
-        }
-        if (migrated > 0) {
-            log.info("Successfully migrated {} credential(s) to organization '{}'",
-                    migrated, defaultOrgId);
         }
     }
 

@@ -21,9 +21,9 @@ export const credentialApi = {
     },
 
     update: async (id: string, credential: IntegrationCredential): Promise<IntegrationCredential> => {
-        const response = await axios.post<IntegrationCredential>(`${API_BASE_URL}/credentials`, {
+        const response = await axios.put<IntegrationCredential>(`${API_BASE_URL}/credentials/${encodeURIComponent(id)}`, {
             ...credential,
-            id,
+            id: undefined,
         });
         return response.data;
     },

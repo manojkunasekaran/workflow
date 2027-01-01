@@ -1,8 +1,16 @@
 package com.app.api.service;
 
-import com.app.common.connector.ConnectorManifest;
-import com.app.common.connector.VerifyAction;
-import com.app.common.connector.ConnectorAuthType;
+import com.app.api.config.AuthProperties;
+import com.app.api.dto.CredentialWriteRequest;
+import com.app.api.exception.CredentialMutationRejected;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
+import com.app.common.auth.AuthMode;
+import com.app.common.auth.OrganizationRole;
+import com.app.common.entity.ConnectionStatus;
+import com.app.common.entity.CredentialScope;
+import com.app.common.exception.ResourceNotFoundException;
+import com.app.common.exception.UnauthorizedException;
+import com.app.common.exception.ValidationException;
 import com.app.common.constant.IntegrationCredentialTypes;
 import com.app.common.entity.IntegrationCredential;
 import com.app.common.exception.AccessDeniedException;
@@ -17,28 +25,25 @@ import com.app.capability.mcp.api.McpStdioPolicy;
 import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.service.auth.CredentialLookup;
 import com.app.common.net.OutboundUrlGuard;
-import com.app.persistence.connector.ConnectorRegistry;
+import com.app.persistence.repository.CredentialMutationStore;
 import com.app.persistence.repository.IntegrationCredentialRepository;
+import com.app.persistence.repository.OrganizationMembershipRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.bson.types.ObjectId;
-import org.springframework.http.HttpEntity;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpMethod;
-import org.springframework.http.ResponseEntity;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.lang.NonNull;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.HttpStatusCodeException;
-import org.springframework.web.client.RestTemplate;
 
 import java.net.URI;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -47,271 +52,358 @@ public class IntegrationCredentialService {
 
     private final IntegrationCredentialRepository repository;
     private final EncryptionService encryptionService;
-    private final ConnectorRegistry connectorRegistry;
-    private final RestTemplate restTemplate;
     private final McpToolDiscoveryService mcpToolDiscoveryService;
     private final OrganizationAccess organizationAccess;
     private final McpStdioPolicy mcpStdioPolicy;
     private final WorkflowSecurityProperties securityProperties;
+    private final CredentialMutationStore mutations;
+    private final OrganizationMembershipRepository memberships;
+    private final AuthProperties authProperties;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
-    public IntegrationCredential createCredential(@NonNull IntegrationCredential credential) {
-        if (credential.getId() == null) {
-            credential.setId(UUID.randomUUID().toString());
-        }
-        
-        if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.PLATFORM) {
-            // PLATFORM credentials are shared fallbacks for every tenant: only platform administrators may create them.
-            if (!AuthContext.isPlatformAdmin()) {
-                throw new AccessDeniedException("Only platform administrators can create platform connections.");
-            }
-            credential.setOrganizationId(null);
-            credential.setUserId(null);
-        } else if (credential.getOrganizationId() != null && !credential.getOrganizationId().isBlank()) {
-            String presetOrg = credential.getOrganizationId().trim();
-            String contextOrg = OrganizationContext.getOrganizationId();
-            if (contextOrg != null && !contextOrg.isBlank()) {
-                organizationAccess.assertSameOrganization(presetOrg);
-            } else {
-                organizationAccess.assertOrganizationExists(presetOrg);
-            }
-            credential.setOrganizationId(presetOrg);
-        } else {
-            credential.setOrganizationId(organizationAccess.requireOrganizationId());
-        }
-        applyOwnership(credential);
+    private static final String MASK = "********";
+    private static final Set<String> MCP_AUTH_FIELDS = Set.of("token", "username", "password", "headerName", "headerValue");
+    private static final Set<String> OAUTH_ISSUED_FIELDS = Set.of("accesstoken", "refreshtoken", "idtoken",
+            "oauthclientid", "oauthclientsecret", "codeverifier");
+    // Provider/database transport selectors may also be encrypted map entries.
+    private static final Set<String> DESTINATION_FIELDS = Set.of(
+            "host", "port", "database", "server", "endpoint", "endpointurl", "url", "baseurl",
+            "providerurl", "tokenurl", "connectionurl", "connectionstring", "uri", "region",
+            "security", "scheme", "protocol", "ssl", "tls", "deployment", "tenantid", "accountid");
 
-        validateMcpFields(credential);
-        applyMcpDefaults(credential);
-        
-        // Encrypt the credentials map before saving
-        if (credential.getCredentials() != null) {
-            credential.setCredentials(encryptionService.encryptMap(credential.getCredentials()));
+    public IntegrationCredential createCredential(@NonNull CredentialWriteRequest request) {
+        requireServerAssignedId(request.id());
+        CredentialScope scope = request.credentialScope() == null ? CredentialScope.PERSONAL : request.credentialScope();
+        if (scope == CredentialScope.PLATFORM) {
+            throw new AccessDeniedException("Platform credentials use the platform administration endpoint.");
         }
-        
-        IntegrationCredential saved = repository.save(credential);
-        return maskCredentials(saved);
-    }
-    
-    private IntegrationCredential findAndVerifyAccess(String id) {
-        IntegrationCredential credential = repository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException("Credential not found"));
+        String organization = organizationAccess.requireOrganizationId();
+        ObjectId actor = requireActor();
+        requireMembership(actor, organization, scope == CredentialScope.ORG_SHARED);
+        requireWriteMode(scope);
 
-        if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.PLATFORM) {
-            // Platform-scoped credentials can only be read/modified by platform administrators.
-            // Any non-platform-admin attempting to mutate a PLATFORM credential is denied.
-            if (!com.app.api.context.AuthContext.isPlatformAdmin()) {
-                // Return 404 to prevent enumeration of platform credential IDs by tenant users.
-                throw new com.app.common.exception.ResourceNotFoundException("Credential", id);
-            }
-        } else {
-            organizationAccess.assertSameOrganization(credential.getOrganizationId());
-            // Personal credentials belong to one member. Other members get 404, platform administrators may manage them.
-            if (credential.getCredentialScope() != com.app.common.entity.CredentialScope.ORG_SHARED
-                    && !AuthContext.isPlatformAdmin()
-                    && !CredentialLookup.isCallerOwner(credential)) {
-                throw new com.app.common.exception.ResourceNotFoundException("Credential", id);
-            }
-        }
-        return credential;
+        IntegrationCredential candidate = fromRequest(request, scope);
+        candidate.setOrganizationId(organization);
+        candidate.setUserId(scope == CredentialScope.PERSONAL ? actor.toHexString() : null);
+        return insert(candidate);
     }
 
-    /**
-     * Sets the owner server-side. A PERSONAL credential belongs to the authenticated caller, and an ORG_SHARED
-     * credential has no owner. A request body cannot choose another owner (mass-assignment guard). Background
-     * callers such as the OAuth callback have no caller, so their supplied owner is kept.
-     */
-    private void applyOwnership(IntegrationCredential credential) {
-        if (credential.getCredentialScope() == null) {
-            credential.setCredentialScope(com.app.common.entity.CredentialScope.PERSONAL);
+    public IntegrationCredential createPlatformCredential(@NonNull CredentialWriteRequest request) {
+        requireServerAssignedId(request.id());
+        requirePlatformActor();
+        if (request.credentialScope() != null && request.credentialScope() != CredentialScope.PLATFORM) {
+            throw new ValidationException("Invalid credential scope for this endpoint.");
         }
-        if (credential.getCredentialScope() == com.app.common.entity.CredentialScope.ORG_SHARED
-                || credential.getCredentialScope() == com.app.common.entity.CredentialScope.PLATFORM) {
-            credential.setUserId(null);
-            return;
+        requireWriteMode(CredentialScope.PLATFORM);
+        return insert(fromRequest(request, CredentialScope.PLATFORM));
+    }
+
+    /** Internal callback only: its independently verified initiating session supplies the actor, not JSON. */
+    public IntegrationCredential createOAuthCredential(@NonNull IntegrationCredential candidate) {
+        requireServerAssignedId(candidate.getId());
+        ObjectId actor = requireActor();
+        String organization = organizationAccess.requireOrganizationId();
+        if (!organization.equals(candidate.getOrganizationId()) || !actor.toHexString().equals(candidate.getUserId())
+                || candidate.getCredentialScope() != CredentialScope.PERSONAL
+                || !"OAUTH2".equals(candidate.getType()) || !"oauth2".equals(candidate.getTokenType())) {
+            throw new AccessDeniedException("OAuth credential authority could not be verified.");
         }
-        ObjectId caller = AuthContext.currentUserIdOrNull();
-        if (caller != null) {
-            credential.setUserId(caller.toHexString());
+        requireMembership(actor, organization, false);
+        requireWriteMode(CredentialScope.PERSONAL);
+        return insert(candidate);
+    }
+
+    private IntegrationCredential insert(IntegrationCredential candidate) {
+        applyMcpDefaults(candidate);
+        validateMcpFields(candidate);
+        if (candidate.getCredentials() != null) {
+            if (candidate.getCredentials().values().stream().anyMatch(MASK::equals)) {
+                throw new ValidationException("New credentials require real values.");
+            }
+            candidate.setCredentials(encryptionService.encryptMap(candidate.getCredentials()));
+        }
+        candidate.setId(UUID.randomUUID().toString());
+        candidate.setWriteRevision(UUID.randomUUID().toString());
+        try {
+            return maskCredentials(repository.insert(candidate));
+        } catch (DuplicateKeyException duplicate) {
+            throw new CredentialMutationRejected(CredentialMutationRejected.Reason.CONFLICT);
         }
     }
 
-    public IntegrationCredential updateCredential(@NonNull String id, @NonNull IntegrationCredential updateRequest) {
-        IntegrationCredential existing = findAndVerifyAccess(id);
-                
-        existing.setName(updateRequest.getName());
-
-        if (IntegrationCredentialTypes.MCP_SERVER.equals(existing.getType())) {
-            existing.setMcpServerUrl(updateRequest.getMcpServerUrl());
-            existing.setMcpEndpointPath(updateRequest.getMcpEndpointPath());
-            existing.setMcpTransport(updateRequest.getMcpTransport());
-            existing.setMcpStdioCommand(updateRequest.getMcpStdioCommand());
-            existing.setMcpStdioArgs(updateRequest.getMcpStdioArgs());
-            validateMcpFields(existing);
-            applyMcpDefaults(existing);
+    private static IntegrationCredential fromRequest(CredentialWriteRequest request, CredentialScope scope) {
+        if ("OAUTH2".equalsIgnoreCase(request.type())) {
+            throw new ValidationException("OAuth credentials must be connected through OAuth.");
         }
-        
-        // If the update request provides new credentials, we must encrypt them.
-        // The frontend will send actual values if updated, or an empty map if unchanged,
-        // or a map with masked values. We only update fields that are not masked.
-        if (updateRequest.getCredentials() != null) {
-            Map<String, String> currentEncrypted = existing.getCredentials();
-            Map<String, String> newRaw = updateRequest.getCredentials();
+        rejectClientOAuthFields(request.credentials());
+        IntegrationCredential value = new IntegrationCredential();
+        value.setName(request.name());
+        value.setType(request.type());
+        value.setConnectorId(request.connectorId());
+        value.setCredentialScope(scope);
+        value.setCredentials(request.credentials());
+        if (IntegrationCredentialTypes.MCP_SERVER.equals(request.type())) {
+            value.setMcpServerUrl(request.mcpServerUrl());
+            value.setMcpEndpointPath(request.mcpEndpointPath());
+            value.setMcpTransport(request.mcpTransport());
+            value.setMcpStdioCommand(request.mcpStdioCommand());
+            value.setMcpStdioArgs(request.mcpStdioArgs());
+        }
+        return value;
+    }
 
-            Map<String, String> updatedEncrypted = new HashMap<>(currentEncrypted != null ? currentEncrypted : new HashMap<>());
+    private Optional<IntegrationCredential> findTenantCredential(String id) {
+        requireCredentialId(id);
+        String organization = organizationAccess.requireOrganizationId();
+        requireMembership(requireActor(), organization, false);
+        return repository.findByIdAndOrganizationId(id, organization)
+                .filter(c -> organization.equals(c.getOrganizationId()))
+                .filter(this::isVisibleToTenantCaller);
+    }
 
-            if (IntegrationCredentialTypes.MCP_SERVER.equals(existing.getType())) {
-                updatedEncrypted.keySet().removeAll(java.util.Set.of(
-                        "token", "username", "password", "headerName", "headerValue"));
-            }
+    private boolean isVisibleToTenantCaller(IntegrationCredential credential) {
+        return (credential.getCredentialScope() == CredentialScope.ORG_SHARED && credential.getUserId() == null)
+                || (credential.getCredentialScope() == CredentialScope.PERSONAL && CredentialLookup.isCallerOwner(credential));
+    }
 
-            for (Map.Entry<String, String> entry : newRaw.entrySet()) {
-                String key = entry.getKey();
-                String val = entry.getValue();
+    private IntegrationCredential requireTenantCredential(String id) {
+        return findTenantCredential(id).orElseThrow(() -> new ResourceNotFoundException("Credential", "not found"));
+    }
 
-                if (val != null && !val.equals("********") && !val.isBlank()) {
-                    updatedEncrypted.put(key, encryptionService.encrypt(val));
-                } else if (val != null && val.equals("********")
-                        && currentEncrypted != null && currentEncrypted.containsKey(key)) {
-                    updatedEncrypted.put(key, currentEncrypted.get(key));
+    private ObjectId requireTenantManagement(IntegrationCredential existing) {
+        ObjectId actor = requireActor();
+        String organization = organizationAccess.requireOrganizationId();
+        if (!organization.equals(existing.getOrganizationId()) || !isVisibleToTenantCaller(existing)) {
+            throw new ResourceNotFoundException("Credential", "not found");
+        }
+        requireMembership(actor, organization, existing.getCredentialScope() == CredentialScope.ORG_SHARED);
+        requireWriteMode(existing.getCredentialScope());
+        return actor;
+    }
+
+    private void requireMembership(ObjectId actor, String organization, boolean admin) {
+        boolean currentMember = memberships.findByUserIdAndOrganizationId(actor, organization)
+                .filter(row -> actor.equals(row.getUserId()) && organization.equals(row.getOrganizationId()))
+                .map(row -> row.getRole() == OrganizationRole.ORGANIZATION_ADMIN
+                        || (!admin && row.getRole() == OrganizationRole.MEMBER))
+                .orElse(false);
+        if (!currentMember) throw new AccessDeniedException(admin
+                ? "Organization administrator access required." : "Organization membership required.");
+    }
+
+    private void requireWriteMode(CredentialScope scope) {
+        try {
+            sourceWriteGuard.requireLegacyWrites();
+        } catch (WorkflowSourceWriterUnavailableException unavailable) {
+            throw new CredentialMutationRejected(CredentialMutationRejected.Reason.UNAVAILABLE);
+        }
+        AuthMode mode = authProperties.getMode();
+        // Live shared/platform grants require atomic authority fencing and mutation audit.
+        // Executing with a legacy or platform role is not a substitute.
+        if (mode == null || (scope != CredentialScope.PERSONAL && mode != AuthMode.DEMO)) {
+            throw new CredentialMutationRejected(CredentialMutationRejected.Reason.UNAVAILABLE);
+        }
+    }
+
+    private static ObjectId requireActor() {
+        ObjectId actor = AuthContext.currentUserIdOrNull();
+        if (actor == null) throw new UnauthorizedException("Sign in required.");
+        return actor;
+    }
+
+    private static ObjectId requirePlatformActor() {
+        ObjectId actor = requireActor();
+        if (!AuthContext.isPlatformAdmin()) throw new AccessDeniedException("Platform administrator access required.");
+        return actor;
+    }
+
+    private static void requireServerAssignedId(String bodyId) {
+        if (bodyId != null) throw new ValidationException("A credential ID cannot be supplied in the request body.");
+    }
+
+    private static void requireCredentialId(String id) {
+        if (id == null || !id.matches("[A-Za-z0-9_-]{1,128}")) throw new ValidationException("Invalid credential ID.");
+    }
+
+    public IntegrationCredential updateCredential(@NonNull String id, @NonNull CredentialWriteRequest request) {
+        requireServerAssignedId(request.id());
+        IntegrationCredential existing = requireTenantCredential(id);
+        requireTenantManagement(existing);
+        return edit(existing, request, false);
+    }
+
+    public IntegrationCredential updatePlatformCredential(@NonNull String id, @NonNull CredentialWriteRequest request) {
+        requireServerAssignedId(request.id());
+        requireCredentialId(id);
+        requirePlatformActor();
+        IntegrationCredential existing = repository.findById(id)
+                .filter(c -> c.getCredentialScope() == CredentialScope.PLATFORM
+                        && c.getOrganizationId() == null && c.getUserId() == null)
+                .orElseThrow(() -> new ResourceNotFoundException("Credential", "not found"));
+        requireWriteMode(CredentialScope.PLATFORM);
+        return edit(existing, request, true);
+    }
+
+    private IntegrationCredential edit(IntegrationCredential existing, CredentialWriteRequest request, boolean platform) {
+        if ((request.credentialScope() != null && request.credentialScope() != existing.getCredentialScope())
+                || (request.type() != null && !Objects.equals(request.type(), existing.getType()))
+                || (request.connectorId() != null && !Objects.equals(request.connectorId(), existing.getConnectorId())
+                    && !(request.connectorId().isBlank() && existing.getConnectorId() == null))) {
+            throw new ValidationException("Create a new credential to change its scope, type or connector.");
+        }
+        boolean mcp = IntegrationCredentialTypes.MCP_SERVER.equals(existing.getType());
+        if (mcp) requireSameMcpDestination(existing, request);
+        Map<String, String> encrypted = replaceSubmittedSecrets(existing, request.credentials(), mcp);
+        String name = request.name() == null ? existing.getName() : request.name();
+        // Re-read current tenant membership after patch preparation. Scope and write
+        // revision must still match the loaded row in the actual atomic update.
+        ObjectId actor = platform ? requirePlatformActor() : requireTenantManagement(existing);
+        if (platform) requireWriteMode(CredentialScope.PLATFORM);
+        return maskCredentials(requireChanged(mutations.edit(existing, name, encrypted,
+                !Objects.equals(existing.getCredentials(), encrypted), actor.toHexString())));
+    }
+
+    private Map<String, String> replaceSubmittedSecrets(IntegrationCredential existing, Map<String, String> submitted, boolean mcp) {
+        Map<String, String> before = existing.getCredentials();
+        if (submitted == null || (submitted.isEmpty() && !mcp)) return before;
+        if (existing.getTokenType() != null) {
+            throw new ValidationException("Reconnect through OAuth to replace OAuth credentials.");
+        }
+        rejectClientOAuthFields(submitted);
+        Map<String, String> encrypted = before == null ? new HashMap<>() : new HashMap<>(before);
+        if (mcp) encrypted.keySet().removeAll(MCP_AUTH_FIELDS);
+        for (Map.Entry<String, String> entry : submitted.entrySet()) {
+            String key = entry.getKey();
+            String value = entry.getValue();
+            if (key == null || key.isBlank()) throw new ValidationException("Invalid credential field.");
+            if (MASK.equals(value)) {
+                if (before != null && before.containsKey(key)) encrypted.put(key, before.get(key));
+            } else if (value != null && !value.isBlank()) {
+                if (DESTINATION_FIELDS.contains(normalizedField(key))) {
+                    throw new ValidationException("Create a new credential to change its destination.");
                 }
+                encrypted.put(key, encryptionService.encrypt(value));
             }
-            existing.setCredentials(updatedEncrypted);
         }
-        
-        IntegrationCredential saved = repository.save(existing);
-        return maskCredentials(saved);
+        return encrypted.isEmpty() && before == null ? null : encrypted;
+    }
+
+    private static void rejectClientOAuthFields(Map<String, String> submitted) {
+        if (submitted == null) return;
+        if (submitted.keySet().stream().anyMatch(key -> key != null && OAUTH_ISSUED_FIELDS.contains(normalizedField(key)))) {
+            throw new ValidationException("OAuth credentials must be connected through OAuth.");
+        }
+    }
+
+    private static String normalizedField(String key) {
+        return key.toLowerCase(Locale.ROOT).replace("-", "").replace("_", "");
+    }
+
+    private static void requireSameMcpDestination(IntegrationCredential existing, CredentialWriteRequest request) {
+        if (!sameIfSupplied(request.mcpServerUrl(), existing.getMcpServerUrl())
+                || !sameIfSupplied(request.mcpEndpointPath(), defaultMcpPath(existing.getMcpEndpointPath()))
+                || !sameIfSupplied(request.mcpTransport(), existing.getMcpTransport() == null
+                        ? McpTransport.STREAMABLE_HTTP : existing.getMcpTransport())
+                || !sameIfSupplied(request.mcpStdioCommand(), existing.getMcpStdioCommand())
+                || !sameIfSupplied(request.mcpStdioArgs(), existing.getMcpStdioArgs() == null
+                        ? List.of() : existing.getMcpStdioArgs())) {
+            throw new ValidationException("Create a new credential to change its destination.");
+        }
+    }
+
+    private static boolean sameIfSupplied(Object submitted, Object existing) {
+        return submitted == null || Objects.equals(submitted, existing);
+    }
+
+    private static String defaultMcpPath(String path) {
+        return path == null || path.isBlank() ? "/mcp" : path;
+    }
+
+    private static IntegrationCredential requireChanged(Optional<IntegrationCredential> changed) {
+        return changed.orElseThrow(() -> new CredentialMutationRejected(CredentialMutationRejected.Reason.CONFLICT));
     }
 
     public List<IntegrationCredential> getAllCredentials() {
-        return repository.findByOrganizationId(organizationAccess.requireOrganizationId()).stream()
-                .filter(this::isVisibleToCaller)
+        String organization = organizationAccess.requireOrganizationId();
+        requireMembership(requireActor(), organization, false);
+        return repository.findByOrganizationId(organization).stream()
+                .filter(c -> organization.equals(c.getOrganizationId()))
+                .filter(this::isVisibleToTenantCaller)
                 .map(this::maskCredentials)
-                .collect(Collectors.toList());
+                .toList();
     }
 
     public List<IntegrationCredential> getCredentialsByConnector(@NonNull String connectorId) {
-        return repository.findByOrganizationIdAndConnectorId(
-                organizationAccess.requireOrganizationId(), connectorId).stream()
-                .filter(this::isVisibleToCaller)
+        String organization = organizationAccess.requireOrganizationId();
+        requireMembership(requireActor(), organization, false);
+        return repository.findByOrganizationIdAndConnectorId(organization, connectorId).stream()
+                .filter(c -> organization.equals(c.getOrganizationId()))
+                .filter(this::isVisibleToTenantCaller)
                 .map(this::maskCredentials)
-                .collect(Collectors.toList());
-    }
-
-    /** Organization-shared credentials are visible to all members; personal ones only to their owner (and platform admins). */
-    private boolean isVisibleToCaller(IntegrationCredential credential) {
-        return credential.getCredentialScope() == com.app.common.entity.CredentialScope.ORG_SHARED
-                || AuthContext.isPlatformAdmin()
-                || CredentialLookup.isCallerOwner(credential);
+                .toList();
     }
 
     public Optional<IntegrationCredential> getCredentialById(@NonNull String id) {
-        try {
-            return Optional.of(maskCredentials(findAndVerifyAccess(id)));
-        } catch (IllegalArgumentException e) {
-            return Optional.empty();
-        }
+        return findTenantCredential(id).map(this::maskCredentials);
     }
 
     public void deleteCredential(@NonNull String id) {
-        try {
-            repository.delete(findAndVerifyAccess(id));
-        } catch (IllegalArgumentException e) {
-            // ignore
+        IntegrationCredential existing = requireTenantCredential(id);
+        requireTenantManagement(existing);
+        if (!mutations.delete(existing)) {
+            throw new CredentialMutationRejected(CredentialMutationRejected.Reason.CONFLICT);
         }
     }
-    
-    /**
-     * Verifies the connection by making a call to the verifyAction endpoint.
-     */
-    public IntegrationCredential verifyConnection(@NonNull String id) {
-        IntegrationCredential credential = findAndVerifyAccess(id);
 
-        if (IntegrationCredentialTypes.MCP_SERVER.equals(credential.getType())) {
-            throw new IllegalArgumentException("Use /credentials/{id}/mcp/verify for MCP server credentials");
-        }
-        
-        Optional<ConnectorManifest> manifestOpt = connectorRegistry.findById(credential.getConnectorId());
-        if (manifestOpt.isEmpty()) {
-            credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
-            return maskCredentials(repository.save(credential));
-        }
-        
-        ConnectorManifest manifest = manifestOpt.get();
-        VerifyAction verifyAction = manifest.getVerifyAction();
-        
-        if (verifyAction == null || verifyAction.getPath() == null || verifyAction.getPath().isBlank()) {
-            // No verify action defined, assume active
-            credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ACTIVE);
-            credential.setConnectedAs("Verified Account");
-            return maskCredentials(repository.save(credential));
-        }
-        
-        try {
-            // The manifest comes from the platform registry (SYSTEM scope only). The guard is checked before
-            // any credential is attached, so a non-routable base URL never receives a token.
-            String url = manifest.getBaseUrl() + verifyAction.getPath();
-            OutboundUrlGuard.requireAllowed(url, securityProperties.isAllowPrivateOutbound());
-            HttpHeaders headers = new HttpHeaders();
-            if (verifyAction.getHeaders() != null) {
-                verifyAction.getHeaders().forEach(headers::add);
-            }
-            
-            Map<String, String> plainCreds = encryptionService.decryptMap(credential.getCredentials());
-            applyAuth(manifest, plainCreds, headers);
-            
-            HttpEntity<?> request = new HttpEntity<>(headers);
-            ResponseEntity<String> response = restTemplate.exchange(
-                    url, 
-                    HttpMethod.valueOf(verifyAction.getMethod().toUpperCase()), 
-                    request, 
-                    String.class
-            );
-            
-            if (response.getStatusCode().is2xxSuccessful()) {
-                credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ACTIVE);
-                credential.setConnectedAs("Verified Account");
-            } else {
-                credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
-            }
-        } catch (HttpStatusCodeException e) {
-            // Upstream bodies, status text and exception causes may contain echoed credentials.
-            log.error("Credential verification failed: HTTP {}", e.getStatusCode().value());
-            if (e.getStatusCode().is4xxClientError()) {
-                credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.REVOKED);
-            } else {
-                credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
-            }
-        } catch (Exception e) {
-            log.error("Credential verification failed: UNAVAILABLE");
-            credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
-        }
-        
-        return maskCredentials(repository.save(credential));
+    public IntegrationCredential verifyConnection(@NonNull String id) {
+        requireTenantManagement(requireTenantCredential(id));
+        // A registry URL (even SYSTEM scope) and generic HTTP client do not prove
+        // the credential's approved origin or prevent redirect-based forwarding.
+        throw new CredentialMutationRejected(CredentialMutationRejected.Reason.UNAVAILABLE);
     }
 
     public IntegrationCredential verifyMcpConnection(@NonNull String id) {
-        IntegrationCredential credential = findAndVerifyAccess(id);
+        IntegrationCredential credential = requireTenantCredential(id);
+        requireTenantManagement(credential);
         requireMcpServerCredential(credential);
+        requireMcpDiscoveryAvailable(credential);
 
+        ConnectionStatus result;
+        String connectedAs = null;
         try {
             Map<String, String> plainCreds = encryptionService.decryptMap(credential.getCredentials());
             List<McpToolDescriptor> tools = mcpToolDiscoveryService.listTools(credential, plainCreds);
-            credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ACTIVE);
-            credential.setConnectedAs(tools.size() + " tools available");
+            result = ConnectionStatus.ACTIVE;
+            connectedAs = tools.size() + " tools available";
         } catch (Exception e) {
             log.error("MCP credential verification failed: UNAVAILABLE");
-            credential.setConnectionStatus(com.app.common.entity.ConnectionStatus.ERROR);
-            credential.setConnectedAs(null);
+            result = ConnectionStatus.ERROR;
         }
 
-        return maskCredentials(repository.save(credential));
+        return persistVerification(credential, result, connectedAs);
+    }
+
+    private IntegrationCredential persistVerification(IntegrationCredential expected, ConnectionStatus status, String connectedAs) {
+        ObjectId actor = requireTenantManagement(expected);
+        return maskCredentials(requireChanged(mutations.verify(expected, status, connectedAs, actor.toHexString())));
     }
 
     public List<McpToolDescriptor> listMcpTools(@NonNull String id) {
-        IntegrationCredential credential = findAndVerifyAccess(id);
+        IntegrationCredential credential = requireTenantCredential(id);
         requireMcpServerCredential(credential);
+        requireMcpDiscoveryAvailable(credential);
         Map<String, String> plainCreds = encryptionService.decryptMap(credential.getCredentials());
         return mcpToolDiscoveryService.listTools(credential, plainCreds);
+    }
+
+    private void requireMcpDiscoveryAvailable(IntegrationCredential credential) {
+        if (authProperties.getMode() != AuthMode.DEMO) {
+            throw new CredentialMutationRejected(CredentialMutationRejected.Reason.UNAVAILABLE);
+        }
+        validateMcpFields(credential);
+        if (credential.getMcpTransport() != McpTransport.STDIO) {
+            OutboundUrlGuard.requireAllowed(credential.getMcpServerUrl(), securityProperties.isAllowPrivateOutbound());
+        }
     }
 
     void validateMcpFields(@NonNull IntegrationCredential credential) {
@@ -354,6 +446,35 @@ public class IntegrationCredentialService {
         if (uri.getHost() == null || uri.getHost().isBlank()) {
             throw new IllegalArgumentException("MCP server URL must include a valid host");
         }
+        if (!safeMcpUri(uri) || !safeMcpPath(credential.getMcpEndpointPath())) {
+            throw new ValidationException("MCP destinations cannot contain credentials, queries, fragments or an absolute endpoint path.");
+        }
+    }
+
+    private static boolean safeMcpUri(URI uri) {
+        return uri.getHost() != null && uri.getRawUserInfo() == null && uri.getRawQuery() == null
+                && uri.getRawFragment() == null && ("https".equalsIgnoreCase(uri.getScheme())
+                    || "http".equalsIgnoreCase(uri.getScheme()));
+    }
+
+    private static boolean safeMcpPath(String path) {
+        if (path == null || !path.startsWith("/") || path.startsWith("//")) return false;
+        try {
+            URI uri = URI.create(path);
+            return !uri.isAbsolute() && uri.getRawAuthority() == null && uri.getRawQuery() == null
+                    && uri.getRawFragment() == null && path.equals(uri.normalize().getRawPath());
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    private static String safeMcpUrlForResponse(String value) {
+        if (value == null) return null;
+        try {
+            return safeMcpUri(URI.create(value.trim())) ? value : null;
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
     }
 
     private void applyMcpDefaults(@NonNull IntegrationCredential credential) {
@@ -373,45 +494,7 @@ public class IntegrationCredentialService {
             throw new IllegalArgumentException("Credential is not an MCP server connection");
         }
     }
-    
-    private void applyAuth(ConnectorManifest manifest, Map<String, String> creds, HttpHeaders headers) {
-        if (manifest.getAuthType() == ConnectorAuthType.NONE || creds == null) {
-            return;
-        }
 
-        switch (manifest.getAuthType()) {
-            case BEARER_TOKEN -> {
-                String token = creds.get("token");
-                if (token != null) {
-                    String prefix = manifest.getAuthHeaderPrefix() != null ? manifest.getAuthHeaderPrefix() : "Bearer ";
-                    headers.add(HttpHeaders.AUTHORIZATION, prefix + token);
-                }
-            }
-            case API_KEY -> {
-                String headerName = manifest.getAuthHeaderName();
-                if (headerName != null && creds.get("apiKey") != null) {
-                    headers.add(headerName, creds.get("apiKey"));
-                }
-            }
-            case BASIC_AUTH -> {
-                String username = creds.get("username");
-                String password = creds.get("password");
-                if (username != null && password != null) {
-                    String encoded = Base64.getEncoder().encodeToString(
-                            (username + ":" + password).getBytes());
-                    headers.add(HttpHeaders.AUTHORIZATION, "Basic " + encoded);
-                }
-            }
-            case CUSTOM_HEADER, OAUTH2 -> {
-                if (manifest.getAuthType() == ConnectorAuthType.OAUTH2 && creds.containsKey("access_token")) {
-                    headers.add(HttpHeaders.AUTHORIZATION, "Bearer " + creds.get("access_token"));
-                } else {
-                    creds.forEach(headers::add);
-                }
-            }
-        }
-    }
-    
     /**
      * Masks the credentials map for returning to the UI.
      * We don't send the encrypted strings to the UI either, just a mask.
@@ -430,12 +513,14 @@ public class IntegrationCredentialService {
         masked.setUserId(original.getUserId());
         masked.setLastUsedAt(original.getLastUsedAt());
         masked.setCredentialScope(original.getCredentialScope());
-        masked.setMcpServerUrl(original.getMcpServerUrl());
-        masked.setMcpEndpointPath(original.getMcpEndpointPath());
+        masked.setMcpServerUrl(safeMcpUrlForResponse(original.getMcpServerUrl()));
+        masked.setMcpEndpointPath(safeMcpPath(original.getMcpEndpointPath()) ? original.getMcpEndpointPath() : null);
         masked.setMcpTransport(original.getMcpTransport());
-        masked.setMcpStdioCommand(original.getMcpStdioCommand());
-        masked.setMcpStdioArgs(original.getMcpStdioArgs());
-        
+        if (AuthContext.isPlatformAdmin()) {
+            masked.setMcpStdioCommand(original.getMcpStdioCommand());
+            masked.setMcpStdioArgs(original.getMcpStdioArgs());
+        }
+
         if (original.getCredentials() != null) {
             Map<String, String> maskedMap = new HashMap<>();
             original.getCredentials().keySet().forEach(k -> maskedMap.put(k, "********"));

@@ -18,7 +18,6 @@ import com.app.persistence.repository.AuthSessionRepository;
 import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.FormRegistrationRepository;
 import com.app.persistence.repository.FormSubmissionRepository;
-import com.app.persistence.repository.IntegrationCredentialRepository;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.OAuthStateRepository;
 import com.app.persistence.repository.OrganizationMembershipRepository;
@@ -75,7 +74,6 @@ class DataMigrationStartupRunnerTest {
     @Mock private TriggerRegistrationRepository triggerRegistrationRepository;
     @Mock private TriggerActivationService triggerActivationService;
     @Mock private FormRegistrationService formRegistrationService;
-    @Mock private IntegrationCredentialRepository credentialRepository;
     @Mock private IntegrationRepository integrationRepository;
     @Mock private FormRegistrationRepository formRegistrationRepository;
     @Mock private FormSubmissionRepository formSubmissionRepository;
@@ -110,7 +108,6 @@ class DataMigrationStartupRunnerTest {
                 triggerRegistrationRepository,
                 triggerActivationService,
                 formRegistrationService,
-                credentialRepository,
                 integrationRepository,
                 formRegistrationRepository,
                 formSubmissionRepository,
@@ -140,7 +137,7 @@ class DataMigrationStartupRunnerTest {
         runner.runMigrations();
         verify(securePinVerifier, times(2)).verify();
         verify(workflowDefinitionRepository, never()).findAll();
-        verifyNoInteractions(userAccountRepository, membershipRepository, credentialRepository,
+        verifyNoInteractions(userAccountRepository, membershipRepository,
                 integrationRepository, authSessionRepository, triggerActivationService);
         verify(organizationRepository, never()).save(any());
         verify(workflowDefinitionRepository, never()).save(any());

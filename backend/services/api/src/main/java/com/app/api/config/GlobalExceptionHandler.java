@@ -1,6 +1,7 @@
 package com.app.api.config;
 
 import com.app.api.dto.ApiErrorResponse;
+import com.app.api.exception.CredentialMutationRejected;
 import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.exception.RootAdmissionUnavailableException;
 import com.app.api.exception.SourceWriterUnavailableException;
@@ -282,6 +283,19 @@ public class GlobalExceptionHandler {
                 .header("Referrer-Policy", "no-referrer")
                 .header("Cross-Origin-Resource-Policy", "same-origin")
                 .body(response);
+    }
+
+    @ExceptionHandler(CredentialMutationRejected.class)
+    public ResponseEntity<ApiErrorResponse> handleCredentialMutationRejected(CredentialMutationRejected ex) {
+        HttpStatus status = ex.reason() == CredentialMutationRejected.Reason.CONFLICT
+                ? HttpStatus.CONFLICT : HttpStatus.SERVICE_UNAVAILABLE;
+        ApiErrorResponse response = ApiErrorResponse.builder()
+                .status(ResponseStatus.FAILURE)
+                .errorCode("CREDENTIAL_WRITE_" + ex.reason().name())
+                .error(status.getReasonPhrase())
+                .message(ex.getMessage())
+                .build();
+        return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).body(response);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
