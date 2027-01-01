@@ -1,7 +1,7 @@
 package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
-import com.app.common.model.trigger.FormEnvironment;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoWriteException;
 import com.mongodb.client.MongoClients;
@@ -25,7 +25,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class FormShareMongoIT {
     @Test
-    void actualSourceAndTenantGuardsScopeHashedSharesAndCommitCanonicalAuditWithRevocation() {
+    void actualSourceAndTenantGuardsScopeHashedSharesAndCommitCanonicalAuditWithRevocation() throws Exception {
         assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
         String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
         assertNotNull(port);
@@ -100,11 +100,15 @@ class FormShareMongoIT {
                 var guards = db.getCollection(ScopedSourceWriteFence.COLLECTION);
                 guards.insertMany(List.of(guard("actor:" + actor.toHexString()), guard("actor:" + admin.toHexString()),
                         guard("actor:" + other.toHexString()), guard("org:" + org), guard("org:" + foreignOrg.toHexString())));
-                Document trigger = new Document("type", "FORM").append("form", new Document("active", true).append("slug", "example"));
+                Document trigger = TestFormLandingProjectionTest.form(List.of(
+                        TestFormLandingProjectionTest.field("email", "EMAIL", "Email address").append("required", true),
+                        TestFormLandingProjectionTest.field("choice", "SELECT", "Choose one").append("options", List.of("One", "Two"))))
+                        .get("trigger", Document.class);
                 var definitions = db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
                 definitions.insertOne(new Document("_id", workflowId).append("organizationId", org)
                         .append("status", "DRAFT").append("draftVersion", 3).append("name", "Original draft")
-                        .append("tasks", List.of(new Document("taskId", "t1"))).append("trigger", trigger));
+                        .append("tasks", List.of(new Document("taskId", "t1").append("credentials", "fixture-graph-secret")))
+                        .append("variables", new Document("private", "fixture-variable-secret")).append("trigger", trigger));
                 var registrations = db.getCollection(CollectionNames.FORM_REGISTRATIONS);
                 registrations.insertOne(new Document("_id", reg).append("organizationId", org)
                         .append("workflowDefinitionId", workflow).append("environment", "TEST")
@@ -126,6 +130,23 @@ class FormShareMongoIT {
                 // Synthetic isolated positive fixture only; no runtime provisioning exists.
                 guards.updateMany(new Document(), set("state", "READY"));
                 assertEquals(Decision.DENIED, store.issueCurrentDraft(issuer, workflow, reg, defaultExpiry).decision());
+
+                // Unsupported configured form: deny issuance before snapshot/pointer/grant/audit.
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.authMode", "ORG_MEMBER"));
+                var restricted = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                assertEquals(Decision.DENIED, restricted.decision());
+                assertNull(restricted.bearer());
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.authMode", "PUBLIC"));
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.captchaEnabled", true));
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.captchaEnabled", false));
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.landingPage.pages.0.fields.0.defaultValue", "fixture-hidden-default"));
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.landingPage.pages.0.fields.0.defaultValue", null));
+                assertEquals(1, snapshots.countDocuments());
+                assertEquals(0, pins.countDocuments());
+                assertEquals(0, grants.countDocuments());
+                assertEquals(0, journal.countDocuments());
 
                 // Force the final grant-audit insert to fail, after capture, staged pointer
                 // and capture-event inserts. Verify the single transaction rolls all back.
@@ -160,7 +181,6 @@ class FormShareMongoIT {
                 assertEquals(Decision.ISSUED, first.decision());
                 assertNull(first.metadata().expiresAt());
                 String share = first.metadata().shareId(), bearer = first.bearer(), snapshot = first.metadata().revisionId();
-                var scope = new TestFormSharePolicy.Scope(org, workflow, FormEnvironment.TEST, reg, snapshot);
                 assertEquals(snapshot, pins.find(eq("_id", reg)).first().getString("snapshotId"));
                 assertEquals("Original draft", snapshots.find(eq("_id", snapshot)).first().getString("name"));
                 assertEquals(1, journal.countDocuments(eq("action", "TEST_DRAFT_SNAPSHOT_CAPTURED")));
@@ -180,46 +200,101 @@ class FormShareMongoIT {
                 assertThrows(MongoWriteException.class, () -> grants.insertOne(new Document(persisted)
                         .append("_id", UUID.randomUUID().toString())));
                 assertEquals(Decision.DENIED, store.issueCurrentDraft(foreign, workflow, reg, never).decision());
-                assertEquals(Decision.DENIED, store.verify(new TestFormSharePolicy.Scope(org, workflow,
-                        FormEnvironment.TEST, reg, UUID.randomUUID().toString()), bearer).decision());
-                var authorized = store.verify(scope, bearer);
+                assertEquals(Decision.DENIED, store.readLanding("other-form", bearer, newLandingOperation()).decision());
+                var operation = newLandingOperation();
+                var authorized = store.readLanding("example", bearer, operation);
                 assertEquals(Decision.ACCESS_AUTHORIZED, authorized.decision());
-                assertEquals(snapshot, authorized.testDraftSnapshotId());
+                assertEquals("Original draft", authorized.landing().workflowName());
+                assertEquals(2, authorized.landing().page().fields().size());
+                assertEquals("email", authorized.landing().page().fields().getFirst().key());
+                String json = new ObjectMapper().writeValueAsString(authorized.landing());
+                assertFalse(json.contains("fixture-graph-secret"));
+                assertFalse(json.contains("fixture-variable-secret"));
+                assertFalse(json.contains("fixture-hidden-default"));
+                assertFalse(json.contains("tokenHash"));
+                assertFalse(json.contains(bearer));
+                assertFalse(json.contains(snapshot));
+                assertFalse(json.contains(share));
+                assertFalse(json.contains("tasks"));
+                assertFalse(json.contains("variables"));
+                assertFalse(json.contains("redirectUrl"));
+                assertFalse(json.contains("sessionToken"));
+                var replayLanding = store.readLanding("example", bearer, operation);
+                assertEquals(Decision.DENIED, replayLanding.decision());
+                assertNull(replayLanding.landing());
                 var access = journal.find(eq("action", "TEST_FORM_SHARE_ACCESS_AUTHORIZED")).first();
                 assertNotNull(access);
                 assertEquals("EXTERNAL_SHARE", access.getString("actorKind"));
                 assertEquals(share, access.getString("actorRef"));
                 assertFalse(access.containsKey("workflowVersion"));
+                assertEquals(operation.id(), access.getString("operationId"));
+                assertFalse(access.toJson().contains("Email address"));
+                assertFalse(access.toJson().contains(bearer));
+                assertFalse(access.toJson().contains(persisted.getString("tokenHash")));
+                // Audit conflict after projection: no page can cross a failed commit.
+                var duplicateLanding = newLandingOperation();
+                String landingConflict = UUID.randomUUID().toString();
+                journal.insertOne(new Document("_id", landingConflict).append("eventId", landingConflict)
+                        .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                        .append("operationEventKey", hmac.digest("test-form-share-audit-v1", org,
+                                "TEST_FORM_SHARE_ACCESS_AUTHORIZED", duplicateLanding.id())));
+                long beforeLandingSerial = guards.find(eq("_id", "org:" + org)).first().getLong("serialization");
+                long beforeLandingDelivery = delivery.countDocuments();
+                var failedLanding = store.readLanding("example", bearer, duplicateLanding);
+                assertEquals(Decision.UNAVAILABLE, failedLanding.decision());
+                assertNull(failedLanding.landing());
+                assertEquals(beforeLandingSerial, guards.find(eq("_id", "org:" + org)).first().getLong("serialization"));
+                assertEquals(beforeLandingDelivery, delivery.countDocuments());
+                journal.deleteOne(eq("_id", landingConflict));
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, duplicateLanding).decision());
+                var uncertainLanding = TestFormShareStore.committedLanding(new AdmissionTransactionRunner.Uncertain<>());
+                assertEquals(Decision.RECONCILIATION_REQUIRED, uncertainLanding.decision());
+                assertNull(uncertainLanding.landing());
+
+                // Test-only tampering proves an unsupported stored landing cannot leak default data.
+                long beforeUnsupported = journal.countDocuments();
+                snapshots.updateOne(eq("_id", snapshot), set("trigger.form.landingPage.pages.0.fields.0.defaultValue", "fixture-secret"));
+                var unsupportedLanding = store.readLanding("example", bearer, newLandingOperation());
+                assertEquals(Decision.DENIED, unsupportedLanding.decision());
+                assertNull(unsupportedLanding.landing());
+                assertEquals(beforeUnsupported, journal.countDocuments());
+                snapshots.updateOne(eq("_id", snapshot), set("trigger.form.landingPage.pages.0.fields.0.defaultValue", null));
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.authMode", "ORG_MEMBER"));
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.authMode", "PUBLIC"));
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.captchaEnabled", true));
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
+                definitions.updateOne(eq("_id", workflowId), set("trigger.form.captchaEnabled", false));
                 db.getCollection(AcceptedRootPublication.SCHEMA).deleteOne(eq("_id", SOURCE_CUTOVER));
-                assertEquals(Decision.UNAVAILABLE, store.verify(scope, bearer).decision());
+                assertEquals(Decision.UNAVAILABLE, store.readLanding("example", bearer, newLandingOperation()).decision());
                 assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
                 db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(TestFormShareStore.sourceCutoverContract());
                 // Direct fixture mutations simulate current source changes, not a certified writer.
                 definitions.updateOne(eq("_id", workflowId), set("draftVersion", 4));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 definitions.updateOne(eq("_id", workflowId), set("draftVersion", 3));
                 registrations.updateOne(eq("_id", reg), set("active", false));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 registrations.updateOne(eq("_id", reg), set("active", true));
                 registrations.updateOne(eq("_id", reg), set("sourceDraftVersion", null));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 registrations.updateOne(eq("_id", reg), set("sourceDraftVersion", 3));
                 registrations.updateOne(eq("_id", reg), set("slug", "other-test"));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 registrations.updateOne(eq("_id", reg), set("slug", "example-test"));
                 db.getCollection(SNAPSHOTS).updateOne(eq("_id", snapshot), set("registrationId", UUID.randomUUID().toString()));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 db.getCollection(SNAPSHOTS).updateOne(eq("_id", snapshot), set("registrationId", reg));
                 // Even a same-ID old-schema row cannot authorize a missing dedicated snapshot.
                 Document dedicated = db.getCollection(SNAPSHOTS).find(eq("_id", snapshot)).first();
                 assertNotNull(dedicated);
                 db.getCollection(CollectionNames.WORKFLOW_VERSIONS).insertOne(new Document(dedicated).append("version", 7));
                 db.getCollection(SNAPSHOTS).deleteOne(eq("_id", snapshot));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 db.getCollection(SNAPSHOTS).insertOne(dedicated);
                 organizations.updateOne(eq("_id", orgId), set("settings.testFormExternalShare",
                         new Document("enabled", true).append("revision", 2L).append("maximumLifetimeSeconds", 3600L)));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, never).decision());
                 var second = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
                 assertEquals(Decision.ISSUED, second.decision());
@@ -227,7 +302,7 @@ class FormShareMongoIT {
                 assertEquals(snapshot, second.metadata().revisionId());
                 assertEquals(2, snapshots.countDocuments()); // schema + reused graph, not one per link
                 assertEquals(1, journal.countDocuments(eq("action", "TEST_DRAFT_SNAPSHOT_CAPTURED")));
-                assertEquals(Decision.ACCESS_AUTHORIZED, store.verify(scope, second.bearer()).decision());
+                assertEquals(Decision.ACCESS_AUTHORIZED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
                 assertEquals(Decision.DENIED, store.revoke(issuer, workflow, second.metadata().shareId()));
                 assertEquals(Decision.DENIED, store.revoke(foreign, workflow, share));
                 assertEquals(1, store.list(issuer, workflow, null, 100, newListOperation()).rows().size());
@@ -308,15 +383,15 @@ class FormShareMongoIT {
                 assertFalse(journal.find(eq("action", "TEST_FORM_SHARE_REVOKED")).first().containsKey("workflowVersion"));
                 // Loosening policy cannot restore an individually revoked link.
                 organizations.updateOne(eq("_id", orgId), set("settings.testFormExternalShare", policy));
-                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
-                assertEquals(Decision.ACCESS_AUTHORIZED, store.verify(scope, second.bearer()).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
+                assertEquals(Decision.ACCESS_AUTHORIZED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
                 assertEquals(journal.countDocuments(), delivery.countDocuments());
                 assertFalse(store.list(orgAdmin, workflow, null, 100, newListOperation()).toString().contains(second.bearer()));
 
                 // An actual new saved draft must invalidate old links before replacement.
                 definitions.updateOne(eq("_id", workflowId), new Document("$set",
                         new Document("draftVersion", 4).append("name", "Edited draft")));
-                assertEquals(Decision.DENIED, store.verify(scope, second.bearer()).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
                 assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
                 registrations.updateOne(eq("_id", reg), set("sourceDraftVersion", 4));
                 // An ambiguous existing snapshot cannot be overwritten even if current source advanced.
@@ -337,10 +412,11 @@ class FormShareMongoIT {
                 assertEquals("Edited draft", snapshots.find(eq("_id", editedSnapshot)).first().getString("name"));
                 assertEquals(3, snapshots.countDocuments());
                 assertEquals(2, journal.countDocuments(eq("action", "TEST_DRAFT_SNAPSHOT_CAPTURED")));
-                assertEquals(Decision.DENIED, store.verify(scope, second.bearer()).decision());
-                var editedScope = new TestFormSharePolicy.Scope(org, workflow, FormEnvironment.TEST, reg, editedSnapshot);
-                assertEquals(Decision.ACCESS_AUTHORIZED, store.verify(editedScope, edited.bearer()).decision());
-                assertEquals(Decision.DENIED, store.verify(editedScope, second.bearer()).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
+                var editedLanding = store.readLanding("example", edited.bearer(), newLandingOperation());
+                assertEquals(Decision.ACCESS_AUTHORIZED, editedLanding.decision());
+                assertEquals("Edited draft", editedLanding.landing().workflowName());
+                assertEquals(Decision.DENIED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
                 assertEquals(journal.countDocuments(), delivery.countDocuments());
             } finally {
                 assertTrue(name.startsWith("wap_qa_test_share_"));

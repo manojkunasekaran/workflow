@@ -75,7 +75,20 @@ final class TestFormShareStore {
         @Override public String toString() { return "TestShareIssueOutcome[" + decision + "]"; }
     }
     record ListOutcome(Decision decision, List<ShareMetadata> rows, String nextCursor) {}
-    record AccessOutcome(Decision decision, String shareId, String testDraftSnapshotId) {}
+    record LandingOutcome(Decision decision, TestFormLandingProjection.View landing) {
+        @Override public String toString() { return "TestShareLandingOutcome[" + decision + "]"; }
+    }
+
+    static final class LandingOperation {
+        private final String id = UUID.randomUUID().toString();
+        private final AtomicBoolean used = new AtomicBoolean();
+        private LandingOperation() {}
+        String id() { return id; }
+        boolean consume() { return used.compareAndSet(false, true); }
+        @Override public String toString() { return "TestShareLandingOperation[redacted]"; }
+    }
+
+    static LandingOperation newLandingOperation() { return new LandingOperation(); }
 
     /**
      * Server-created, in-process one-use identity. Never accept an ID from an HTTP
@@ -113,6 +126,15 @@ final class TestFormShareStore {
             var policy = policy(session, org);
             var source = currentSource(session, org, workflowId, registrationId, now);
             if (policy == null || source == null || !policy.rules().externalEnabled()) return noIssue(Decision.DENIED);
+            // Do not issue a link that the bounded external presentation cannot
+            // serve. This is a same-session preflight, never a mutable graph response.
+            TestFormLandingProjection.View expectedLanding;
+            try {
+                expectedLanding = TestFormLandingProjection.project(landingSource(session,
+                        CollectionNames.WORKFLOW_DEFINITIONS, workflowId));
+            } catch (TestFormLandingProjection.UnsupportedForm unsupported) {
+                return noIssue(Decision.DENIED);
+            }
 
             Document row = pointerRow(session, registrationId);
             Pin prior = row == null ? null : parsePin(row, org, workflowId, registrationId);
@@ -142,6 +164,8 @@ final class TestFormShareStore {
                         && source.draftVersion() == captured.sourceDraftVersion()
                         && source.registrationUpdatedAt().toInstant().equals(captured.registrationUpdatedAt())
                         && snapshotMatches(session, pin));
+                require(expectedLanding.equals(TestFormLandingProjection.project(
+                        landingSource(session, SNAPSHOTS, pin.snapshotId()))));
                 publishPin(session, row, pin);
                 String captureKey = hmac.digest("test-form-share-capture-audit-v1", org,
                         workflowId, registrationId, pin.snapshotId());
@@ -149,6 +173,8 @@ final class TestFormShareStore {
                         "TEST_DRAFT_SNAPSHOT_CAPTURED", "USER", context.actor().toHexString(), captureKey,
                         pin.snapshotId(), policy.revision(), now);
             } else {
+                require(expectedLanding.equals(TestFormLandingProjection.project(
+                        landingSource(session, SNAPSHOTS, pin.snapshotId()))));
                 fence.fenceAdmission(session, context.actor(), org);
             }
 
@@ -241,37 +267,60 @@ final class TestFormShareStore {
     }
 
     /**
-     * Records only a committed authorization observation, not network delivery or a
-     * transferable execution grant. The future view/start/step route must compose
-     * actual immutable-snapshot read/admission/side effects in the same fenced
-     * transaction instead of trusting this method's result after commit.
+     * External TEST landing: derive trusted resource scope from the unique stored
+     * bearer digest, match the canonical public path slug, validate current policy
+     * and exact pin, and project ONLY the immutable landing page in the same
+     * transaction as the organization fence and canonical access record.
+     * This is not a transferable execution authorization or a network-view receipt.
      */
-    AccessOutcome verify(TestFormSharePolicy.Scope scope, String bearer) {
-        if (!valid(scope)) return noAccess(Decision.DENIED);
+    LandingOutcome readLanding(String publicSlug, String bearer, LandingOperation operation) {
+        if (operation == null || !operation.consume() || !canonicalPublicSlug(publicSlug))
+            return noLanding(Decision.DENIED);
         String hash = TestFormSharePolicy.lookupHash(bearer);
-        if (hash == null) return noAccess(Decision.DENIED);
-        if (!schemaIndexes()) return noAccess(Decision.UNAVAILABLE);
+        if (hash == null) return noLanding(Decision.DENIED);
+        if (!schemaIndexes()) return noLanding(Decision.UNAVAILABLE);
         var result = runner.run((session, now) -> {
             requireMarker(session);
             requireSourceCutover(session);
-            var policy = policy(session, scope.organizationId());
-            var pin = pin(session, scope, now);
-            if (policy == null || pin == null) return noAccess(Decision.DENIED);
-            var row = db.getCollection(GRANTS).find(session, and(eq("tokenHash", hash),
-                            eq("organizationId", scope.organizationId()), eq("workflowId", scope.workflowId()),
-                            eq("registrationId", scope.registrationId()), eq("revisionId", scope.revisionId())))
+            var row = db.getCollection(GRANTS).find(session, eq("tokenHash", hash))
                     .collation(BINARY).hintString(TOKEN_INDEX).maxTime(5, TimeUnit.SECONDS).first();
-            if (row == null) return noAccess(Decision.DENIED);
+            if (row == null) return noLanding(Decision.DENIED);
             var grant = parseGrant(row);
-            if (!TestFormSharePolicy.matches(grant, bearer, scope, policy.rules(), now)) return noAccess(Decision.DENIED);
+            var scope = grant.scope();
+            var policy = policy(session, scope.organizationId());
+            if (policy == null || !TestFormSharePolicy.matches(grant, bearer, scope, policy.rules(), now))
+                return noLanding(Decision.DENIED);
+            var pin = pin(session, scope, now);
+            if (pin == null || !pin.source().slug().equals(FormSlugUtils.registrationSlug(publicSlug, FormEnvironment.TEST)))
+                return noLanding(Decision.DENIED);
+            TestFormLandingProjection.View view;
+            try {
+                view = TestFormLandingProjection.project(landingSource(session, SNAPSHOTS, pin.snapshotId()));
+            } catch (TestFormLandingProjection.UnsupportedForm unsupported) {
+                return noLanding(Decision.DENIED);
+            }
             fence.fenceOrganizationAdmission(session, scope.organizationId());
             // Actor is the specific external capability, never the issuing user.
             journal(session, "TEST_FORM_SHARE_ACCESS_AUTHORIZED", grant, "EXTERNAL_SHARE", grant.shareId(),
-                    policy.revision(), now, UUID.randomUUID().toString());
-            return new AccessOutcome(Decision.ACCESS_AUTHORIZED, grant.shareId(), pin.snapshotId());
+                    policy.revision(), now, operation.id());
+            return new LandingOutcome(Decision.ACCESS_AUTHORIZED, view);
         });
-        if (result instanceof AdmissionTransactionRunner.Committed<AccessOutcome> committed) return committed.value();
-        return noAccess(failed(result));
+        return committedLanding(result);
+    }
+
+    static LandingOutcome committedLanding(AdmissionTransactionRunner.Result<LandingOutcome> result) {
+        if (result instanceof AdmissionTransactionRunner.Committed<LandingOutcome> committed) return committed.value();
+        return noLanding(failed(result));
+    }
+
+    private static boolean canonicalPublicSlug(String slug) {
+        return slug != null && slug.matches("[a-z0-9-]{1,128}");
+    }
+
+    /** Project only the landing source, never load tasks, variables, or integration data here. */
+    private Document landingSource(ClientSession session, String collection, String id) {
+        return exactId(session, collection, id, include("_id", "name", "trigger.type", "trigger.form.active",
+                "trigger.form.authMode", "trigger.form.captchaEnabled", "trigger.form.landingPage"));
     }
 
     private record PolicyRead(TestFormSharePolicy.Policy rules, long revision) {}
@@ -341,7 +390,7 @@ final class TestFormShareStore {
                 || !(registration.get("slug") instanceof String slug) || slug.isBlank()) return null;
         var definition = exactId(session, CollectionNames.WORKFLOW_DEFINITIONS, workflowId,
                 include("_id", "organizationId", "status", "draftVersion", "trigger.type", "trigger.form.active",
-                        "trigger.form.slug"));
+                        "trigger.form.slug", "trigger.form.authMode", "trigger.form.captchaEnabled"));
         if (definition == null || !org.equals(definition.get("organizationId"))
                 || !Integer.valueOf(draft).equals(definition.get("draftVersion"))
                 || !("DRAFT".equals(definition.get("status")) || "PUBLISHED".equals(definition.get("status")))
@@ -349,6 +398,8 @@ final class TestFormShareStore {
                 || !(definition.get("trigger") instanceof Document trigger)
                 || !(trigger.get("form") instanceof Document form)
                 || !(form.get("slug") instanceof String formSlug) || formSlug.isBlank()
+                || (form.get("authMode") != null && !"PUBLIC".equals(form.get("authMode")))
+                || (form.get("captchaEnabled") != null && !Boolean.FALSE.equals(form.get("captchaEnabled")))
                 || !slug.equals(FormSlugUtils.registrationSlug(formSlug, FormEnvironment.TEST))) return null;
         return new CurrentSource(draft, updatedAt, slug);
     }
@@ -580,7 +631,7 @@ final class TestFormShareStore {
         return result instanceof AdmissionTransactionRunner.Uncertain<?> ? Decision.RECONCILIATION_REQUIRED : Decision.UNAVAILABLE;
     }
     private static IssueOutcome noIssue(Decision decision) { return new IssueOutcome(decision, null, null); }
-    private static AccessOutcome noAccess(Decision decision) { return new AccessOutcome(decision, null, null); }
+    private static LandingOutcome noLanding(Decision decision) { return new LandingOutcome(decision, null); }
     private static ListOutcome noList(Decision decision) { return new ListOutcome(decision, List.of(), null); }
     private static void require(boolean value) {
         if (!value) throw new IllegalStateException("TEST form share storage unavailable");
