@@ -33,6 +33,8 @@ import com.app.common.constant.ExecutionType;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.model.trigger.TriggerType;
+import com.app.common.model.trigger.WebhookInboundConfig;
+import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.messaging.dispatch.ExecutionMessageDispatcherRegistry;
 import com.app.persistence.repository.*;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
@@ -359,8 +361,12 @@ class ManualAdmissionCutoverContractTest {
         var webhookLogs = mock(TriggerWebhookLogRepository.class);
         var urlBuilder = mock(WebhookUrlBuilder.class);
         var webhook = new WebhookInboundExecutionService(service, dedup, mapper, webhookRegistrations,
-                webhookLogs, urlBuilder, properties);
-        assertThrows(RootAdmissionUnavailableException.class, () -> webhook.processInbound(null, new byte[0]));
+                webhookLogs, urlBuilder);
+        var verified = WebhookInboundResolver.ResolvedWebhookInbound.builder()
+                .triggerType(TriggerType.WEBHOOK)
+                .inbound(WebhookInboundConfig.builder().verificationMode(WebhookVerificationMode.HMAC_SHA256).build())
+                .build();
+        assertThrows(RootAdmissionUnavailableException.class, () -> webhook.processInbound(verified, new byte[0]));
         verifyNoInteractions(dedup, mapper, webhookRegistrations, webhookLogs, urlBuilder);
         assertNoExecutionWork();
     }
