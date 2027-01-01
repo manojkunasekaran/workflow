@@ -206,6 +206,9 @@ jobs:
       - name: Strict lint for human action approval boundary
         run: yarn eslint src/features/executions/HumanTaskRespondForm.tsx src/features/executions/__tests__/HumanTaskRespondForm.test.tsx src/features/workflow-studio/task-type-schema/humanTask.ts src/features/workflow-studio/task-type-schema/plugins/humanTaskPlugin.ts --max-warnings 0
 
+      - name: Strict lint for guarded membership change UX
+        run: yarn eslint src/api/orgMembersApi.ts src/api/__tests__/orgMembersApi.test.ts src/features/settings/components/OrgMembersSettings.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

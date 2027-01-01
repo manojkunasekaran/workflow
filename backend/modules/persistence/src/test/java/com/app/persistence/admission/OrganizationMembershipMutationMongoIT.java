@@ -204,6 +204,27 @@ class OrganizationMembershipMutationMongoIT {
                 assertEquals(3L, journal.countDocuments());
                 assertEquals(3L, delivery.countDocuments());
 
+                // Exercise the public product adapter itself against the same real replica-set.
+                // It generates its operation IDs internally; no HTTP/request ID authority is accepted.
+                var adapter = new GuardedOrganizationMembershipWriter(client, name, clock, limits, key);
+                boolean aSurvives = "ORGANIZATION_ADMIN".equals(members.find(eq("_id", membershipA)).first().getString("role"));
+                ObjectId activeAdmin = aSurvives ? adminA : adminB;
+                String activeHash = aSurvives ? hashA : hashB;
+                ObjectId otherMembership = aSurvives ? membershipB : membershipA;
+                assertEquals(GuardedOrganizationMembershipWriter.Status.DENIED,
+                        adapter.revoke(activeAdmin, org, activeHash, foreignMembership.toHexString(), OrganizationRole.MEMBER).status());
+                var adapterPromotion = adapter.changeRole(activeAdmin, org, activeHash,
+                        otherMembership.toHexString(), OrganizationRole.MEMBER, OrganizationRole.ORGANIZATION_ADMIN);
+                assertEquals(GuardedOrganizationMembershipWriter.Status.ACCEPTED, adapterPromotion.status());
+                assertEquals("ORGANIZATION_MEMBER_ROLE_CHANGED", journal.find(eq("_id", adapterPromotion.eventId())).first().getString("action"));
+                var adapterRevocation = adapter.revoke(activeAdmin, org, activeHash,
+                        otherMembership.toHexString(), OrganizationRole.ORGANIZATION_ADMIN);
+                assertEquals(GuardedOrganizationMembershipWriter.Status.ACCEPTED, adapterRevocation.status());
+                assertNull(members.find(eq("_id", otherMembership)).first());
+                assertEquals(1L, members.countDocuments(and(eq("organizationId", org), eq("role", "ORGANIZATION_ADMIN"))));
+                assertEquals(5L, journal.countDocuments());
+                assertEquals(5L, delivery.countDocuments());
+
                 // Revoked requester sessions are not authority even for replay.
                 sessions.deleteOne(eq("_id", hashA));
                 assertEquals(Decision.DENIED, writer.mutate(promote).decision());

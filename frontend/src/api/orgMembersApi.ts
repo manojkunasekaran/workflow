@@ -21,6 +21,14 @@ export interface InviteMemberRequest {
 
 export interface UpdateMemberRoleRequest {
   role: OrganizationRole;
+  expectedRole: OrganizationRole;
+}
+
+/** Durable mode returns an immutable acceptance receipt, not the current member row. */
+export interface MembershipMutationReceipt {
+  operation: 'ROLE_CHANGE' | 'REVOKE';
+  acknowledgement: 'ACCEPTED' | 'REPLAYED';
+  eventId: string;
 }
 
 export const orgMembersApi = {
@@ -30,9 +38,9 @@ export const orgMembersApi = {
   addMember: (request: InviteMemberRequest): Promise<OrgMemberResponse> =>
     axios.post<OrgMemberResponse>(`${API_BASE_URL}/organizations/members`, request).then((r) => r.data),
 
-  updateMemberRole: (membershipId: string, request: UpdateMemberRoleRequest): Promise<OrgMemberResponse> =>
-    axios.put<OrgMemberResponse>(`${API_BASE_URL}/organizations/members/${membershipId}/role`, request).then((r) => r.data),
+  updateMemberRole: (membershipId: string, request: UpdateMemberRoleRequest): Promise<OrgMemberResponse | MembershipMutationReceipt> =>
+    axios.put<OrgMemberResponse | MembershipMutationReceipt>(`${API_BASE_URL}/organizations/members/${membershipId}/role`, request).then((r) => r.data),
 
-  removeMember: (membershipId: string): Promise<void> =>
-    axios.delete(`${API_BASE_URL}/organizations/members/${membershipId}`).then(() => undefined),
+  removeMember: (membershipId: string, expectedRole: OrganizationRole): Promise<void> =>
+    axios.delete(`${API_BASE_URL}/organizations/members/${membershipId}`, { params: { expectedRole } }).then(() => undefined),
 };

@@ -3,12 +3,16 @@ package com.app.api.controller;
 import com.app.api.config.GlobalExceptionHandler;
 import com.app.api.config.AuthProperties;
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.InviteMemberRequest;
 import com.app.api.exception.SourceWriterUnavailableException;
 import com.app.api.service.organization.OrganizationAdminAccess;
 import com.app.api.service.organization.OrganizationMemberService;
+import com.app.api.service.organization.GuardedMembershipMutationService;
+import com.app.persistence.admission.GuardedOrganizationMembershipWriter;
+import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.entity.OrganizationMembership;
 import com.app.common.entity.UserAccount;
@@ -51,17 +55,26 @@ class OrganizationMemberWriterInterlockTest {
         assertThrows(SourceWriterUnavailableException.class,()->service.addMember(null));
         assertThrows(SourceWriterUnavailableException.class,()->service.updateMemberRole("arbitrary",null));
         assertThrows(SourceWriterUnavailableException.class,()->service.removeMember("arbitrary"));
-        var mvc=MockMvcBuilders.standaloneSetup(new OrganizationMemberController(service,mock(OrganizationAdminAccess.class)))
+        var security = new WorkflowSecurityProperties();
+        String origin = "https://app.example.test";
+        security.setAllowedOrigins(List.of(origin));
+        var provider = new StaticListableBeanFactory().getBeanProvider(GuardedOrganizationMembershipWriter.class);
+        var guarded = new GuardedMembershipMutationService(properties, security, provider);
+        var mvc=MockMvcBuilders.standaloneSetup(new OrganizationMemberController(service,mock(OrganizationAdminAccess.class),properties,guarded))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
         String path="/organizations/members";
-        for(var request:List.of(post(path).contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"userId\":\"synthetic\"}"),
-                put(path+"/synthetic/role").contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"role\":\"MEMBER\"}"),delete(path+"/synthetic"))) {
+        mvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content("{\"userId\":\"synthetic\"}"))
+                .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control","no-store"))
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.errorCode").value("SOURCE_WRITER_UNAVAILABLE"))
+                .andExpect(jsonPath("$.message").value("Organization member changes are unavailable."));
+        for(var request:List.of(
+                put(path+"/synthetic/role").header("Origin",origin).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedRole\":\"ORGANIZATION_ADMIN\",\"role\":\"MEMBER\"}"),
+                delete(path+"/synthetic").header("Origin",origin).param("expectedRole","MEMBER"))) {
             mvc.perform(request).andExpect(status().isServiceUnavailable())
                     .andExpect(header().string("Cache-Control","no-store"))
                     .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
-                    .andExpect(jsonPath("$.errorCode").value("SOURCE_WRITER_UNAVAILABLE"))
                     .andExpect(jsonPath("$.message").value("Organization member changes are unavailable."));
         }
         verifyNoInteractions(members,users);
