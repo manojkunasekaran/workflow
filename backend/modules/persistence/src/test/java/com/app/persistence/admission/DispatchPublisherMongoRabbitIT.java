@@ -1,5 +1,19 @@
 package com.app.persistence.admission;
 
+import com.app.common.constant.CollectionNames;
+import com.app.common.entity.WorkflowDefinition;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.model.task.TaskType;
+import com.app.common.model.task.WorkflowTask;
+import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.model.task.parameters.TransformOperation;
+import com.app.common.model.trigger.TriggerConfig;
+import com.app.common.model.trigger.TriggerType;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import java.util.Date;
 import com.app.common.model.quota.CalendarQuotaWindows;
 import com.app.common.model.quota.ExecutionQuotaPolicy;
 import com.app.common.model.quota.ExecutionQuotaPolicy.Pool;
@@ -27,6 +41,7 @@ import java.util.UUID;
 import static com.app.persistence.admission.AcceptedRootQuotaAccounting.*;
 import static com.app.persistence.admission.AcceptedRootPublication.*;
 import static com.mongodb.client.model.Filters.eq;
+import static com.mongodb.client.model.Updates.set;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DispatchPublisherMongoRabbitIT {
@@ -176,6 +191,208 @@ class DispatchPublisherMongoRabbitIT {
             } finally { db.drop(); }
         }
     }
+    @Test
+    void actualManualMappedRootAndBrokerDeliveryClaimOnlyExactImmutablePlan() throws Exception {
+        assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
+        String port=System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port);
+        assertTrue(port.matches("[0-9]{1,5}"));
+        assertTrue(Integer.parseInt(port)>0 && Integer.parseInt(port)<=65535);
+        var uri=new ConnectionString("mongodb://127.0.0.1:"+port
+                +"/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                +"&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
+                +"&connectTimeoutMS=5000&socketTimeoutMS=10000");
+        try(var client=MongoClients.create(uri)) {
+            var hello=client.getDatabase("admin").runCommand(new Document("hello",1));
+            assertEquals("wap-qa-rs",hello.getString("setName"));
+            assertEquals(Boolean.TRUE,hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"),hello.getList("hosts",String.class));
+            String name="wap_qa_manual_root_"+UUID.randomUUID().toString().replace("-","");
+            var db=client.getDatabase(name);
+            Instant now=Instant.parse("2026-12-31T12:00:00Z");
+            ObjectId actor=new ObjectId(),memberId=new ObjectId(),orgId=new ObjectId(),workflow=new ObjectId();
+            String org=orgId.toHexString(),wf=workflow.toHexString(),hash="a".repeat(64);
+            byte[] key=new byte[32];
+            var hmac=new AdmissionHmac(key);
+            var policy=new ExecutionQuotaPolicy(1,ZoneId.of("UTC"),new ExecutionQuotaPolicy.Limits(2,2),
+                    new ExecutionQuotaPolicy.Limits(0,0));
+            var windows=CalendarQuotaWindows.at(policy,now);
+            var daily=UsageBucketIdentity.document(hmac,org,Pool.PRODUCTION,"UTC",UsageBucketIdentity.Metric.DAILY,windows.daily());
+            var monthly=UsageBucketIdentity.document(hmac,org,Pool.PRODUCTION,"UTC",UsageBucketIdentity.Metric.MONTHLY,windows.monthly());
+            var store=new ManualRootAdmission(client,name,Clock.fixed(now,ZoneOffset.UTC),
+                    new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20)),key);
+            var context=new SourceAuthorityPreparation.BoundContext(actor,org,hash);
+            try {
+                for(String collection:List.of(CollectionNames.AUTH_SESSIONS,CollectionNames.USER_ACCOUNTS,
+                        CollectionNames.ORGANIZATIONS,CollectionNames.ORGANIZATION_MEMBERSHIPS,
+                        CollectionNames.WORKFLOW_DEFINITIONS,CollectionNames.WORKFLOW_VERSIONS,
+                        GUARDS,USAGE,ADMISSIONS,ROOTS,ScopedSourceWriteFence.COLLECTION,JOURNAL,DELIVERY,DISPATCH,SCHEMA,NativeExecutionClaimStore.SLOTS))
+                    db.createCollection(collection);
+                var memberships=db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS);
+                memberships.createIndex(new Document("userId",1).append("organizationId",1),
+                        new IndexOptions().name(SourceAuthorityPreparation.MEMBER_INDEX).unique(true));
+                var versions=db.getCollection(CollectionNames.WORKFLOW_VERSIONS);
+                versions.createIndex(new Document("organizationId",1).append("workflowDefinitionId",1).append("version",1),
+                        new IndexOptions().name(ManualRootAdmission.VERSION_INDEX).unique(true));
+                db.getCollection(USAGE).createIndex(UsageBucketIdentity.indexKeys(),new IndexOptions().unique(true));
+                db.getCollection(JOURNAL).createIndex(new Document("partitionType",1).append("partitionScopeId",1).append("operationEventKey",1),
+                        new IndexOptions().name(EVENT_INDEX).unique(true));
+                db.getCollection(JOURNAL).createIndex(new Document("eventId",1),new IndexOptions().unique(true));
+                db.getCollection(DELIVERY).createIndex(new Document("partitionType",1).append("partitionScopeId",1)
+                        .append("eventId",1).append("sinkId",1),new IndexOptions().name(DELIVERY_INDEX).unique(true));
+                db.getCollection(DISPATCH).createIndex(new Document("executionId",1).append("wakeGeneration",1),
+                        new IndexOptions().name(DISPATCH_INDEX).unique(true));
+                db.getCollection(SCHEMA).insertOne(preparationMarker());
+                var sessions=db.getCollection(CollectionNames.AUTH_SESSIONS);
+                sessions.insertOne(new Document("_id",hash).append("userId",actor).append("activeOrganizationId",org)
+                        .append("expiresAt",Date.from(now.plusSeconds(3600))));
+                db.getCollection(CollectionNames.USER_ACCOUNTS).insertOne(new Document("_id",actor)
+                        .append("signInMethod","OAUTH").append("platformAdmin",false));
+                db.getCollection(CollectionNames.ORGANIZATIONS).insertOne(new Document("_id",orgId));
+                memberships.insertOne(new Document("_id",memberId).append("userId",actor)
+                        .append("organizationId",org).append("role","MEMBER"));
+                var definitions=db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
+                definitions.insertOne(new Document("_id",workflow).append("organizationId",org)
+                        .append("status","PUBLISHED").append("publishedVersion",1));
+                var template=new MongoTemplate(client,name);
+                template.insert(nativeSnapshot(org,wf,1));
+                db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
+                        .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
+                        .append("revision",1L).append("admissionSequence",0L).append("zone","UTC")
+                        .append("concurrencyState","READY").append("concurrencyEpoch",1L).append("concurrencyCap",1L)
+                        .append("concurrencyInUse",0L).append("daily",2L).append("monthly",2L).append("testDaily",0L).append("testMonthly",0L));
+                var guards=db.getCollection(ScopedSourceWriteFence.COLLECTION);
+                guards.insertMany(List.of(guard("actor:"+actor.toHexString()).append("state","PREPARED"),guard("org:"+org).append("state","PREPARED")));
+                for(var bucket:List.of(daily,monthly))
+                    db.getCollection(USAGE).insertOne(new Document(bucket).append("count",0L));
+
+                var command=new ManualRootAdmission.Command(context,wf,null,"opaque-request-key");
+                assertEquals(ManualRootAdmission.Decision.UNAVAILABLE,store.admit(command).decision()); // PREPARED is not READY
+                assertEquals(0L,db.getCollection(ROOTS).countDocuments());
+                assertEquals(0L,db.getCollection(ADMISSIONS).countDocuments());
+                assertEquals(0L,db.getCollection(JOURNAL).countDocuments());
+                // Isolated positive fixture only: no production API can create READY.
+                guards.updateMany(new Document(),set("state","READY"));
+                var accepted=store.admit(command);
+                assertEquals(ManualRootAdmission.Decision.ACCEPTED,accepted.decision());
+                assertEquals(1,accepted.version());
+                var root=db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first();
+                assertEquals(org,root.getString("organizationId"));
+                assertEquals(1,root.getInteger("workflowVersion"));
+                assertEquals(actor.toHexString(),root.getString("createdBy"));
+                String admission=root.getString("admissionId");
+                var stored=db.getCollection(ADMISSIONS).find(eq("_id",admission)).first();
+                assertEquals("CHARGED",stored.getString("quotaState"));
+                assertFalse(stored.containsValue("opaque-request-key"));
+                assertFalse(stored.containsValue(hash));
+                assertEquals(accepted.executionId(),db.getCollection(JOURNAL).find(eq("_id",stored.getString("eventId"))).first().getString("rootRunId"));
+                assertEquals(ManualRootAdmission.Decision.REPLAYED,store.admit(command).decision());
+                assertEquals(ManualRootAdmission.Decision.CONFLICT,store.admit(new Command(context,wf,1,"opaque-request-key")).decision());
+                assertEquals(1L,db.getCollection(ROOTS).countDocuments());
+
+                // Historical admitted pin must not follow a later publication.
+                template.insert(nativeSnapshot(org,wf,2));
+                definitions.updateOne(eq("_id",workflow),set("publishedVersion",2));
+                var fresh=store.admit(new ManualRootAdmission.Command(context,wf,null,"second-request"));
+                assertEquals(ManualRootAdmission.Decision.ACCEPTED,fresh.decision());
+                db.getCollection(SCHEMA).insertOne(DispatchOutboxStore.preparationMarker());
+                db.getCollection(SCHEMA).insertOne(NativeExecutionClaimStore.preparationMarker());
+                var clock=new MutableClock(now);
+                var dispatchStore=new DispatchOutboxStore(db,clock,Duration.ofSeconds(30),3);
+                var claims=new NativeExecutionClaimStore(client,name,clock,
+                        new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20)),Duration.ofMinutes(1),key);
+                var early=new DispatchPublishPort.Envelope(1,accepted.executionId(),0,accepted.executionId()+":0");
+                assertTrue(claims.claim(early,"not-delivered").isEmpty());
+                String rabbitPort=System.getenv("WAP_QA_RABBIT_PORT");
+                assertNotNull(rabbitPort);
+                assertTrue(rabbitPort.matches("[0-9]{1,5}"));
+                assertTrue(Integer.parseInt(rabbitPort)>0 && Integer.parseInt(rabbitPort)<=65535);
+                ConnectionFactory factory=new ConnectionFactory();
+                factory.setHost("127.0.0.1"); factory.setPort(Integer.parseInt(rabbitPort));
+                factory.setUsername("wap_qa"); factory.setPassword("synthetic_fixture_only"); factory.setVirtualHost("wap_qa");
+                factory.setAutomaticRecoveryEnabled(false); factory.setTopologyRecoveryEnabled(false);
+                factory.setConnectionTimeout(5000); factory.setHandshakeTimeout(5000); factory.setChannelRpcTimeout(5000);
+                try(var connection=factory.newConnection("wap-native-claim");var channel=connection.createChannel()) {
+                    String exchange="qa.native.claim",queue="qa.native.claim.queue";
+                    channel.exchangeDeclare(exchange,"direct",true);
+                    channel.queueDeclare(queue,true,false,false,null);
+                    channel.queueBind(queue,exchange,"routed");
+                    var publisher=new DispatchLeasePublisher(dispatchStore,new RabbitDispatchPublishPort(connection,exchange,"routed"),clock);
+                    for(var acceptedRoot:List.of(accepted,fresh)) {
+                        var intent=new DispatchOutboxStore.Intent(org,acceptedRoot.executionId(),0);
+                        assertEquals(DispatchLeasePublisher.Outcome.SENT,publisher.publish(
+                                dispatchStore.claim(intent,"publish").orElseThrow(),Duration.ofSeconds(10)));
+                    }
+                    var first=channel.basicGet(queue,false);
+                    assertMessage(first,accepted.executionId());
+                    var actual=new com.fasterxml.jackson.databind.ObjectMapper().readValue(first.getBody(),DispatchPublishPort.Envelope.class);
+                    // A changed exact immutable snapshot is not a valid executable graph.
+                    var v1=versions.find(eq("version",1)).first();
+                    versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.expression","MD5"));
+                    assertTrue(claims.claim(actual,"worker").isEmpty());
+                    versions.replaceOne(eq("_id",v1.get("_id")),v1);
+                    // Missing canonical audit uniqueness must fail before any write.
+                    db.getCollection(JOURNAL).dropIndex(EVENT_INDEX);
+                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker"));
+                    assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
+                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                    db.getCollection(JOURNAL).createIndex(new Document("partitionType",1).append("partitionScopeId",1).append("operationEventKey",1),
+                            new IndexOptions().name(EVENT_INDEX).unique(true));
+                    guards.updateOne(eq("_id","org:"+org),set("state","PREPARED"));
+                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker"));
+                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                    guards.updateOne(eq("_id","org:"+org),set("state","READY"));
+                    var lease=claims.claim(actual,"worker").orElseThrow();
+                    var claimEvent=db.getCollection(JOURNAL).find(eq("action","WORKER_CLAIM")).first();
+                    assertNotNull(claimEvent);
+                    assertEquals(hmac.digest("native-worker-claim-event-v1",org,accepted.executionId(),"0","1"),
+                            claimEvent.getString("operationEventKey"));
+                    assertEquals(1,lease.pin().version());
+                    assertEquals(List.of("hash-one","hash-two"),lease.taskIds());
+                    assertEquals(1L,lease.fence());
+                    assertEquals(1L,lease.attempt());
+                    assertTrue(claims.claim(actual,"duplicate").isEmpty());
+                    var next=channel.basicGet(queue,false);
+                    assertMessage(next,fresh.executionId());
+                    var second=new com.fasterxml.jackson.databind.ObjectMapper().readValue(next.getBody(),DispatchPublishPort.Envelope.class);
+                    assertTrue(claims.claim(second,"capacity-denied").isEmpty());
+                    clock.advance(Duration.ofMinutes(2));
+                    assertTrue(claims.claim(actual,"expired-no-recovery").isEmpty());
+                    assertTrue(claims.claim(second,"held-slot-no-recovery").isEmpty());
+                    // Fixture does not ACK a claim as terminal work; broker requeues on close.
+                }
+                assertEquals("RUNNING",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
+                assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                assertEquals(1L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                assertEquals(1L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                assertEquals(3L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(3L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(2L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE).find(eq("_id",daily.get("_id"))).first()));
+                System.out.println("PASS: actual manual root, Rabbit delivery, historical deterministic graph, fenced claim, single slot, no effect or ACK");
+            } finally { db.drop(); }
+        }
+    }
+
+    private static WorkflowVersion nativeSnapshot(String org,String id,int version) {
+        var draft=new WorkflowDefinition();
+        draft.setId(id); draft.setOrganizationId(org); draft.setName("Synthetic");
+        draft.setStatus(WorkflowStatus.PUBLISHED); draft.setPublishedVersion(version);
+        var first=nativeTask("hash-one","hash-two"); var last=nativeTask("hash-two",null);
+        draft.setTasks(List.of(first,last));
+        draft.setTrigger(TriggerConfig.builder().type(TriggerType.MANUAL).build());
+        draft.setInputs(List.of()); draft.setVariables(java.util.Map.of());
+        var snapshot=new WorkflowVersionSnapshotMapper().toSnapshot(draft,version,WorkflowVersionSnapshotType.PUBLISHED,
+                "synthetic-actor",null,null,null);
+        snapshot.setId(UUID.randomUUID().toString());
+        return snapshot;
+    }
+    private static WorkflowTask nativeTask(String id,String next) {
+        var task=new WorkflowTask(); task.setTaskId(id); task.setType(TaskType.DATA_TRANSFORM); task.setNextTaskId(next);
+        var params=new DataTransformTaskParameters(); params.setOperation(TransformOperation.CALCULATE_HASH);
+        params.setExpression("SHA-256"); params.setInputData("synthetic-literal"); task.setParameters(params);
+        return task;
+    }
+
     private static String state(MongoDatabase db,String root) {
         return db.getCollection(DISPATCH).find(eq("_id",root+":0")).first().getString("status");
     }

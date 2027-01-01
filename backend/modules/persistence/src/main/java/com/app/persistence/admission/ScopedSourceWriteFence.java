@@ -85,6 +85,21 @@ final class ScopedSourceWriteFence {
     }
 
     /**
+     * Coordinate an already accepted root's initial execution claim with global actor and
+     * organization source writers, after validating its committed admission and historical pin.
+     * This is readiness/serialization only, NOT current user authorization or cancellation.
+     * A claim and its canonical event must commit in the same transaction.
+     */
+    void fenceExecutionClaim(ClientSession session,ObjectId admittedActorId,String admittedOrganizationId) {
+        try {
+            mutate(session,List.of(Scope.actor(admittedActorId),Scope.organization(admittedOrganizationId)),false);
+        } catch(RuntimeException failed) {
+            abort(session);
+            throw failed;
+        }
+    }
+
+    /**
      * Staged writer primitive for a complete source mutation AND canonical audit, both
      * in the same session. Caller supplies all affected scopes from verified source.
      * This method alone does not authorize, mutate source, audit or certify readiness.
