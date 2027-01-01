@@ -70,6 +70,21 @@ final class ScopedSourceWriteFence {
     }
 
     /**
+     * Narrow external-capability admission guard. No authenticated user is attributed:
+     * caller must resolve exact current active organization, policy, capability and
+     * immutable resource within this same transaction before invoking this method.
+     * The full audited decision must commit together; never retain a grant for later effects.
+     */
+    void fenceOrganizationAdmission(ClientSession session, String verifiedOrganizationId) {
+        try {
+            mutate(session, List.of(Scope.organization(verifiedOrganizationId)), false);
+        } catch (RuntimeException failed) {
+            abort(session);
+            throw failed;
+        }
+    }
+
+    /**
      * Staged writer primitive for a complete source mutation AND canonical audit, both
      * in the same session. Caller supplies all affected scopes from verified source.
      * This method alone does not authorize, mutate source, audit or certify readiness.

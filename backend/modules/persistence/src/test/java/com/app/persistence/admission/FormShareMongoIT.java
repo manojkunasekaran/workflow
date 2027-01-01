@@ -1,0 +1,356 @@
+package com.app.persistence.admission;
+
+import com.app.common.constant.CollectionNames;
+import com.app.common.model.trigger.FormEnvironment;
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoWriteException;
+import com.mongodb.client.MongoClients;
+import com.mongodb.client.model.IndexOptions;
+import org.bson.Document;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.Test;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Date;
+import java.util.List;
+import java.util.UUID;
+
+import static com.app.persistence.admission.TestFormShareStore.*;
+import static com.mongodb.client.model.Filters.*;
+import static com.mongodb.client.model.Updates.set;
+import static org.junit.jupiter.api.Assertions.*;
+
+class FormShareMongoIT {
+    @Test
+    void actualSourceAndTenantGuardsScopeHashedSharesAndCommitCanonicalAuditWithRevocation() {
+        assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
+        String port = System.getenv("WAP_QA_ADMISSION_MONGO_PORT");
+        assertNotNull(port);
+        assertTrue(port.matches("[0-9]{1,5}"));
+        assertTrue(Integer.parseInt(port) > 0 && Integer.parseInt(port) <= 65535);
+        var uri = new ConnectionString("mongodb://127.0.0.1:" + port
+                + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
+                + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
+                + "&connectTimeoutMS=5000&socketTimeoutMS=10000");
+        try (var client = MongoClients.create(uri)) {
+            var hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
+            assertEquals("wap-qa-rs", hello.getString("setName"));
+            assertEquals(Boolean.TRUE, hello.getBoolean("isWritablePrimary"));
+            assertEquals(List.of("qa-mongo-rs:27017"), hello.getList("hosts", String.class));
+            String name = "wap_qa_test_share_" + UUID.randomUUID().toString().replace("-", "");
+            var db = client.getDatabase(name);
+            Instant now = Instant.parse("2027-01-01T12:00:00Z");
+            ObjectId actor = new ObjectId(), admin = new ObjectId(), other = new ObjectId();
+            ObjectId orgId = new ObjectId(), workflowId = new ObjectId(), foreignOrg = new ObjectId();
+            String org = orgId.toHexString(), workflow = workflowId.toHexString();
+            String reg = UUID.randomUUID().toString();
+            String actorSession = "a".repeat(64), adminSession = "b".repeat(64), foreignSession = "c".repeat(64);
+            var issuer = new SourceAuthorityPreparation.BoundContext(actor, org, actorSession);
+            var orgAdmin = new SourceAuthorityPreparation.BoundContext(admin, org, adminSession);
+            var foreign = new SourceAuthorityPreparation.BoundContext(other, foreignOrg.toHexString(), foreignSession);
+            var defaultExpiry = new TestFormSharePolicy.Expiry(TestFormSharePolicy.ExpiryKind.DEFAULT, null);
+            var never = new TestFormSharePolicy.Expiry(TestFormSharePolicy.ExpiryKind.NEVER, null);
+            byte[] key = new byte[32];
+            var hmac = new AdmissionHmac(key);
+            var store = new TestFormShareStore(client, name, Clock.fixed(now, ZoneOffset.UTC),
+                    new AdmissionTransactionRunner.Limits(2, 2, Duration.ofSeconds(20)), key);
+            try {
+                for (String collection : List.of(CollectionNames.AUTH_SESSIONS, CollectionNames.USER_ACCOUNTS,
+                        CollectionNames.ORGANIZATIONS, CollectionNames.ORGANIZATION_MEMBERSHIPS,
+                        CollectionNames.WORKFLOW_DEFINITIONS, CollectionNames.WORKFLOW_VERSIONS, SNAPSHOTS,
+                        CollectionNames.FORM_REGISTRATIONS, ScopedSourceWriteFence.COLLECTION, GRANTS, PINS,
+                        AcceptedRootPublication.JOURNAL, AcceptedRootPublication.DELIVERY, AcceptedRootPublication.SCHEMA))
+                    db.createCollection(collection);
+                var memberships = db.getCollection(CollectionNames.ORGANIZATION_MEMBERSHIPS);
+                memberships.createIndex(new Document("userId", 1).append("organizationId", 1),
+                        new IndexOptions().name(SourceAuthorityPreparation.MEMBER_INDEX).unique(true));
+                var grants = db.getCollection(GRANTS);
+                grants.createIndex(new Document("tokenHash", 1), new IndexOptions().name(TOKEN_INDEX).unique(true));
+                grants.createIndex(new Document("organizationId", 1).append("workflowId", 1).append("_id", 1),
+                        new IndexOptions().name(LIST_INDEX));
+                grants.createIndex(new Document("organizationId", 1).append("workflowId", 1)
+                        .append("issuedBy", 1).append("_id", 1), new IndexOptions().name(OWNER_LIST_INDEX));
+                var journal = db.getCollection(AcceptedRootPublication.JOURNAL);
+                var delivery = db.getCollection(AcceptedRootPublication.DELIVERY);
+                journal.createIndex(new Document("partitionType", 1).append("partitionScopeId", 1).append("operationEventKey", 1),
+                        new IndexOptions().name(AcceptedRootPublication.EVENT_INDEX).unique(true));
+                journal.createIndex(new Document("eventId", 1), new IndexOptions().unique(true));
+                delivery.createIndex(new Document("partitionType", 1).append("partitionScopeId", 1)
+                        .append("eventId", 1).append("sinkId", 1),
+                        new IndexOptions().name(AcceptedRootPublication.DELIVERY_INDEX).unique(true));
+                db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(TestFormShareStore.preparationMarker());
+                for (var context : List.of(issuer, orgAdmin, foreign)) {
+                    db.getCollection(CollectionNames.AUTH_SESSIONS).insertOne(new Document("_id", context.sessionHash())
+                            .append("userId", context.actor()).append("activeOrganizationId", context.organization())
+                            .append("expiresAt", Date.from(now.plusSeconds(3600))));
+                    db.getCollection(CollectionNames.USER_ACCOUNTS).insertOne(new Document("_id", context.actor())
+                            .append("signInMethod", "OAUTH").append("platformAdmin", false));
+                    memberships.insertOne(new Document("_id", new ObjectId()).append("userId", context.actor())
+                            .append("organizationId", context.organization())
+                            .append("role", context.equals(orgAdmin) ? "ORGANIZATION_ADMIN" : "MEMBER"));
+                }
+                Document policy = new Document("enabled", true).append("revision", 1L).append("maximumLifetimeSeconds", null);
+                var organizations = db.getCollection(CollectionNames.ORGANIZATIONS);
+                organizations.insertOne(new Document("_id", orgId)
+                        .append("settings", new Document("testFormExternalShare", policy)));
+                organizations.insertOne(new Document("_id", foreignOrg));
+                var guards = db.getCollection(ScopedSourceWriteFence.COLLECTION);
+                guards.insertMany(List.of(guard("actor:" + actor.toHexString()), guard("actor:" + admin.toHexString()),
+                        guard("actor:" + other.toHexString()), guard("org:" + org), guard("org:" + foreignOrg.toHexString())));
+                Document trigger = new Document("type", "FORM").append("form", new Document("active", true).append("slug", "example"));
+                var definitions = db.getCollection(CollectionNames.WORKFLOW_DEFINITIONS);
+                definitions.insertOne(new Document("_id", workflowId).append("organizationId", org)
+                        .append("status", "DRAFT").append("draftVersion", 3).append("name", "Original draft")
+                        .append("tasks", List.of(new Document("taskId", "t1"))).append("trigger", trigger));
+                var registrations = db.getCollection(CollectionNames.FORM_REGISTRATIONS);
+                registrations.insertOne(new Document("_id", reg).append("organizationId", org)
+                        .append("workflowDefinitionId", workflow).append("environment", "TEST")
+                        .append("active", true).append("slug", "example-test").append("sourceDraftVersion", 3)
+                        .append("updatedAt", Date.from(now)));
+                var snapshots = db.getCollection(SNAPSHOTS);
+                var pins = db.getCollection(PINS);
+                snapshots.insertOne(new Document("_id", TestFormDraftSnapshotWriter.SCHEMA_ID)
+                        .append("protocol", 1).append("state", "SNAPSHOT_SCHEMA"));
+                // No dedicated source-cutover certification: absolutely no capture or bearer.
+                assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(TestFormShareStore.sourceCutoverContract());
+                // Even with explicit test cutover marker, PREPARED guards cannot issue.
+                assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                assertEquals(0, grants.countDocuments());
+                assertEquals(0, journal.countDocuments());
+                assertEquals(0, pins.countDocuments());
+                assertEquals(1, snapshots.countDocuments()); // schema marker only
+                // Synthetic isolated positive fixture only; no runtime provisioning exists.
+                guards.updateMany(new Document(), set("state", "READY"));
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(issuer, workflow, reg, defaultExpiry).decision());
+
+                // Force the final grant-audit insert to fail, after capture, staged pointer
+                // and capture-event inserts. Verify the single transaction rolls all back.
+                String captureConflict = UUID.randomUUID().toString();
+                journal.insertOne(new Document("_id", captureConflict).append("eventId", captureConflict)
+                        .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                        .append("operationEventKey", "fixture-grant-conflict").append("action", "TEST_FORM_SHARE_ISSUED"));
+                journal.createIndex(new Document("action", 1), new IndexOptions().name("qa_capture_conflict").unique(true));
+                long initialSerial = guards.find(eq("_id", "org:" + org)).first().getLong("serialization");
+                var failedCapture = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                assertEquals(Decision.UNAVAILABLE, failedCapture.decision());
+                assertNull(failedCapture.bearer());
+                assertNull(failedCapture.metadata());
+                assertEquals(1, snapshots.countDocuments());
+                assertEquals(0, pins.countDocuments());
+                assertEquals(0, grants.countDocuments());
+                assertEquals(1, journal.countDocuments());
+                assertEquals(0, delivery.countDocuments());
+                assertEquals(initialSerial, guards.find(eq("_id", "org:" + org)).first().getLong("serialization"));
+                journal.dropIndex("qa_capture_conflict");
+                journal.deleteOne(eq("_id", captureConflict));
+
+                // First issuance requires explicit org admin. A creator demoted to current
+                // member retains own-list/revoke only, never further issue authority.
+                memberships.updateOne(eq("userId", actor), set("role", "ORGANIZATION_ADMIN"));
+                var invalidIssue = store.issueCurrentDraft(issuer, workflow, reg,
+                        new TestFormSharePolicy.Expiry(TestFormSharePolicy.ExpiryKind.FINITE, Duration.ofSeconds(Long.MAX_VALUE)));
+                assertEquals(Decision.DENIED, invalidIssue.decision());
+                assertEquals(1, snapshots.countDocuments());
+                assertEquals(0, pins.countDocuments());
+                var first = store.issueCurrentDraft(issuer, workflow, reg, defaultExpiry);
+                assertEquals(Decision.ISSUED, first.decision());
+                assertNull(first.metadata().expiresAt());
+                String share = first.metadata().shareId(), bearer = first.bearer(), snapshot = first.metadata().revisionId();
+                var scope = new TestFormSharePolicy.Scope(org, workflow, FormEnvironment.TEST, reg, snapshot);
+                assertEquals(snapshot, pins.find(eq("_id", reg)).first().getString("snapshotId"));
+                assertEquals("Original draft", snapshots.find(eq("_id", snapshot)).first().getString("name"));
+                assertEquals(1, journal.countDocuments(eq("action", "TEST_DRAFT_SNAPSHOT_CAPTURED")));
+                memberships.updateOne(eq("userId", actor), set("role", "MEMBER"));
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(issuer, workflow, reg, defaultExpiry).decision());
+                var persisted = grants.find(eq("_id", share)).first();
+                assertNotNull(persisted);
+                assertEquals(TestFormSharePolicy.lookupHash(bearer), persisted.getString("tokenHash"));
+                assertFalse(persisted.toJson().contains(bearer));
+                assertEquals(2, journal.countDocuments());
+                assertEquals(2, delivery.countDocuments());
+                var issueEvent = journal.find(eq("action", "TEST_FORM_SHARE_ISSUED")).first();
+                assertNotNull(issueEvent);
+                assertFalse(issueEvent.toJson().contains(bearer));
+                assertFalse(issueEvent.toJson().contains(persisted.getString("tokenHash")));
+                assertFalse(issueEvent.containsKey("workflowVersion"));
+                assertThrows(MongoWriteException.class, () -> grants.insertOne(new Document(persisted)
+                        .append("_id", UUID.randomUUID().toString())));
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(foreign, workflow, reg, never).decision());
+                assertEquals(Decision.DENIED, store.verify(new TestFormSharePolicy.Scope(org, workflow,
+                        FormEnvironment.TEST, reg, UUID.randomUUID().toString()), bearer).decision());
+                var authorized = store.verify(scope, bearer);
+                assertEquals(Decision.ACCESS_AUTHORIZED, authorized.decision());
+                assertEquals(snapshot, authorized.testDraftSnapshotId());
+                var access = journal.find(eq("action", "TEST_FORM_SHARE_ACCESS_AUTHORIZED")).first();
+                assertNotNull(access);
+                assertEquals("EXTERNAL_SHARE", access.getString("actorKind"));
+                assertEquals(share, access.getString("actorRef"));
+                assertFalse(access.containsKey("workflowVersion"));
+                db.getCollection(AcceptedRootPublication.SCHEMA).deleteOne(eq("_id", SOURCE_CUTOVER));
+                assertEquals(Decision.UNAVAILABLE, store.verify(scope, bearer).decision());
+                assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(TestFormShareStore.sourceCutoverContract());
+                // Direct fixture mutations simulate current source changes, not a certified writer.
+                definitions.updateOne(eq("_id", workflowId), set("draftVersion", 4));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                definitions.updateOne(eq("_id", workflowId), set("draftVersion", 3));
+                registrations.updateOne(eq("_id", reg), set("active", false));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                registrations.updateOne(eq("_id", reg), set("active", true));
+                registrations.updateOne(eq("_id", reg), set("sourceDraftVersion", null));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                registrations.updateOne(eq("_id", reg), set("sourceDraftVersion", 3));
+                registrations.updateOne(eq("_id", reg), set("slug", "other-test"));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                registrations.updateOne(eq("_id", reg), set("slug", "example-test"));
+                db.getCollection(SNAPSHOTS).updateOne(eq("_id", snapshot), set("registrationId", UUID.randomUUID().toString()));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                db.getCollection(SNAPSHOTS).updateOne(eq("_id", snapshot), set("registrationId", reg));
+                // Even a same-ID old-schema row cannot authorize a missing dedicated snapshot.
+                Document dedicated = db.getCollection(SNAPSHOTS).find(eq("_id", snapshot)).first();
+                assertNotNull(dedicated);
+                db.getCollection(CollectionNames.WORKFLOW_VERSIONS).insertOne(new Document(dedicated).append("version", 7));
+                db.getCollection(SNAPSHOTS).deleteOne(eq("_id", snapshot));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                db.getCollection(SNAPSHOTS).insertOne(dedicated);
+                organizations.updateOne(eq("_id", orgId), set("settings.testFormExternalShare",
+                        new Document("enabled", true).append("revision", 2L).append("maximumLifetimeSeconds", 3600L)));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, never).decision());
+                var second = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                assertEquals(Decision.ISSUED, second.decision());
+                assertEquals(now.plusSeconds(3600), second.metadata().expiresAt());
+                assertEquals(snapshot, second.metadata().revisionId());
+                assertEquals(2, snapshots.countDocuments()); // schema + reused graph, not one per link
+                assertEquals(1, journal.countDocuments(eq("action", "TEST_DRAFT_SNAPSHOT_CAPTURED")));
+                assertEquals(Decision.ACCESS_AUTHORIZED, store.verify(scope, second.bearer()).decision());
+                assertEquals(Decision.DENIED, store.revoke(issuer, workflow, second.metadata().shareId()));
+                assertEquals(Decision.DENIED, store.revoke(foreign, workflow, share));
+                assertEquals(1, store.list(issuer, workflow, null, 100, newListOperation()).rows().size());
+                var pageOperation = newListOperation();
+                long beforeList = journal.countDocuments();
+                var page = store.list(orgAdmin, workflow, null, 1, pageOperation);
+                assertEquals(beforeList + 1, journal.countDocuments());
+                var listAudit = journal.find(eq("operationId", pageOperation.id())).first();
+                assertNotNull(listAudit);
+                assertEquals("TEST_FORM_SHARE_LIST_AUTHORIZED", listAudit.getString("action"));
+                assertEquals("WORKFLOW", listAudit.getString("resourceType"));
+                assertEquals(workflow, listAudit.getString("resourceId"));
+                assertEquals(admin.toHexString(), listAudit.getString("actorRef"));
+                assertEquals(1, delivery.countDocuments(eq("eventId", listAudit.getString("eventId"))));
+                var replay = store.list(orgAdmin, workflow, null, 1, pageOperation);
+                assertEquals(Decision.DENIED, replay.decision());
+                assertTrue(replay.rows().isEmpty());
+                assertNull(replay.nextCursor());
+                assertEquals(beforeList + 1, journal.countDocuments());
+                assertEquals(Decision.LISTED, page.decision());
+                assertNotNull(page.nextCursor());
+                var next = store.list(orgAdmin, workflow, page.nextCursor(), 1, newListOperation());
+                assertEquals(1, next.rows().size());
+                assertNotEquals(page.rows().getFirst().shareId(), next.rows().getFirst().shareId());
+                assertNull(next.nextCursor());
+                // Page cursor/share ID and raw/digested bearer must not enter the audit event.
+                var nextEvent = journal.find(and(eq("action", "TEST_FORM_SHARE_LIST_AUTHORIZED"),
+                        ne("operationId", pageOperation.id()), eq("actorRef", admin.toHexString()))).first();
+                assertNotNull(nextEvent);
+                assertFalse(nextEvent.toJson().contains(page.nextCursor()));
+                assertFalse(nextEvent.toJson().contains(bearer));
+                assertFalse(nextEvent.toJson().contains(persisted.getString("tokenHash")));
+                // Simulate a durable duplicate event identity, e.g. a previous uncertain commit.
+                // Even if a row exists, this operation must not disclose the page or replay data.
+                var duplicateOperation = newListOperation();
+                String listConflict = UUID.randomUUID().toString();
+                journal.insertOne(new Document("_id", listConflict).append("eventId", listConflict)
+                        .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                        .append("operationEventKey", hmac.digest("test-form-share-list-audit-v1", org,
+                                admin.toHexString(), workflow, "TEST_FORM_SHARE_LIST_AUTHORIZED", duplicateOperation.id())));
+                long priorListSerial = guards.find(eq("_id", "org:" + org)).first().getLong("serialization");
+                long priorListDeliveries = delivery.countDocuments();
+                var auditFailed = store.list(orgAdmin, workflow, page.nextCursor(), 1, duplicateOperation);
+                assertEquals(Decision.UNAVAILABLE, auditFailed.decision());
+                assertTrue(auditFailed.rows().isEmpty());
+                assertNull(auditFailed.nextCursor());
+                assertEquals(priorListSerial, guards.find(eq("_id", "org:" + org)).first().getLong("serialization"));
+                assertEquals(priorListDeliveries, delivery.countDocuments());
+                journal.deleteOne(eq("_id", listConflict));
+                var failedReplay = store.list(orgAdmin, workflow, page.nextCursor(), 1, duplicateOperation);
+                assertEquals(Decision.DENIED, failedReplay.decision());
+                assertTrue(failedReplay.rows().isEmpty());
+                assertNull(failedReplay.nextCursor());
+                // The result boundary also denies an unknown commit without using a callback value.
+                var uncertain = TestFormShareStore.committedList(new AdmissionTransactionRunner.Uncertain<>());
+                assertEquals(Decision.RECONCILIATION_REQUIRED, uncertain.decision());
+                assertTrue(uncertain.rows().isEmpty());
+                assertNull(uncertain.nextCursor());
+                var foreignPage = store.list(foreign, workflow, null, 100, newListOperation());
+                assertEquals(Decision.DENIED, foreignPage.decision());
+                assertTrue(foreignPage.rows().isEmpty());
+                // Force duplicate canonical identity during revoke. Grant and guard must roll back.
+                String conflict = UUID.randomUUID().toString();
+                journal.insertOne(new Document("_id", conflict).append("eventId", conflict)
+                        .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                        .append("operationEventKey", hmac.digest("test-form-share-audit-v1", org,
+                                "TEST_FORM_SHARE_REVOKED", share)));
+                long serial = guards.find(eq("_id", "org:" + org)).first().getLong("serialization");
+                long deliveries = delivery.countDocuments();
+                assertEquals(Decision.UNAVAILABLE, store.revoke(orgAdmin, workflow, share));
+                assertNull(grants.find(eq("_id", share)).first().get("revokedAt"));
+                assertEquals(serial, guards.find(eq("_id", "org:" + org)).first().getLong("serialization"));
+                assertEquals(deliveries, delivery.countDocuments());
+                journal.deleteOne(eq("_id", conflict));
+                assertEquals(Decision.REVOKED, store.revoke(issuer, workflow, share));
+                assertEquals(Decision.ALREADY_REVOKED, store.revoke(orgAdmin, workflow, share));
+                assertEquals(1, journal.countDocuments(eq("action", "TEST_FORM_SHARE_REVOKED")));
+                assertFalse(journal.find(eq("action", "TEST_FORM_SHARE_REVOKED")).first().containsKey("workflowVersion"));
+                // Loosening policy cannot restore an individually revoked link.
+                organizations.updateOne(eq("_id", orgId), set("settings.testFormExternalShare", policy));
+                assertEquals(Decision.DENIED, store.verify(scope, bearer).decision());
+                assertEquals(Decision.ACCESS_AUTHORIZED, store.verify(scope, second.bearer()).decision());
+                assertEquals(journal.countDocuments(), delivery.countDocuments());
+                assertFalse(store.list(orgAdmin, workflow, null, 100, newListOperation()).toString().contains(second.bearer()));
+
+                // An actual new saved draft must invalidate old links before replacement.
+                definitions.updateOne(eq("_id", workflowId), new Document("$set",
+                        new Document("draftVersion", 4).append("name", "Edited draft")));
+                assertEquals(Decision.DENIED, store.verify(scope, second.bearer()).decision());
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                registrations.updateOne(eq("_id", reg), set("sourceDraftVersion", 4));
+                // An ambiguous existing snapshot cannot be overwritten even if current source advanced.
+                Document previousSnapshot = snapshots.find(eq("_id", snapshot)).first();
+                assertNotNull(previousSnapshot);
+                snapshots.deleteOne(eq("_id", snapshot));
+                var ambiguous = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                assertEquals(Decision.UNAVAILABLE, ambiguous.decision());
+                assertNull(ambiguous.bearer());
+                assertEquals(snapshot, pins.find(eq("_id", reg)).first().getString("snapshotId"));
+                snapshots.insertOne(previousSnapshot);
+                var edited = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                assertEquals(Decision.ISSUED, edited.decision());
+                String editedSnapshot = edited.metadata().revisionId();
+                assertNotEquals(snapshot, editedSnapshot);
+                assertEquals(editedSnapshot, pins.find(eq("_id", reg)).first().getString("snapshotId"));
+                assertEquals("Original draft", snapshots.find(eq("_id", snapshot)).first().getString("name"));
+                assertEquals("Edited draft", snapshots.find(eq("_id", editedSnapshot)).first().getString("name"));
+                assertEquals(3, snapshots.countDocuments());
+                assertEquals(2, journal.countDocuments(eq("action", "TEST_DRAFT_SNAPSHOT_CAPTURED")));
+                assertEquals(Decision.DENIED, store.verify(scope, second.bearer()).decision());
+                var editedScope = new TestFormSharePolicy.Scope(org, workflow, FormEnvironment.TEST, reg, editedSnapshot);
+                assertEquals(Decision.ACCESS_AUTHORIZED, store.verify(editedScope, edited.bearer()).decision());
+                assertEquals(Decision.DENIED, store.verify(editedScope, second.bearer()).decision());
+                assertEquals(journal.countDocuments(), delivery.countDocuments());
+            } finally {
+                assertTrue(name.startsWith("wap_qa_test_share_"));
+                db.drop();
+            }
+        }
+    }
+
+    private static Document guard(String id) {
+        return new Document("_id", id).append("state", "PREPARED").append("protocol", 1)
+                .append("authorityRevision", 1L).append("serialization", 0L);
+    }
+}
