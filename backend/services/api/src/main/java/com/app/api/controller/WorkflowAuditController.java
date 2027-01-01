@@ -1,5 +1,8 @@
 package com.app.api.controller;
 
+import com.app.api.audit.AuditedRequestHandoff;
+import com.app.persistence.admission.CanonicalRequestAuditStore.Route;
+
 import com.app.api.dto.WorkflowAuditLogResponse;
 import com.app.api.service.WorkflowAuditService;
 import com.app.common.enums.WorkflowAuditAction;
@@ -28,6 +31,7 @@ public class WorkflowAuditController {
     private final WorkflowAuditService auditService;
 
     @GetMapping
+    @AuditedRequestHandoff(Route.ORGANIZATION_AUDIT_LIST)
     public Page<WorkflowAuditLogResponse> listOrganizationAudits(
             @RequestParam(required = false) String workflowDefinitionId,
             @RequestParam(required = false) WorkflowAuditAction action,

@@ -2,6 +2,7 @@ package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
 import com.app.crypto.payload.ClassifiedPayloadProtection;
+import com.app.crypto.payload.MountedPayloadKeyRing;
 import org.bson.types.Binary;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowVersion;
@@ -33,6 +34,11 @@ import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -49,6 +55,8 @@ import static com.mongodb.client.model.Updates.set;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DispatchPublisherMongoRabbitIT {
+    @TempDir Path keyDirectory;
+
     @Test
     void actualPublishedRootsUseRealConfirmOrFreezeWithoutResend() throws Exception {
         assertEquals("true",System.getProperty("wap.qa.mongodb.required"));
@@ -367,72 +375,73 @@ class DispatchPublisherMongoRabbitIT {
                     assertMessage(next,fresh.executionId());
                     var second=new com.fasterxml.jackson.databind.ObjectMapper().readValue(next.getBody(),DispatchPublishPort.Envelope.class);
                     assertTrue(claims.claim(second,"capacity-denied").isEmpty());
-                    var keys=new TerminalFixtureKeys();
-                    var protection=new ClassifiedPayloadProtection(keys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
-                    var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
-                            lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1));
-                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
-                            claims.complete(wrongLease,protection,Duration.ofHours(1)));
-                    // Same-version mutation that still passes graph validation must not change the claimed source.
-                    versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
-                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
-                            claims.complete(lease,protection,Duration.ofHours(1)));
-                    versions.replaceOne(eq("_id",v1.get("_id")),v1);
-                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
-                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.COMPLETED,
-                            claims.complete(lease,protection,Duration.ofHours(1)));
-                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
-                            claims.complete(lease,protection,Duration.ofHours(1)));
-                    assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
-                    var results=db.getCollection(NativeExecutionClaimStore.RESULTS).find().sort(new Document("ordinal",1))
-                            .into(new java.util.ArrayList<>());
-                    assertEquals(2,results.size());
-                    String expected=(String)com.app.common.util.DataTransformUtils.calculateStringHash("synthetic-literal","SHA-256");
-                    for(int ordinal=0;ordinal<results.size();ordinal++) {
-                        var row=results.get(ordinal);
-                        assertEquals((long)ordinal,row.getLong("ordinal"));
-                        assertEquals(lease.taskIds().get(ordinal),row.getString("taskRef"));
-                        assertEquals("DETERMINISTIC_LOCAL_SHA256",row.getString("effectClassification"));
-                        assertFalse(row.toJson().contains(expected));
-                        var encrypted=new ClassifiedPayloadProtection.Envelope(row.getInteger("formatVersion"),row.getString("keyVersion"),
-                                row.get("wrappedDataKey",Binary.class).getData(),row.get("nonce",Binary.class).getData(),
-                                row.get("ciphertext",Binary.class).getData());
-                        byte[] opened=protection.open(NativeExecutionClaimStore.resultContext(lease,row.getString("_id")),encrypted);
-                        try {assertEquals(expected,new String(opened,java.nio.charset.StandardCharsets.US_ASCII));}
-                        finally {java.util.Arrays.fill(opened,(byte)0);}
+                    try (var keys=mountedFixtureKeys(org)) {
+                        var protection=new ClassifiedPayloadProtection(keys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
+                        var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
+                                lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1));
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(wrongLease,protection,Duration.ofHours(1)));
+                        // Same-version mutation that still passes graph validation must not change the claimed source.
+                        versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(lease,protection,Duration.ofHours(1)));
+                        versions.replaceOne(eq("_id",v1.get("_id")),v1);
+                        assertEquals(0L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.COMPLETED,
+                                claims.complete(lease,protection,Duration.ofHours(1)));
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(lease,protection,Duration.ofHours(1)));
+                        assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                        var results=db.getCollection(NativeExecutionClaimStore.RESULTS).find().sort(new Document("ordinal",1))
+                                .into(new java.util.ArrayList<>());
+                        assertEquals(2,results.size());
+                        String expected=(String)com.app.common.util.DataTransformUtils.calculateStringHash("synthetic-literal","SHA-256");
+                        for(int ordinal=0;ordinal<results.size();ordinal++) {
+                            var row=results.get(ordinal);
+                            assertEquals((long)ordinal,row.getLong("ordinal"));
+                            assertEquals(lease.taskIds().get(ordinal),row.getString("taskRef"));
+                            assertEquals("DETERMINISTIC_LOCAL_SHA256",row.getString("effectClassification"));
+                            assertFalse(row.toJson().contains(expected));
+                            var encrypted=new ClassifiedPayloadProtection.Envelope(row.getInteger("formatVersion"),row.getString("keyVersion"),
+                                    row.get("wrappedDataKey",Binary.class).getData(),row.get("nonce",Binary.class).getData(),
+                                    row.get("ciphertext",Binary.class).getData());
+                            byte[] opened=protection.open(NativeExecutionClaimStore.resultContext(lease,row.getString("_id")),encrypted);
+                            try {assertEquals(expected,new String(opened,java.nio.charset.StandardCharsets.US_ASCII));}
+                            finally {java.util.Arrays.fill(opened,(byte)0);}
+                        }
+                        var handler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(protection),Duration.ofHours(1),"real-handler");
+                        var adapter=new RabbitNativeDispatchDelivery(handler);
+                        // Same-length ciphertext modification must deny duplicate terminal ACK evidence, without opening secrets.
+                        var resultRow=results.getFirst();
+                        byte[] flipped=resultRow.get("ciphertext",Binary.class).getData().clone();
+                        flipped[0]^=1;
+                        db.getCollection(NativeExecutionClaimStore.RESULTS).updateOne(eq("_id",resultRow.get("_id")),set("ciphertext",new Binary(flipped)));
+                        assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
+                        db.getCollection(NativeExecutionClaimStore.RESULTS).replaceOne(eq("_id",resultRow.get("_id")),resultRow);
+                        assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,first));
+                        // No managed protection configured: stop before claim, with no slot or effect.
+                        var disabled=new NativeExecutionDeliveryHandler(claims,java.util.Optional.empty(),Duration.ofHours(1),"disabled-handler");
+                        assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,disabled.onDelivery(second));
+                        assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                        // Actual product handler claims, runs and seals the second broker delivery, then adapter ACKs.
+                        assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,next));
+                        assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                        assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                        // Actual policy-denied seal after durable prepare: no result, no release, no ACK.
+                        var third=channel.basicGet(queue,false);
+                        assertMessage(third,unknown.executionId());
+                        var thirdEnvelope=new com.fasterxml.jackson.databind.ObjectMapper().readValue(third.getBody(),DispatchPublishPort.Envelope.class);
+                        var denied=new ClassifiedPayloadProtection(keys);
+                        var deniedHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(denied),Duration.ofHours(1),"denied");
+                        var deniedAdapter=new RabbitNativeDispatchDelivery(deniedHandler);
+                        assertEquals(RabbitNativeDispatchDelivery.Outcome.STOP_ACK_UNCONFIRMED,deniedAdapter.handle(channel,third));
+                        // Handler does not republish; explicit read-only duplicate classification remains denied after expiry.
+                        assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
+                        clock.advance(Duration.ofMinutes(2));
+                        assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
+                        // Stop channel after the unconfirmed delivery. It requeues under Rabbit semantics;
+                        // this fixture does not run an automatic resubscribe or retry loop.
                     }
-                    var handler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(protection),Duration.ofHours(1),"real-handler");
-                    var adapter=new RabbitNativeDispatchDelivery(handler);
-                    // Same-length ciphertext modification must deny duplicate terminal ACK evidence, without opening secrets.
-                    var resultRow=results.getFirst();
-                    byte[] flipped=resultRow.get("ciphertext",Binary.class).getData().clone();
-                    flipped[0]^=1;
-                    db.getCollection(NativeExecutionClaimStore.RESULTS).updateOne(eq("_id",resultRow.get("_id")),set("ciphertext",new Binary(flipped)));
-                    assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
-                    db.getCollection(NativeExecutionClaimStore.RESULTS).replaceOne(eq("_id",resultRow.get("_id")),resultRow);
-                    assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,first));
-                    // No managed protection configured: stop before claim, with no slot or effect.
-                    var disabled=new NativeExecutionDeliveryHandler(claims,java.util.Optional.empty(),Duration.ofHours(1),"disabled-handler");
-                    assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,disabled.onDelivery(second));
-                    assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
-                    // Actual product handler claims, runs and seals the second broker delivery, then adapter ACKs.
-                    assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,next));
-                    assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
-                    assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
-                    // Actual policy-denied seal after durable prepare: no result, no release, no ACK.
-                    var third=channel.basicGet(queue,false);
-                    assertMessage(third,unknown.executionId());
-                    var thirdEnvelope=new com.fasterxml.jackson.databind.ObjectMapper().readValue(third.getBody(),DispatchPublishPort.Envelope.class);
-                    var denied=new ClassifiedPayloadProtection(keys);
-                    var deniedHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(denied),Duration.ofHours(1),"denied");
-                    var deniedAdapter=new RabbitNativeDispatchDelivery(deniedHandler);
-                    assertEquals(RabbitNativeDispatchDelivery.Outcome.STOP_ACK_UNCONFIRMED,deniedAdapter.handle(channel,third));
-                    // Handler does not republish; explicit read-only duplicate classification remains denied after expiry.
-                    assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
-                    clock.advance(Duration.ofMinutes(2));
-                    assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
-                    // Stop channel after the unconfirmed delivery. It requeues under Rabbit semantics;
-                    // this fixture does not run an automatic resubscribe or retry loop.
                     }
                     try(var inspect=connection.createChannel()) {
                         var requeued=inspect.basicGet(queue,false);
@@ -453,37 +462,25 @@ class DispatchPublisherMongoRabbitIT {
                 assertEquals(11L,db.getCollection(DELIVERY).countDocuments());
                 assertEquals(4L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
                 assertEquals(3L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE).find(eq("_id",daily.get("_id"))).first()));
-                System.out.println("PASS: actual manual roots, exact native Rabbit delivery, ciphertext-authenticated duplicate and fresh terminal ACK, denied seal requeues unacknowledged; no production consumer");
+                System.out.println("PASS: actual manual roots, exact native Rabbit delivery with mounted managed payload key, ciphertext-authenticated duplicate and fresh terminal ACK, denied seal requeues unacknowledged; no production consumer");
             } finally { db.drop(); }
         }
     }
 
-    /** Ephemeral authenticated wrapping for synthetic integration data only. Not a managed deployment provider. */
-    private static final class TerminalFixtureKeys implements ClassifiedPayloadProtection.ManagedKeyProvider {
-        private final java.security.SecureRandom random=new java.security.SecureRandom();
-        private final byte[] kek=new byte[32];
-        TerminalFixtureKeys(){ random.nextBytes(kek); }
-        @Override public String currentKeyVersion(ClassifiedPayloadProtection.Context context){return "fixture-key-v1";}
-        @Override public byte[] wrapDataKey(ClassifiedPayloadProtection.Context context,String version,byte[] dataKey,byte[] aad)
-                throws java.security.GeneralSecurityException {
-            byte[] nonce=new byte[12]; random.nextBytes(nonce);
-            byte[] encrypted=cipher(javax.crypto.Cipher.ENCRYPT_MODE,version,nonce,aad).doFinal(dataKey);
-            byte[] output=java.util.Arrays.copyOf(nonce,nonce.length+encrypted.length);
-            System.arraycopy(encrypted,0,output,nonce.length,encrypted.length);
-            return output;
+    /** Generate synthetic KEK once in a private POSIX file; exercise the actual mounted provider. */
+    private MountedPayloadKeyRing mountedFixtureKeys(String org) throws Exception {
+        Path key=Files.createTempFile(keyDirectory.toRealPath(),"native-kek-",".key",
+                PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        byte[] generated=new byte[32];
+        try {
+            new java.security.SecureRandom().nextBytes(generated);
+            Files.write(key,generated);
+        } finally {
+            java.util.Arrays.fill(generated,(byte)0);
         }
-        @Override public byte[] unwrapDataKey(ClassifiedPayloadProtection.Context context,String version,byte[] wrapped,byte[] aad)
-                throws java.security.GeneralSecurityException {
-            return cipher(javax.crypto.Cipher.DECRYPT_MODE,version,java.util.Arrays.copyOf(wrapped,12),aad)
-                    .doFinal(java.util.Arrays.copyOfRange(wrapped,12,wrapped.length));
-        }
-        private javax.crypto.Cipher cipher(int mode,String version,byte[] nonce,byte[] aad)
-                throws java.security.GeneralSecurityException {
-            if(!"fixture-key-v1".equals(version))throw new java.security.GeneralSecurityException("Fixture key unavailable");
-            var cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(mode,new javax.crypto.spec.SecretKeySpec(kek,"AES"),new javax.crypto.spec.GCMParameterSpec(128,nonce));
-            cipher.updateAAD(aad); return cipher;
-        }
+        Files.setPosixFilePermissions(key,PosixFilePermissions.fromString("r--------"));
+        return MountedPayloadKeyRing.load(List.of(new MountedPayloadKeyRing.TenantFiles(org,"fixture-key-v1",
+                List.of(new MountedPayloadKeyRing.VersionFile("fixture-key-v1",key)))));
     }
     private static WorkflowVersion nativeSnapshot(String org,String id,int version) {
         var draft=new WorkflowDefinition();

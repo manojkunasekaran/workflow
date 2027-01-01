@@ -1,5 +1,8 @@
 package com.app.api.controller;
 
+import com.app.api.audit.AuditedRequestHandoff;
+import com.app.persistence.admission.CanonicalRequestAuditStore.Route;
+
 import com.app.api.dto.HumanTaskResponse;
 import com.app.api.service.ExecutionStreamService;
 import com.app.api.service.WorkflowExecutionService;
@@ -61,6 +64,7 @@ public class WorkflowExecutionController {
      * Get all workflow executions (paginated, most recent first).
      */
     @GetMapping
+    @AuditedRequestHandoff(Route.EXECUTION_HISTORY)
     public ResponseEntity<Page<ExecutionListSummary>> getAllExecutions(
             @PageableDefault(sort = "startTime", direction = Sort.Direction.DESC) Pageable pageable) {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore())
@@ -71,6 +75,7 @@ public class WorkflowExecutionController {
      * Get workflow execution by ID.
      */
     @GetMapping("/{id}")
+    @AuditedRequestHandoff(Route.EXECUTION_DETAIL)
     public WorkflowExecution getExecutionById(@PathVariable String id) {
         return executionService.getExecutionById(id);
     }
@@ -79,6 +84,7 @@ public class WorkflowExecutionController {
      * Get all task executions for a workflow execution.
      */
     @GetMapping("/{id}/tasks")
+    @AuditedRequestHandoff(Route.EXECUTION_TASKS)
     public List<WorkflowTaskExecution> getTaskExecutions(@PathVariable String id) {
         return executionService.getTaskExecutions(id);
     }
@@ -87,6 +93,7 @@ public class WorkflowExecutionController {
      * Stream live execution updates (SSE).
      */
     @GetMapping(value = "/{id}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    @AuditedRequestHandoff(Route.EXECUTION_STREAM)
     public ResponseEntity<SseEmitter> stream(@PathVariable String id) {
         // Authorize in the tenant-scoped service before installing any listener.
         WorkflowExecution execution;
