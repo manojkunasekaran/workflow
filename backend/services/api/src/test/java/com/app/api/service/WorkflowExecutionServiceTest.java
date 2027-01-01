@@ -102,17 +102,22 @@ class WorkflowExecutionServiceTest {
         WorkflowExecution exec = service.triggerExecution("wf-1", null, ExecutionType.ASYNC);
         assertThat(exec.getWorkflowVersion()).isNull();
 
-        when(executionRepository.findByOrganizationIdAndTargetTaskIdIsNull(eq("org-1"), any()))
+        when(executionRepository.findHistorySummaries(eq("org-1"), any()))
                 .thenReturn(Page.empty());
         service.getAllExecutions(PageRequest.of(0, 500));
 
         ArgumentCaptor<Pageable> captor = ArgumentCaptor.forClass(Pageable.class);
-        verify(executionRepository).findByOrganizationIdAndTargetTaskIdIsNull(eq("org-1"), captor.capture());
+        verify(executionRepository).findHistorySummaries(eq("org-1"), captor.capture());
         assertThat(captor.getValue().getPageSize()).isEqualTo(100);
+        assertThat(captor.getValue().getSort()).isEqualTo(Sort.by(Sort.Direction.DESC, "startTime", "_id"));
 
         service.getAllExecutions(PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "startTime")));
         assertThrows(ValidationException.class, () ->
                 service.getAllExecutions(PageRequest.of(0, 20, Sort.by(Sort.Direction.DESC, "unknownField"))));
+        assertThrows(ValidationException.class, () ->
+                service.getAllExecutions(PageRequest.of(6000, 20, Sort.by(Sort.Direction.DESC, "startTime"))));
+        assertThrows(ValidationException.class, () ->
+                service.getAllExecutions(PageRequest.of(0, 20, Sort.by("startTime", "startTime"))));
     }
 
     @Test

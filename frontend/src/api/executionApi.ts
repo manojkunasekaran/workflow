@@ -29,6 +29,14 @@ export interface WorkflowExecution {
     triggerInputs?: Record<string, any>;
 }
 
+/** Closed root history DTO, independent of the detail and trigger entity contract. */
+export type ExecutionListSummary = Pick<WorkflowExecution,
+    'id' | 'workflowId' | 'workflowDefinitionId' | 'workflowVersion' |
+    'triggeredBy' | 'status' | 'startTime' | 'endTime' | 'currentTaskId' | 'nextTaskId'
+> & {
+    taskExecutionSummaries?: Array<{ taskDefinitionId: string; status: string }>;
+};
+
 export interface WorkflowTaskExecution {
     id: string;
     workflowExecutionId: string;
@@ -84,8 +92,8 @@ export const executionApi = {
     /**
      * Get all workflow executions (paginated API — returns content array)
      */
-    getPage: async (params: ExecutionPageParams = {}): Promise<PageResponse<WorkflowExecution>> => {
-        const response = await axios.get<PageResponse<WorkflowExecution>>(`${API_BASE_URL}/executions`, {
+    getPage: async (params: ExecutionPageParams = {}): Promise<PageResponse<ExecutionListSummary>> => {
+        const response = await axios.get<PageResponse<ExecutionListSummary>>(`${API_BASE_URL}/executions`, {
             params,
         });
         return {
@@ -97,7 +105,7 @@ export const executionApi = {
         };
     },
 
-    getAll: async (): Promise<WorkflowExecution[]> => {
+    getAll: async (): Promise<ExecutionListSummary[]> => {
         const page = await executionApi.getPage();
         return page.content;
     },

@@ -5,6 +5,7 @@ import com.app.api.service.ExecutionStreamService;
 import com.app.api.service.WorkflowExecutionService;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.model.ExecutionListSummary;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.UnauthorizedException;
 import com.app.execution.events.ExecutionEvent;
@@ -13,6 +14,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.http.MediaType;
+import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.web.PageableHandlerMethodArgumentResolver;
+
+import java.util.List;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -35,7 +41,24 @@ class WorkflowExecutionControllerTest {
         streamService = mock(ExecutionStreamService.class);
         mvc = MockMvcBuilders.standaloneSetup(new WorkflowExecutionController(executionService, streamService))
                 .setControllerAdvice(new GlobalExceptionHandler())
+                .setCustomArgumentResolvers(new PageableHandlerMethodArgumentResolver())
                 .build();
+    }
+
+    @Test
+    void historySerializesOnlySummaryWithoutRawExecutionFields() throws Exception {
+        var row = new ExecutionListSummary("exec-summary", "workflow-1", "workflow-1", 1, null,
+                WorkflowExecutionStatus.QUEUED, null, null, null, null, List.of());
+        when(executionService.getAllExecutions(any(Pageable.class))).thenReturn(new PageImpl<>(List.of(row)));
+        mvc.perform(get("/executions"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.content[0].id").value("exec-summary"))
+                .andExpect(jsonPath("$.content[0].status").value("QUEUED"))
+                .andExpect(jsonPath("$.content[0].triggerInputs").doesNotExist())
+                .andExpect(jsonPath("$.content[0].taskOutputs").doesNotExist())
+                .andExpect(jsonPath("$.content[0].organizationId").doesNotExist());
+        verifyNoInteractions(streamService);
     }
 
     @Test

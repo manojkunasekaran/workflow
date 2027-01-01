@@ -4,6 +4,7 @@ import lombok.Data;
 import lombok.EqualsAndHashCode;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.index.Indexed;
+import org.springframework.data.mongodb.core.index.CompoundIndex;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
@@ -24,6 +25,8 @@ import com.app.common.model.variable.VariableValue;
 @Data
 @EqualsAndHashCode(callSuper = true)
 @Document(collection = CollectionNames.WORKFLOW_EXECUTIONS)
+@CompoundIndex(name = "execution_history_org_root_start_id",
+        def = "{ 'organizationId': 1, 'targetTaskId': 1, 'startTime': -1, '_id': -1 }", collation = "{ 'locale': 'simple' }")
 public class WorkflowExecution extends Auditable {
     @Id
     private String id;

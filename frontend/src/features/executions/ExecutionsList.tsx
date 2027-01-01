@@ -1,7 +1,7 @@
 import { forwardRef, type ComponentPropsWithoutRef, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { TableVirtuoso, type TableComponents } from 'react-virtuoso';
-import { executionApi, type WorkflowExecution } from '@/api/executionApi';
+import { executionApi, type ExecutionListSummary } from '@/api/executionApi';
 import { workflowApi } from '@/api/workflowApi';
 import { versionDetailToDefinition } from '@/features/workflow-studio/lib/workflowGraph';
 import type { WorkflowDefinition, WorkflowTask } from '@/types/api';
@@ -23,7 +23,9 @@ const PAGE_SIZE = 30;
 // Keep the virtualizer's own scroll container; a nested overflow wrapper
 // would break its endReached and sticky-header behavior.
 const ExecutionTableScroller = forwardRef<HTMLDivElement, ComponentPropsWithoutRef<'div'> & { context?: unknown }>(
-    function ExecutionTableScroller({ context: _context, ...props }, ref) {
+    function ExecutionTableScroller({ context, ...props }, ref) {
+        // Virtuoso context is not a DOM attribute.
+        void context;
         return (
             <div
                 {...props}
@@ -38,8 +40,8 @@ const ExecutionTableScroller = forwardRef<HTMLDivElement, ComponentPropsWithoutR
 );
 
 function createVirtuosoTableComponents(
-    onRowClick: (execution: WorkflowExecution) => void,
-): TableComponents<WorkflowExecution> {
+    onRowClick: (execution: ExecutionListSummary) => void,
+): TableComponents<ExecutionListSummary> {
     return {
         Scroller: ExecutionTableScroller,
         Table: ({ style, children }) => (
@@ -59,28 +61,28 @@ function createVirtuosoTableComponents(
     };
 }
 
-function findFailedStepId(execution: WorkflowExecution): string | null {
+function findFailedStepId(execution: ExecutionListSummary): string | null {
     const failed = execution.taskExecutionSummaries?.find(
         (summary) => summary.status.toUpperCase() === 'FAILED',
     );
     return failed?.taskDefinitionId ?? null;
 }
 
-function executionDefinitionId(execution: WorkflowExecution): string {
+function executionDefinitionId(execution: ExecutionListSummary): string {
     return execution.workflowDefinitionId || execution.workflowId;
 }
 
-function definitionCacheKey(execution: WorkflowExecution): string {
+function definitionCacheKey(execution: ExecutionListSummary): string {
     const definitionId = executionDefinitionId(execution);
     return `${definitionId}:${execution.workflowVersion ?? 'draft'}`;
 }
 
-function unavailableWorkflowLabel(execution: WorkflowExecution): string {
+function unavailableWorkflowLabel(execution: ExecutionListSummary): string {
     return execution.workflowVersion != null ? 'Pinned version unavailable' : 'Workflow unavailable';
 }
 
 function resolveWorkflowName(
-    execution: WorkflowExecution,
+    execution: ExecutionListSummary,
     definitions: Record<string, WorkflowDefinition>,
     failedDefinitionKeys: Set<string>,
 ) {
@@ -113,7 +115,7 @@ function resolveTaskDisplayName(definition: WorkflowDefinition | undefined, task
     return taskTypeLabel(task.type);
 }
 
-function primaryStepId(execution: WorkflowExecution): string | null {
+function primaryStepId(execution: ExecutionListSummary): string | null {
     const status = execution.status.toUpperCase();
 
     if (status === 'FAILED') {
@@ -128,7 +130,7 @@ function primaryStepId(execution: WorkflowExecution): string | null {
 }
 
 function renderStepLabel(
-    execution: WorkflowExecution,
+    execution: ExecutionListSummary,
     definitions: Record<string, WorkflowDefinition>,
     failedDefinitionKeys: Set<string>,
 ) {
@@ -160,7 +162,7 @@ function renderStepLabel(
 }
 
 function renderProgress(
-    execution: WorkflowExecution,
+    execution: ExecutionListSummary,
     definitions: Record<string, WorkflowDefinition>,
     failedDefinitionKeys: Set<string>,
 ) {
@@ -183,8 +185,7 @@ function renderProgress(
     return `${Math.min(completed, total)} / ${total}`;
 }
 
-function triggerLabel(execution: WorkflowExecution): string {
-    if (execution.targetTaskId) return 'Test';
+function triggerLabel(execution: ExecutionListSummary): string {
     const triggeredBy = (execution.triggeredBy ?? 'MANUAL').toUpperCase();
     if (triggeredBy === 'POLL') return 'Poll';
     if (triggeredBy === 'WEBHOOK') return 'Webhook';
@@ -193,7 +194,7 @@ function triggerLabel(execution: WorkflowExecution): string {
 }
 
 export default function ExecutionsList() {
-    const [executions, setExecutions] = useState<WorkflowExecution[]>([]);
+    const [executions, setExecutions] = useState<ExecutionListSummary[]>([]);
     const [definitions, setDefinitions] = useState<Record<string, WorkflowDefinition>>({});
     const [failedDefinitionKeys, setFailedDefinitionKeys] = useState<Set<string>>(() => new Set());
     const [isLoading, setIsLoading] = useState(true);

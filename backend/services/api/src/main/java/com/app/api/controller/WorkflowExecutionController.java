@@ -5,6 +5,7 @@ import com.app.api.service.ExecutionStreamService;
 import com.app.api.service.WorkflowExecutionService;
 import com.app.common.constant.ExecutionType;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.model.ExecutionListSummary;
 import com.app.common.entity.WorkflowTaskExecution;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.variable.VariableValue;
@@ -17,6 +18,7 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.web.PageableDefault;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -59,9 +61,10 @@ public class WorkflowExecutionController {
      * Get all workflow executions (paginated, most recent first).
      */
     @GetMapping
-    public Page<WorkflowExecution> getAllExecutions(
-            @PageableDefault(sort = "_id", direction = Sort.Direction.DESC) Pageable pageable) {
-        return executionService.getAllExecutions(pageable);
+    public ResponseEntity<Page<ExecutionListSummary>> getAllExecutions(
+            @PageableDefault(sort = "startTime", direction = Sort.Direction.DESC) Pageable pageable) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(executionService.getAllExecutions(pageable));
     }
 
     /**

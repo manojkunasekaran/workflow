@@ -5,7 +5,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import ExecutionsList from '../ExecutionsList';
-import { executionApi, type WorkflowExecution } from '@/api/executionApi';
+import { executionApi, type ExecutionListSummary } from '@/api/executionApi';
 import { workflowApi } from '@/api/workflowApi';
 
 vi.mock('@/api/executionApi', () => ({
@@ -27,9 +27,9 @@ vi.mock('react-virtuoso', () => ({
         fixedHeaderContent,
         itemContent,
     }: {
-        data?: WorkflowExecution[];
+        data?: ExecutionListSummary[];
         fixedHeaderContent?: () => ReactNode;
-        itemContent?: (index: number, item: WorkflowExecution) => ReactNode;
+        itemContent?: (index: number, item: ExecutionListSummary) => ReactNode;
     }) => (
         <table>
             <thead>{fixedHeaderContent?.()}</thead>
@@ -149,7 +149,7 @@ describe('ExecutionsList', () => {
                         workflowVersion: 42,
                         status: 'FAILED',
                         startTime: '2026-12-24T12:00:00Z',
-                        taskExecutionSummaries: [{ taskExecutionId: 'te-failed', taskDefinitionId: 't1', status: 'FAILED' }],
+                        taskExecutionSummaries: [{ taskDefinitionId: 't1', status: 'FAILED' }],
                     },
                 ],
                 totalElements: 1,

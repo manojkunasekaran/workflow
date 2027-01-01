@@ -9,6 +9,7 @@ import org.springframework.stereotype.Repository;
 
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.model.ExecutionListSummary;
 
 import java.util.Collection;
 import java.util.List;
@@ -59,8 +60,20 @@ public interface WorkflowExecutionRepository extends MongoRepository<WorkflowExe
             WorkflowExecutionStatus status,
             Pageable pageable);
 
-    Page<WorkflowExecution> findByOrganizationIdAndTargetTaskIdIsNull(
-            String organizationId,
-            Pageable pageable);
+    /** Only the history row metadata may cross the Mongo-to-service boundary. */
+    @Query(value = """
+            { 'organizationId': ?0, 'targetTaskId': null,
+              '$expr': { '$and': [
+                { '$eq': [ { '$type': '$organizationId' }, 'string' ] },
+                { '$in': [ { '$type': '$targetTaskId' }, ['null', 'missing'] ] }
+              ] } }
+            """,
+            fields = """
+            { '_id': 1, 'workflowId': 1, 'workflowDefinitionId': 1, 'workflowVersion': 1,
+              'triggeredBy': 1, 'status': 1, 'startTime': 1, 'endTime': 1,
+              'currentTaskId': 1, 'nextTaskId': 1,
+              'taskExecutionSummaries.taskDefinitionId': 1, 'taskExecutionSummaries.status': 1 }
+            """, collation = "{ 'locale': 'simple' }", hint = "execution_history_org_root_start_id")
+    Page<ExecutionListSummary> findHistorySummaries(String organizationId, Pageable pageable);
 }
 

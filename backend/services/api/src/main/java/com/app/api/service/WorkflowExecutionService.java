@@ -9,6 +9,7 @@ import com.app.common.constant.ExecutionType;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.model.ExecutionListSummary;
 import com.app.common.entity.WorkflowTaskExecution;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
@@ -22,6 +23,7 @@ import com.app.persistence.repository.WorkflowVersionRepository;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
@@ -40,8 +42,8 @@ import com.app.api.config.properties.WorkflowApiProperties;
 @Service
 public class WorkflowExecutionService {
 
-    private static final Set<String> ALLOWED_EXECUTION_SORT_FIELDS = Set.of(
-            "_id", "startTime", "endTime", "status", "triggeredBy", "executionType", "workflowVersion");
+    private static final Set<String> ALLOWED_EXECUTION_SORT_FIELDS = Set.of("startTime");
+    private static final long MAX_HISTORY_OFFSET = 100_000L;
 
     private final WorkflowExecutionRepository executionRepository;
     private final WorkflowDefinitionRepository definitionRepository;
@@ -289,11 +291,18 @@ public class WorkflowExecutionService {
         return executionRepository.save(execution);
     }
 
-    public Page<WorkflowExecution> getAllExecutions(Pageable pageable) {
+    public Page<ExecutionListSummary> getAllExecutions(Pageable pageable) {
+        // Authorize before the data query; no client-selected organization.
+        String organization = organizationAccess.requireOrganizationId();
         Pageable clamped = PaginationUtils.clamp(
-                pageable, ALLOWED_EXECUTION_SORT_FIELDS, Sort.by(Sort.Direction.DESC, "_id"));
-        return executionRepository.findByOrganizationIdAndTargetTaskIdIsNull(
-                organizationAccess.requireOrganizationId(), clamped);
+                pageable, ALLOWED_EXECUTION_SORT_FIELDS, Sort.by(Sort.Direction.DESC, "startTime"));
+        if (clamped.getOffset() > MAX_HISTORY_OFFSET || clamped.getSort().stream().count() != 1) {
+            throw new ValidationException("Unsupported execution history pagination");
+        }
+        Sort.Direction direction = clamped.getSort().getOrderFor("startTime").getDirection();
+        Pageable stable = PageRequest.of(clamped.getPageNumber(), clamped.getPageSize(),
+                Sort.by(direction, "startTime", "_id"));
+        return executionRepository.findHistorySummaries(organization, stable);
     }
 
     public WorkflowExecution getExecutionById(String id) {
