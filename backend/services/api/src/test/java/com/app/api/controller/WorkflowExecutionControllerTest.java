@@ -15,6 +15,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.http.MediaType;
 import org.springframework.data.domain.PageImpl;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.web.PageableHandlerMethodArgumentResolver;
 
@@ -49,8 +50,8 @@ class WorkflowExecutionControllerTest {
     void historySerializesOnlySummaryWithoutRawExecutionFields() throws Exception {
         var row = new ExecutionListSummary("exec-summary", "workflow-1", "workflow-1", 1, null,
                 WorkflowExecutionStatus.QUEUED, null, null, null, null, List.of());
-        when(executionService.getAllExecutions(any(Pageable.class))).thenReturn(new PageImpl<>(List.of(row)));
-        mvc.perform(get("/executions"))
+        when(executionService.getAllExecutions(any(Pageable.class))).thenReturn(new PageImpl<>(List.of(row), PageRequest.of(0, 20), 1));
+        mvc.perform(get("/executions").accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
                 .andExpect(header().string("Cache-Control", "no-store"))
                 .andExpect(jsonPath("$.content[0].id").value("exec-summary"))
