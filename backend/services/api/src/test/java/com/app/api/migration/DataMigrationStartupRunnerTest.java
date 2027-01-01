@@ -151,7 +151,7 @@ class DataMigrationStartupRunnerTest {
         assertThatThrownBy(runner::runMigrations).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("reconcile before secure startup");
         verify(workflowDefinitionRepository, never()).save(any());
-        verify(workflowVersionRepository, never()).insert(any());
+        verify(workflowVersionRepository, never()).insert(any(WorkflowVersion.class));
         verifyNoInteractions(userAccountRepository, membershipRepository, triggerActivationService);
     }
 
