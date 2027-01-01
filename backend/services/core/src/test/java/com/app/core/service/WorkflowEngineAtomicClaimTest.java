@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
@@ -44,13 +45,15 @@ class WorkflowEngineAtomicClaimTest {
         WorkflowDefinition definition = WorkflowDefinition.builder().id("definition").tasks(List.of(task)).build();
 
         // Each repository read returns a distinct snapshot, like separate Mongo clients.
-        when(repository.findById("execution")).thenAnswer(invocation -> Optional.of(execution(status.get())));
+        when(repository.findLegacyById("execution")).thenAnswer(invocation -> Optional.of(execution(status.get())));
+        when(repository.findLegacyByIdAndOrganizationId("execution", "org"))
+                .thenAnswer(invocation -> Optional.of(execution(status.get())));
         when(resolver.resolveForExecution(any())).thenAnswer(invocation -> {
             bothResolved.countDown();
             assertTrue(bothResolved.await(5, TimeUnit.SECONDS));
             return definition;
         });
-        when(repository.claimRunning(eq("execution"), eq(WorkflowExecutionStatus.QUEUED)))
+        when(repository.claimLegacyRunning(eq("execution"), eq("org"), eq(WorkflowExecutionStatus.QUEUED)))
                 .thenAnswer(invocation -> status.compareAndSet(WorkflowExecutionStatus.QUEUED,
                         WorkflowExecutionStatus.RUNNING) ? 1L : 0L);
         when(repository.save(any())).thenAnswer(invocation -> {
@@ -78,7 +81,7 @@ class WorkflowEngineAtomicClaimTest {
             two.get(10, TimeUnit.SECONDS);
             assertTrue(finished.await(10, TimeUnit.SECONDS));
             assertEquals(WorkflowExecutionStatus.COMPLETED, status.get());
-            verify(repository, times(2)).claimRunning("execution", WorkflowExecutionStatus.QUEUED);
+            verify(repository, times(2)).claimLegacyRunning("execution", "org", WorkflowExecutionStatus.QUEUED);
             verify(taskExecutor, times(1)).execute(any(), any(), any());
             verify(repository, times(1)).save(any());
         } finally {
@@ -98,21 +101,84 @@ class WorkflowEngineAtomicClaimTest {
         try {
             for (WorkflowExecutionStatus status : List.of(WorkflowExecutionStatus.RUNNING,
                     WorkflowExecutionStatus.COMPLETED, WorkflowExecutionStatus.FAILED)) {
-                when(repository.findById("execution")).thenReturn(Optional.of(execution(status)));
+                when(repository.findLegacyById("execution")).thenReturn(Optional.of(execution(status)));
                 engine.processExecution("execution");
             }
-            when(repository.findById("execution")).thenReturn(Optional.of(execution(null)));
+            when(repository.findLegacyById("execution")).thenReturn(Optional.of(execution(null)));
             engine.processExecution("execution");
             verifyNoInteractions(resolver);
-            verify(repository, never()).claimRunning(any(), any());
+            verify(repository, never()).claimLegacyRunning(any(), any(), any());
 
-            when(repository.findById("execution")).thenReturn(Optional.of(execution(WorkflowExecutionStatus.PAUSED)));
+            when(repository.findLegacyById("execution")).thenReturn(Optional.of(execution(WorkflowExecutionStatus.PAUSED)));
             when(resolver.resolveForExecution(any())).thenReturn(WorkflowDefinition.builder().build());
-            when(repository.claimRunning("execution", WorkflowExecutionStatus.PAUSED)).thenReturn(0L);
+            when(repository.claimLegacyRunning("execution", "org", WorkflowExecutionStatus.PAUSED)).thenReturn(0L);
             engine.processExecution("execution");
-            verify(repository).claimRunning("execution", WorkflowExecutionStatus.PAUSED);
+            verify(repository).claimLegacyRunning("execution", "org", WorkflowExecutionStatus.PAUSED);
             verify(repository, never()).save(any());
             verifyNoInteractions(taskExecutor, events);
+        } finally {
+            engine.shutdown();
+        }
+    }
+
+    @Test
+    void nonLegacyMissingAndUntaggedRootsNeverReachDefinitionResolutionClaimOrTaskScheduling() {
+        var repository = mock(WorkflowExecutionRepository.class);
+        var taskRepository = mock(WorkflowTaskExecutionRepository.class);
+        var resolver = mock(PinnedWorkflowDefinitionResolver.class);
+        var events = mock(ExecutionEventPublisher.class);
+        var taskExecutor = mock(TaskExecutor.class);
+        var engine = engine(repository, taskRepository, resolver, events, taskExecutor);
+        try {
+            when(repository.findLegacyById("execution")).thenReturn(Optional.empty());
+            assertThrows(WorkflowEngine.LegacyExecutionUnavailable.class, () -> engine.processExecution("execution"));
+            // Defense after DB filtering: a malformed adapter must not re-enable a nonlegacy row.
+            for (String protocol : new String[] {null, ExecutionProtocol.NATIVE_DURABLE_V1, "UNKNOWN"}) {
+                WorkflowExecution nonLegacy = execution(WorkflowExecutionStatus.QUEUED);
+                nonLegacy.setExecutionProtocol(protocol);
+                when(repository.findLegacyById("execution")).thenReturn(Optional.of(nonLegacy));
+                assertThrows(WorkflowEngine.LegacyExecutionUnavailable.class, () -> engine.processExecution("execution"));
+            }
+            verify(repository, never()).findById(any());
+            verify(repository, never()).claimLegacyRunning(any(), any(), any());
+            verify(repository, never()).save(any());
+            verifyNoInteractions(resolver, taskRepository, taskExecutor, events);
+        } finally {
+            engine.shutdown();
+        }
+    }
+
+    @Test
+    void aClaimDoesNotPermitAnUntaggedOrNativeRootOnAsyncReread() throws Exception {
+        var repository = mock(WorkflowExecutionRepository.class);
+        var taskRepository = mock(WorkflowTaskExecutionRepository.class);
+        var resolver = mock(PinnedWorkflowDefinitionResolver.class);
+        var events = mock(ExecutionEventPublisher.class);
+        var taskExecutor = mock(TaskExecutor.class);
+        var engine = engine(repository, taskRepository, resolver, events, taskExecutor);
+        try {
+            var nativeRoot = execution(WorkflowExecutionStatus.RUNNING);
+            nativeRoot.setExecutionProtocol(ExecutionProtocol.NATIVE_DURABLE_V1);
+            when(repository.findLegacyById("execution")).thenReturn(Optional.of(execution(WorkflowExecutionStatus.QUEUED)));
+            var task = new WorkflowTask();
+            task.setTaskId("must-not-run");
+            task.setType(TaskType.HTTP_TASK);
+            when(resolver.resolveForExecution(any()))
+                    .thenReturn(WorkflowDefinition.builder().tasks(List.of(task)).build());
+            when(repository.claimLegacyRunning("execution", "org", WorkflowExecutionStatus.QUEUED)).thenReturn(1L);
+            when(repository.findLegacyByIdAndOrganizationId("execution", "org")).thenReturn(Optional.of(nativeRoot));
+
+            engine.processExecution("execution");
+            // Drain the actual async executor before proving it never dispatched the task.
+            var executorField = WorkflowEngine.class.getDeclaredField("executor");
+            executorField.setAccessible(true);
+            var executor = (java.util.concurrent.ExecutorService) executorField.get(engine);
+            engine.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+            verify(repository).findLegacyByIdAndOrganizationId("execution", "org");
+            assertEquals(WorkflowExecutionStatus.RUNNING, nativeRoot.getStatus());
+            verify(repository, never()).save(any());
+            verifyNoInteractions(taskRepository, taskExecutor);
         } finally {
             engine.shutdown();
         }
@@ -121,6 +187,8 @@ class WorkflowEngineAtomicClaimTest {
     private static WorkflowExecution execution(WorkflowExecutionStatus status) {
         WorkflowExecution execution = new WorkflowExecution();
         execution.setId("execution");
+        execution.setOrganizationId("org");
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         execution.setWorkflowId("definition");
         execution.setWorkflowDefinitionId("definition");
         execution.setStatus(status);

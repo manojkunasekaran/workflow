@@ -1,6 +1,7 @@
 package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
+import com.app.common.constant.ExecutionProtocol;
 import com.app.crypto.payload.ClassifiedPayloadProtection;
 import com.app.crypto.payload.MountedPayloadKeyRing;
 import com.app.crypto.payload.MountedAdmissionHmacKey;
@@ -64,6 +65,7 @@ import static com.app.persistence.admission.AcceptedRootQuotaAccounting.*;
 import static com.app.persistence.admission.AcceptedRootPublication.*;
 import static com.mongodb.client.model.Filters.eq;
 import static com.mongodb.client.model.Updates.set;
+import static com.mongodb.client.model.Updates.unset;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -318,6 +320,7 @@ class DispatchPublisherMongoRabbitIT {
                 assertEquals(1,accepted.version());
                 var root=db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first();
                 assertEquals(org,root.getString("organizationId"));
+                assertEquals(ExecutionProtocol.NATIVE_DURABLE_V1,root.get(ExecutionProtocol.FIELD));
                 assertEquals(1,root.getInteger("workflowVersion"));
                 assertEquals(actor.toHexString(),root.getString("createdBy"));
                 String admission=root.getString("admissionId");
@@ -496,6 +499,17 @@ class DispatchPublisherMongoRabbitIT {
                     assertTrue(claims.claim(actual,"entitlement-mismatch",protection).isEmpty());
                     db.getCollection(ADMISSIONS).updateOne(eq("_id",admittedLedger.get("_id")),set("entitlementRevision",1L));
                     assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                    var protocolRoot=db.getCollection(ROOTS);
+                    var protocolTarget=eq("_id",accepted.executionId());
+                    // No missing, legacy or malformed array marker grants native claim.
+                    protocolRoot.updateOne(protocolTarget,unset(ExecutionProtocol.FIELD));
+                    assertTrue(claims.claim(actual,"untagged",protection).isEmpty());
+                    protocolRoot.updateOne(protocolTarget,set(ExecutionProtocol.FIELD,ExecutionProtocol.LEGACY_V1));
+                    assertTrue(claims.claim(actual,"legacy-ingress",protection).isEmpty());
+                    protocolRoot.updateOne(protocolTarget,set(ExecutionProtocol.FIELD,List.of(ExecutionProtocol.NATIVE_DURABLE_V1)));
+                    assertTrue(claims.claim(actual,"array-protocol",protection).isEmpty());
+                    assertUnclaimed(db,org,accepted.executionId());
+                    protocolRoot.updateOne(protocolTarget,set(ExecutionProtocol.FIELD,ExecutionProtocol.NATIVE_DURABLE_V1));
                     var lease=claims.claim(actual,"worker",protection).orElseThrow();
                     var claimEvent=db.getCollection(JOURNAL).find(eq("action","WORKER_CLAIM")).first();
                     assertNotNull(claimEvent);
@@ -516,6 +530,10 @@ class DispatchPublisherMongoRabbitIT {
                     assertTrue(claims.claim(actual,"duplicate",protection).isEmpty());
                     var second=new DispatchPublishPort.Envelope(1,fresh.executionId(),0,fresh.executionId()+":0");
                     assertTrue(claims.claim(second,"capacity-denied",protection).isEmpty());
+                    protocolRoot.updateOne(protocolTarget,set(ExecutionProtocol.FIELD,List.of(ExecutionProtocol.NATIVE_DURABLE_V1)));
+                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                            claims.complete(lease,protection,Duration.ofHours(1)));
+                    protocolRoot.updateOne(protocolTarget,set(ExecutionProtocol.FIELD,ExecutionProtocol.NATIVE_DURABLE_V1));
                         var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
                                 lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1),
                                 lease.payloadKeyVersion(),lease.payloadKeyBinding());
@@ -577,6 +595,9 @@ class DispatchPublisherMongoRabbitIT {
                         var adapter=new RabbitNativeDispatchDelivery(rotatedHandler);
                         // Root/slot key pin and exact row key label cannot be silently substituted.
                         var terminalRoot=db.getCollection(ROOTS).find(eq("_id",lease.executionId())).first();
+                        protocolRoot.updateOne(protocolTarget,set(ExecutionProtocol.FIELD,ExecutionProtocol.LEGACY_V1));
+                        assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
+                        protocolRoot.replaceOne(protocolTarget,terminalRoot);
                         db.getCollection(ROOTS).updateOne(eq("_id",lease.executionId()),set("admittedSourceDigest","0".repeat(64)));
                         assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
                         db.getCollection(ROOTS).replaceOne(eq("_id",lease.executionId()),terminalRoot);

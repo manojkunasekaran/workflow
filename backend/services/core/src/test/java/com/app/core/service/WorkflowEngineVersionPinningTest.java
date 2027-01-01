@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
@@ -111,14 +112,15 @@ class WorkflowEngineVersionPinningTest {
 
         execution = new WorkflowExecution();
         execution.setId("exec-pin-1");
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         execution.setWorkflowId("wf-1");
         execution.setWorkflowDefinitionId("def-1");
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setTaskOutputs(new ConcurrentHashMap<>());
         execution.setTaskExecutionSummaries(new ArrayList<>());
 
-        lenient().when(executionRepository.claimRunning(any(), any())).thenAnswer(invocation -> {
-            WorkflowExecutionStatus expected = invocation.getArgument(1);
+        lenient().when(executionRepository.claimLegacyRunning(any(), any(), any())).thenAnswer(invocation -> {
+            WorkflowExecutionStatus expected = invocation.getArgument(2);
             synchronized (execution) {
                 if (execution.getStatus() != expected) {
                     return 0L;
@@ -129,7 +131,9 @@ class WorkflowEngineVersionPinningTest {
             }
         });
 
-        when(executionRepository.findById("exec-pin-1")).thenReturn(Optional.of(execution));
+        when(executionRepository.findLegacyById("exec-pin-1")).thenReturn(Optional.of(execution));
+        lenient().when(executionRepository.findLegacyByIdAndOrganizationId("exec-pin-1", "org-1"))
+                .thenReturn(Optional.of(execution));
         lenient().when(taskExecutionRepository.findAllByWorkflowExecutionId("exec-pin-1")).thenReturn(List.of());
         lenient().when(taskExecutionRepository.save(any(WorkflowTaskExecution.class))).thenAnswer(inv -> {
             WorkflowTaskExecution saved = inv.getArgument(0);
@@ -167,29 +171,14 @@ class WorkflowEngineVersionPinningTest {
     }
 
     @Test
-    void processExecution_withPinnedVersionAndNullOrg_usesLegacyVersionLookup() throws Exception {
+    void processExecution_withPinnedVersionAndNullOrg_neverFallsBackToGlobalLookup() {
         execution.setOrganizationId(null);
         execution.setWorkflowVersion(1);
 
-        WorkflowVersion pinned = WorkflowVersion.builder()
-                .organizationId("org-1")
-                .workflowDefinitionId("def-1")
-                .version(1)
-                .snapshotType(WorkflowVersionSnapshotType.PUBLISHED)
-                .name("Pinned v1")
-                .tasks(List.of(httpTask("legacy_pinned_task")))
-                .build();
-
-        when(workflowVersionRepository.findByWorkflowDefinitionIdAndVersion("def-1", 1))
-                .thenReturn(Optional.of(pinned));
-
-        engine.processExecution("exec-pin-1");
-        WorkflowEngineBranchJoinTestSupport.awaitTerminalStatus(execution, 10_000);
-
-        assertThat(execution.getStatus()).isEqualTo(WorkflowExecutionStatus.COMPLETED);
-        assertThat(executedTaskIds).containsExactly("legacy_pinned_task");
-        verify(workflowVersionRepository).findByWorkflowDefinitionIdAndVersion("def-1", 1);
-        verifyNoInteractions(definitionRepository);
+        assertThatThrownBy(() -> engine.processExecution("exec-pin-1"))
+                .isInstanceOf(WorkflowEngine.LegacyExecutionUnavailable.class);
+        verify(executionRepository, never()).claimLegacyRunning(any(), any(), any());
+        verifyNoInteractions(workflowVersionRepository, definitionRepository, eventPublisher);
     }
 
     @Test
@@ -206,7 +195,7 @@ class WorkflowEngineVersionPinningTest {
 
         assertThat(execution.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
         verify(executionRepository, never()).save(any());
-        verify(executionRepository, never()).claimRunning(any(), any());
+        verify(executionRepository, never()).claimLegacyRunning(any(), any(), any());
         verifyNoInteractions(definitionRepository, eventPublisher);
     }
 

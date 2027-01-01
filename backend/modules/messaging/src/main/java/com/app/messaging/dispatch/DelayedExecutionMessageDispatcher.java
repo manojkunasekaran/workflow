@@ -1,5 +1,6 @@
 package com.app.messaging.dispatch;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.messaging.rabbit.QueueConstants;
 import com.app.messaging.rabbit.WorkflowExecutionMessage;
 
@@ -29,7 +30,7 @@ public class DelayedExecutionMessageDispatcher {
         rabbitTemplate.convertAndSend(
                 "",
                 QueueConstants.TOPIC_WORKFLOW_EXECUTION_DELAY,
-                new WorkflowExecutionMessage(executionId, Instant.now()),
+                new WorkflowExecutionMessage(executionId, Instant.now(), ExecutionProtocol.LEGACY_V1),
                 message -> {
                     message.getMessageProperties().setExpiration(String.valueOf(delayMs));
                     return message;

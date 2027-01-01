@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
@@ -98,14 +99,16 @@ abstract class WorkflowEngineBranchJoinTestSupport {
 
         execution = new WorkflowExecution();
         execution.setId("exec-1");
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
+        execution.setOrganizationId("org-1");
         execution.setWorkflowId("wf-1");
         execution.setWorkflowDefinitionId("def-1");
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setTaskOutputs(new ConcurrentHashMap<>());
         execution.setTaskExecutionSummaries(new ArrayList<>());
 
-        lenient().when(executionRepository.claimRunning(any(), any())).thenAnswer(invocation -> {
-            WorkflowExecutionStatus expected = invocation.getArgument(1);
+        lenient().when(executionRepository.claimLegacyRunning(any(), any(), any())).thenAnswer(invocation -> {
+            WorkflowExecutionStatus expected = invocation.getArgument(2);
             synchronized (execution) {
                 if (execution.getStatus() != expected) {
                     return 0L;
@@ -116,11 +119,12 @@ abstract class WorkflowEngineBranchJoinTestSupport {
             }
         });
 
-        when(executionRepository.findById("exec-1")).thenReturn(Optional.of(execution));
+        when(executionRepository.findLegacyById("exec-1")).thenReturn(Optional.of(execution));
+        when(executionRepository.findLegacyByIdAndOrganizationId("exec-1", "org-1")).thenReturn(Optional.of(execution));
     }
 
     protected void runEngine(WorkflowDefinition definition) throws InterruptedException {
-        when(definitionRepository.findById("def-1")).thenReturn(Optional.of(definition));
+        when(definitionRepository.findByIdAndOrganizationId("def-1", "org-1")).thenReturn(Optional.of(definition));
         engine.processExecution("exec-1");
         awaitTerminalStatus(execution, 30_000);
     }

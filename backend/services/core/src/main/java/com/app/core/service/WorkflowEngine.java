@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
@@ -77,11 +78,16 @@ public class WorkflowEngine {
      * Process an execution message — claims an eligible status → RUNNING atomically and runs the workflow.
      */
     public void processExecution(String executionId) {
-        log.info("Processing execution: executionId={}", executionId);
+        if (executionId == null || executionId.isBlank()) {
+            throw new LegacyExecutionUnavailable();
+        }
 
-        WorkflowExecution execution = executionRepository.findById(executionId)
-                .orElseThrow(() -> new IllegalStateException("Execution not found: " + executionId));
+        WorkflowExecution execution = executionRepository.findLegacyById(executionId)
+                .filter(root -> ExecutionProtocol.LEGACY_V1.equals(root.getExecutionProtocol())
+                        && root.getOrganizationId() != null && !root.getOrganizationId().isBlank())
+                .orElseThrow(LegacyExecutionUnavailable::new);
 
+        String organizationId = execution.getOrganizationId();
         WorkflowExecutionStatus observedStatus = execution.getStatus();
         if (!isClaimable(observedStatus)) {
             log.warn("Skipping execution {} — status {}", executionId, execution.getStatus());
@@ -92,7 +98,7 @@ public class WorkflowEngine {
 
         // Resolve before claiming so a missing pinned definition leaves the
         // execution eligible for a later corrected attempt.
-        if (executionRepository.claimRunning(executionId, observedStatus) != 1) {
+        if (executionRepository.claimLegacyRunning(executionId, organizationId, observedStatus) != 1) {
             log.info("Execution {} was already claimed or its status changed", executionId);
             return;
         }
@@ -104,7 +110,14 @@ public class WorkflowEngine {
 
         publishEvent(execution);
 
-        CompletableFuture.runAsync(() -> executeWorkflow(definition, executionId), executor);
+        CompletableFuture.runAsync(() -> executeWorkflow(definition, executionId, organizationId), executor);
+    }
+
+    /** Unknown and nonlegacy roots intentionally share the same failure. */
+    public static final class LegacyExecutionUnavailable extends RuntimeException {
+        public LegacyExecutionUnavailable() {
+            super("Legacy execution unavailable");
+        }
     }
 
     private boolean isClaimable(WorkflowExecutionStatus status) {
@@ -127,13 +140,13 @@ public class WorkflowEngine {
      * Core execution loop — runs tasks sequentially, handles branching and pausing.
      * When a task returns PAUSED, persists state and exits naturally.
      */
-    private void executeWorkflow(WorkflowDefinition definition, @NonNull final String executionId) {
-        WorkflowExecution execution = executionRepository.findById(executionId)
-                .orElseThrow(() -> new IllegalStateException("Execution not found: " + executionId));
-
-        if (WorkflowExecutionStatus.COMPLETED.equals(execution.getStatus())
-                || WorkflowExecutionStatus.FAILED.equals(execution.getStatus())) {
-            log.warn("Skipping workflow loop for execution {} — status {}", executionId, execution.getStatus());
+    private void executeWorkflow(WorkflowDefinition definition, @NonNull final String executionId, String organizationId) {
+        WorkflowExecution execution = executionRepository.findLegacyByIdAndOrganizationId(executionId, organizationId)
+                .orElse(null);
+        if (execution == null || !ExecutionProtocol.LEGACY_V1.equals(execution.getExecutionProtocol())
+                || !organizationId.equals(execution.getOrganizationId())
+                || execution.getStatus() != WorkflowExecutionStatus.RUNNING) {
+            log.warn("Skipping workflow loop without a running legacy root");
             return;
         }
 

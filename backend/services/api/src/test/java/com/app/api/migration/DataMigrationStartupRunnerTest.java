@@ -26,7 +26,6 @@ import com.app.persistence.repository.OrganizationRepository;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.UserAccountRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
-import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowVersionRepository;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -77,7 +76,6 @@ class DataMigrationStartupRunnerTest {
     @Mock private TriggerActivationService triggerActivationService;
     @Mock private FormRegistrationService formRegistrationService;
     @Mock private IntegrationCredentialRepository credentialRepository;
-    @Mock private WorkflowExecutionRepository executionRepository;
     @Mock private IntegrationRepository integrationRepository;
     @Mock private FormRegistrationRepository formRegistrationRepository;
     @Mock private FormSubmissionRepository formSubmissionRepository;
@@ -113,7 +111,6 @@ class DataMigrationStartupRunnerTest {
                 triggerActivationService,
                 formRegistrationService,
                 credentialRepository,
-                executionRepository,
                 integrationRepository,
                 formRegistrationRepository,
                 formSubmissionRepository,
@@ -144,7 +141,7 @@ class DataMigrationStartupRunnerTest {
         verify(securePinVerifier, times(2)).verify();
         verify(workflowDefinitionRepository, never()).findAll();
         verifyNoInteractions(userAccountRepository, membershipRepository, credentialRepository,
-                integrationRepository, executionRepository, authSessionRepository, triggerActivationService);
+                integrationRepository, authSessionRepository, triggerActivationService);
         verify(organizationRepository, never()).save(any());
         verify(workflowDefinitionRepository, never()).save(any());
     }

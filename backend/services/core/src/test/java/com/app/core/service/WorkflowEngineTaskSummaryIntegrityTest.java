@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
@@ -111,9 +112,10 @@ class WorkflowEngineTaskSummaryIntegrityTest {
         PinnedWorkflowDefinitionResolver resolver = mock(PinnedWorkflowDefinitionResolver.class);
         when(resolver.resolveForExecution(root)).thenReturn(definition);
         WorkflowExecutionRepository rootRepository = mock(WorkflowExecutionRepository.class);
-        when(rootRepository.findById(root.getId())).thenReturn(Optional.of(root));
+        when(rootRepository.findLegacyById(root.getId())).thenReturn(Optional.of(root));
+        when(rootRepository.findLegacyByIdAndOrganizationId(root.getId(), "org-1")).thenReturn(Optional.of(root));
         // Combined QA includes #13's atomic persisted RUNNING claim.
-        when(rootRepository.claimRunning(root.getId(), WorkflowExecutionStatus.QUEUED)).thenReturn(1L);
+        when(rootRepository.claimLegacyRunning(root.getId(), "org-1", WorkflowExecutionStatus.QUEUED)).thenReturn(1L);
         CountDownLatch terminalPersisted = new CountDownLatch(1);
         when(rootRepository.save(any(WorkflowExecution.class))).thenAnswer(invocation -> {
             WorkflowExecution saved = invocation.getArgument(0);
@@ -200,6 +202,8 @@ class WorkflowEngineTaskSummaryIntegrityTest {
     private static WorkflowExecution execution(String definitionId) {
         WorkflowExecution root = new WorkflowExecution();
         root.setId("execution-summary-test");
+        root.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
+        root.setOrganizationId("org-1");
         root.setWorkflowId("legacy-workflow");
         root.setWorkflowDefinitionId(definitionId);
         root.setStatus(WorkflowExecutionStatus.QUEUED);

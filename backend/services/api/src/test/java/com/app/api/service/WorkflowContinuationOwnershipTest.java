@@ -117,9 +117,10 @@ class WorkflowContinuationOwnershipTest {
 
     @Test
     void formResumeRejectsCompletedTaskFromAnotherRootEvenWithSameNodeId() {
+        when(organizationAccess.requireOrganizationId()).thenReturn("org");
         WorkflowExecution root = pausedRoot("form-node");
         WorkflowTaskExecution task = task("different-root", "form-node", "FORM", TaskExecutionStatus.COMPLETED);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
         assertThrows(ResourceNotFoundException.class, () -> service.resumeAfterFormStep("root", "task"));
@@ -127,23 +128,35 @@ class WorkflowContinuationOwnershipTest {
     }
 
     @Test
-    void formResumeRejectsForeignOrganizationBeforeLookingUpTask() {
-        WorkflowExecution root = pausedRoot("form-node");
-        root.setOrganizationId("foreign-org");
-        when(roots.findById("root")).thenReturn(Optional.of(root));
-        doThrow(new ResourceNotFoundException("Resource", "organization mismatch"))
-                .when(organizationAccess).assertSameOrganization("foreign-org");
+    void formResumeRejectsForeignOrNonLegacyRootBeforeLookingUpTask() {
+        when(organizationAccess.requireOrganizationId()).thenReturn("org");
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.empty());
 
         assertThrows(ResourceNotFoundException.class, () -> service.resumeAfterFormStep("root", "task"));
-        verifyNoInteractions(tasks);
+        verifyNoInteractions(tasks, dispatcher);
+        verify(roots, never()).findById(any());
+        verify(roots, never()).queueLegacyContinuation(any(), any(), any());
+    }
+
+    @Test
+    void formResumeDoesNotDispatchWhenScopedLegacyContinuationCompareAndSetLoses() {
+        WorkflowExecution root = pausedRoot("form-node");
+        WorkflowTaskExecution task = task("root", "form-node", "FORM", TaskExecutionStatus.COMPLETED);
+        when(organizationAccess.requireOrganizationId()).thenReturn("org");
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
+        when(tasks.findById("task")).thenReturn(Optional.of(task));
+        when(roots.queueLegacyContinuation("root", "org", "form-node")).thenReturn(0L);
+
+        assertThrows(ValidationException.class, () -> service.resumeAfterFormStep("root", "task"));
         assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
     }
 
     @Test
     void formResumeRejectsSameRootDifferentNode() {
+        when(organizationAccess.requireOrganizationId()).thenReturn("org");
         WorkflowExecution root = pausedRoot("form-node");
         WorkflowTaskExecution task = task("root", "old-node", "FORM", TaskExecutionStatus.COMPLETED);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
         assertThrows(ValidationException.class, () -> service.resumeAfterFormStep("root", "task"));
@@ -152,14 +165,18 @@ class WorkflowContinuationOwnershipTest {
 
     @Test
     void formResumeQueuesOnlyCompletedCurrentTask() {
+        when(organizationAccess.requireOrganizationId()).thenReturn("org");
         WorkflowExecution root = pausedRoot("form-node");
         WorkflowTaskExecution task = task("root", "form-node", "FORM", TaskExecutionStatus.COMPLETED);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
+        when(roots.queueLegacyContinuation("root", "org", "form-node")).thenReturn(1L);
         service.resumeAfterFormStep("root", "task");
+        verify(organizationAccess).requireOrganizationId();
         verify(organizationAccess).assertSameOrganization("org");
-        verify(roots).save(root);
+        verify(roots).queueLegacyContinuation("root", "org", "form-node");
+        verify(roots, never()).save(any());
         verify(dispatcher).dispatch(ExecutionType.ASYNC, "root");
         verify(tasks, never()).save(any());
         assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
@@ -172,7 +189,7 @@ class WorkflowContinuationOwnershipTest {
         prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("human-node");
         root.setStatus(status);
-        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
 
         assertThrows(ValidationException.class,
                 () -> service.respondToHumanTask("root", "task", response()));
@@ -186,7 +203,7 @@ class WorkflowContinuationOwnershipTest {
         prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("new-node");
         WorkflowTaskExecution task = humanTask("root", "old-node", outcome);
-        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
         assertThrows(ResourceNotFoundException.class,
@@ -200,7 +217,7 @@ class WorkflowContinuationOwnershipTest {
         prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("human-node");
         WorkflowTaskExecution task = humanTask("other-root", "human-node", HumanTaskOutcome.APPROVED);
-        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
         assertThrows(ResourceNotFoundException.class,
@@ -214,7 +231,7 @@ class WorkflowContinuationOwnershipTest {
         prepareHumanAuthority();
         WorkflowExecution root = pausedRoot(null);
         WorkflowTaskExecution task = humanTask("root", "human-node", HumanTaskOutcome.APPROVED);
-        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
 
         assertThrows(ValidationException.class,
                 () -> service.respondToHumanTask("root", "task", response()));
@@ -229,9 +246,12 @@ class WorkflowContinuationOwnershipTest {
         prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("human-node");
         WorkflowTaskExecution task = humanTask("root", "human-node", outcome);
-        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
+        when(roots.findLegacyByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
         when(tasks.save(task)).thenReturn(task);
+        if (outcome != HumanTaskOutcome.PENDING) {
+            when(roots.queueLegacyContinuation("root", "org", "human-node")).thenReturn(1L);
+        }
 
         assertThat(service.respondToHumanTask("root", "task", response())).isSameAs(task);
         verify(organizationAccess).requireOrganizationId();
@@ -256,7 +276,8 @@ class WorkflowContinuationOwnershipTest {
             assertThat(root.getEndTime()).isNull();
             var order = inOrder(tasks, roots, dispatcher);
             order.verify(tasks).save(task);
-            order.verify(roots).save(root);
+            order.verify(roots).queueLegacyContinuation("root", "org", "human-node");
+            verify(roots, never()).save(any());
             order.verify(dispatcher).dispatch(ExecutionType.ASYNC, "root");
         }
     }

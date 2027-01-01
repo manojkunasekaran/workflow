@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
@@ -117,7 +118,7 @@ class PublishedRuntimePinTest {
     @Test
     void backupPinFailsAtEngineEntryBeforeClaimEventOrTask() {
         WorkflowExecution execution = execution("org-a", 2);
-        when(executions.findById("exec-a")).thenReturn(Optional.of(execution));
+        when(executions.findLegacyById("exec-a")).thenReturn(Optional.of(execution));
         when(versions.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-a", "wf-a", 2))
                 .thenReturn(Optional.of(snapshot("org-a", "wf-a", 2, WorkflowVersionSnapshotType.PRE_RESTORE_BACKUP)));
 
@@ -127,7 +128,7 @@ class PublishedRuntimePinTest {
             assertThatThrownBy(() -> engine.processExecution("exec-a"))
                     .isInstanceOf(ResourceNotFoundException.class);
             assertThat(execution.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
-            verify(executions).findById("exec-a");
+            verify(executions).findLegacyById("exec-a");
             verifyNoMoreInteractions(executions);
             verifyNoInteractions(definitions, tasks, events, taskExecutor);
         } finally {
@@ -138,6 +139,7 @@ class PublishedRuntimePinTest {
     private static WorkflowExecution execution(String organizationId, Integer pin) {
         WorkflowExecution execution = new WorkflowExecution();
         execution.setId("exec-a");
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         execution.setWorkflowDefinitionId("wf-a");
         execution.setOrganizationId(organizationId);
         execution.setWorkflowVersion(pin);

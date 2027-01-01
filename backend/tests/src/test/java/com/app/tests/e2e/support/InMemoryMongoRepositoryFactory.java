@@ -1,5 +1,6 @@
 package com.app.tests.e2e.support;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.entity.WorkflowAuditLog;
 import com.app.common.entity.Organization;
 import com.app.common.entity.AuthSession;
@@ -197,18 +198,42 @@ public class InMemoryMongoRepositoryFactory {
                         (Pageable) args[6]);
             }
 
-            // Mirror the explicit conditional MongoDB update used by engine claims.
-            if ("claimRunning".equals(name) && entityClass == WorkflowExecution.class) {
+            // Test-only mirror of the explicit repository protocol gate. Real
+            // BSON validation (arrays and mixed native keys) is covered by Mongo IT.
+            if (entityClass == WorkflowExecution.class
+                    && Set.of("findLegacyById", "findLegacyByIdAndOrganizationId",
+                            "claimLegacyRunning", "queueLegacyContinuation").contains(name)) {
                 synchronized (store) {
-                    WorkflowExecutionStatus expected = (WorkflowExecutionStatus) args[1];
                     WorkflowExecution execution = (WorkflowExecution) store.get(args[0]);
-                    if (execution == null || expected == null || execution.getStatus() != expected
-                            || !Set.of(WorkflowExecutionStatus.PENDING, WorkflowExecutionStatus.QUEUED,
-                                    WorkflowExecutionStatus.PAUSED).contains(expected)) {
+                    boolean eligible = execution != null && execution.getOrganizationId() != null
+                            && !execution.getOrganizationId().isBlank()
+                            && ExecutionProtocol.LEGACY_V1.equals(execution.getExecutionProtocol())
+                            && execution.getStatus() != null
+                            && (args.length == 1 || Objects.equals(execution.getOrganizationId(), args[1]));
+                    if (name.startsWith("findLegacy")) {
+                        return eligible ? Optional.of(deepCopy(execution)) : Optional.empty();
+                    }
+                    if (!eligible) {
                         return 0L;
                     }
+
+                    WorkflowExecutionStatus next;
+                    if ("claimLegacyRunning".equals(name)) {
+                        if (execution.getStatus() != args[2]
+                                || !Set.of(WorkflowExecutionStatus.PENDING, WorkflowExecutionStatus.QUEUED,
+                                        WorkflowExecutionStatus.PAUSED).contains(execution.getStatus())) {
+                            return 0L;
+                        }
+                        next = WorkflowExecutionStatus.RUNNING;
+                    } else {
+                        if (execution.getStatus() != WorkflowExecutionStatus.PAUSED || execution.getCurrentTaskId() == null
+                                || !execution.getCurrentTaskId().equals(args[2])) {
+                            return 0L;
+                        }
+                        next = WorkflowExecutionStatus.QUEUED;
+                    }
                     WorkflowExecution updated = (WorkflowExecution) deepCopy(execution);
-                    updated.setStatus(WorkflowExecutionStatus.RUNNING);
+                    updated.setStatus(next);
                     updated.setEndTime(null);
                     updated.setUpdatedAt(Instant.now());
                     store.put(args[0], updated);

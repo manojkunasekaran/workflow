@@ -1,5 +1,6 @@
 package com.app.messaging.dispatch;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.ExecutionType;
 import com.app.messaging.rabbit.QueueConstants;
 import com.app.messaging.rabbit.RabbitMessagingNames;
@@ -29,7 +30,7 @@ public class AsyncExecutionMessageDispatcher implements ExecutionMessageDispatch
         rabbitTemplate.convertAndSend(
                 RabbitMessagingNames.EXCHANGE_WORKFLOW,
                 QueueConstants.TOPIC_WORKFLOW_EXECUTION,
-                new WorkflowExecutionMessage(executionId, Instant.now()));
+                new WorkflowExecutionMessage(executionId, Instant.now(), ExecutionProtocol.LEGACY_V1));
         log.info("Async execution message dispatched");
     }
 }

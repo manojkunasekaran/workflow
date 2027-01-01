@@ -1,5 +1,6 @@
 package com.app.common.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import org.springframework.data.annotation.Id;
@@ -38,6 +39,10 @@ public class WorkflowExecution extends Auditable {
     private String workflowDefinitionId;
     private Integer workflowVersion;
     private ExecutionType executionType;
+
+    /** Internal immutable worker-routing identity, assigned only at root creation. */
+    @JsonIgnore
+    private String executionProtocol;
     private WorkflowExecutionStatus status;
 
     /** How this execution was triggered. Null or MANUAL for legacy executions. */

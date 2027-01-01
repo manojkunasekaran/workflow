@@ -141,7 +141,7 @@ public class FormPublicOrchestrationService {
         FormSessionTokenService.ParsedFormSession session =
                 sessionTokenService.parseAndValidate(resolved.registration().getSessionSigningSecret(), request.getSessionToken());
 
-        WorkflowExecution execution = executionRepository.findById(session.executionId())
+        WorkflowExecution execution = executionRepository.findLegacyByIdAndOrganizationId(session.executionId(), resolved.registration().getOrganizationId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", session.executionId()));
         if (!resolved.registration().getOrganizationId().equals(execution.getOrganizationId())) {
             throw new ValidationException("Invalid form session");
@@ -275,7 +275,7 @@ public class FormPublicOrchestrationService {
 
     private WorkflowExecution waitForSettle(String executionId) {
         for (int i = 0; i < 25; i++) {
-            WorkflowExecution current = executionRepository.findById(executionId)
+            WorkflowExecution current = executionRepository.findLegacyById(executionId)
                     .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
             if (WorkflowExecutionStatus.PAUSED.equals(current.getStatus())
                     || WorkflowExecutionStatus.COMPLETED.equals(current.getStatus())
@@ -289,7 +289,7 @@ public class FormPublicOrchestrationService {
                 break;
             }
         }
-        return executionRepository.findById(executionId)
+        return executionRepository.findLegacyById(executionId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
     }
 

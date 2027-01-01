@@ -135,7 +135,7 @@ class FormPublicOrchestrationServiceTest {
         when(executionService.triggerExecutionForOrganization(
                 eq("wf-1"), eq("org-1"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.FORM), eq(1)))
                 .thenReturn(exec);
-        when(executionRepository.findById("exec-1")).thenReturn(Optional.of(exec));
+        when(executionRepository.findLegacyById("exec-1")).thenReturn(Optional.of(exec));
         when(submissionStoreService.ensureSubmission(any(), any(), any(), any())).thenReturn(new FormSubmissionEntity());
 
         FormSubmitRequest req = new FormSubmitRequest();
@@ -168,7 +168,7 @@ class FormPublicOrchestrationServiceTest {
         when(executionService.triggerExecutionForOrganization(
                 eq("wf-1"), eq("org-1"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.FORM), isNull()))
                 .thenReturn(testExec);
-        when(executionRepository.findById("exec-test")).thenReturn(Optional.of(testExec));
+        when(executionRepository.findLegacyById("exec-test")).thenReturn(Optional.of(testExec));
         when(submissionStoreService.ensureSubmission(any(), any(), any(), any())).thenReturn(new FormSubmissionEntity());
 
         FormSubmitRequest req = new FormSubmitRequest();
@@ -224,8 +224,9 @@ class FormPublicOrchestrationServiceTest {
                 FormEnvironment.PROD, prodReg.getSlug())).thenReturn(Optional.of(prodReg));
         when(sessionTokenService.parseAndValidate("secret", "tok"))
                 .thenReturn(new FormSessionTokenService.ParsedFormSession("exec-prod-v1", "form_step"));
-        when(executionRepository.findById("exec-prod-v1"))
-                .thenReturn(Optional.of(pausedV1))
+        when(executionRepository.findLegacyByIdAndOrganizationId("exec-prod-v1", "org-1"))
+                .thenReturn(Optional.of(pausedV1));
+        when(executionRepository.findLegacyById("exec-prod-v1"))
                 .thenReturn(Optional.of(completedV1));
         when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "wf-1", 1))
                 .thenReturn(Optional.of(v1));

@@ -1,5 +1,6 @@
 package com.app.api.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.api.config.properties.DemoRootAdmissionFixture;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.constant.ExecutionType;
@@ -84,6 +85,7 @@ class WorkflowExecutionServiceTest {
         WorkflowExecution exec = service.triggerExecutionForOrganization(
                 "wf-1", "org-1", Map.of(), ExecutionType.ASYNC, TriggerType.WEBHOOK, 2);
 
+        assertThat(exec.getExecutionProtocol()).isEqualTo(ExecutionProtocol.LEGACY_V1);
         assertThat(exec.getWorkflowVersion()).isEqualTo(2);
         assertThat(exec.getOrganizationId()).isEqualTo("org-1");
         verify(messageDispatcherRegistry).dispatch(ExecutionType.ASYNC, exec.getId());

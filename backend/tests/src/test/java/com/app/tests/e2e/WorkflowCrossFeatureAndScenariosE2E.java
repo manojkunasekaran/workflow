@@ -1,5 +1,6 @@
 package com.app.tests.e2e;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.ExecutionType;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowExecution;
@@ -126,6 +127,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
         WorkflowExecutionRepository execRepo = bean(WorkflowExecutionRepository.class);
         WorkflowEngine engine = bean(WorkflowEngine.class);
         WorkflowExecution exec = new WorkflowExecution();
+        exec.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         exec.setOrganizationId("demo-org");
         exec.setWorkflowId(wfId);
         exec.setWorkflowDefinitionId(wfId);
@@ -335,6 +337,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
         WorkflowExecutionRepository execRepo = bean(WorkflowExecutionRepository.class);
         WorkflowEngine engine = bean(WorkflowEngine.class);
         WorkflowExecution exec = new WorkflowExecution();
+        exec.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         exec.setOrganizationId("demo-org");
         exec.setWorkflowId(wfId);
         exec.setWorkflowDefinitionId(wfId);

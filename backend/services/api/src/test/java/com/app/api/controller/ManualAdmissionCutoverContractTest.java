@@ -500,7 +500,8 @@ class ManualAdmissionCutoverContractTest {
         when(organizations.requireOrganizationId()).thenReturn("org-a");
         when(executions.findByIdAndOrganizationId("exec-read", "org-a")).thenReturn(Optional.of(root));
         mvc.perform(get("/executions/exec-read")).andExpect(status().isOk());
-        when(executions.findById("exec-read")).thenReturn(Optional.of(root));
+        when(executions.findLegacyByIdAndOrganizationId("exec-read", "org-a")).thenReturn(Optional.of(root));
+        when(executions.queueLegacyContinuation("exec-read", "org-a", "task")).thenReturn(1L);
         var task = new com.app.common.entity.WorkflowTaskExecution();
         task.setId("attempt");
         task.setWorkflowExecutionId("exec-read");
@@ -509,7 +510,8 @@ class ManualAdmissionCutoverContractTest {
         task.setStatus(com.app.common.constant.TaskExecutionStatus.COMPLETED);
         when(tasks.findById("attempt")).thenReturn(Optional.of(task));
         service.resumeAfterFormStep("exec-read", "attempt");
-        verify(executions).save(root);
+        verify(executions).queueLegacyContinuation("exec-read", "org-a", "task");
+        verify(executions, never()).save(any());
         verify(dispatcher).dispatch(ExecutionType.ASYNC, "exec-read");
     }
 

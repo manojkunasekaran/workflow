@@ -16,7 +16,6 @@ import com.app.common.entity.OrganizationMembership;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.UserAccount;
 import com.app.common.entity.WorkflowDefinition;
-import com.app.common.entity.WorkflowExecution;
 import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowStatus;
 import com.app.common.enums.WorkflowVersionSnapshotType;
@@ -41,7 +40,6 @@ import com.app.persistence.repository.OrganizationRepository;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.UserAccountRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
-import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowVersionRepository;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import com.app.persistence.service.SecureWorkflowPinVerifier;
@@ -91,7 +89,6 @@ public class DataMigrationStartupRunner {
     private final TriggerActivationService triggerActivationService;
     private final FormRegistrationService formRegistrationService;
     private final IntegrationCredentialRepository credentialRepository;
-    private final WorkflowExecutionRepository executionRepository;
     private final IntegrationRepository integrationRepository;
     private final FormRegistrationRepository formRegistrationRepository;
     private final FormSubmissionRepository formSubmissionRepository;
@@ -129,7 +126,7 @@ public class DataMigrationStartupRunner {
         // cleanup, this step must fail application startup if its invariant cannot be established.
         migrateLegacyWorkflowVersioning();
         executeMigrationStep("migrateOrphanCredentials", () -> migrateOrphanCredentials(defaultOrgId));
-        executeMigrationStep("migrateOrphanExecutions", () -> migrateOrphanExecutions(defaultOrgId));
+        // Execution ownership and worker identity are immutable here; historical rows require operator reconciliation.
         executeMigrationStep("migrateOrphanIntegrations", () -> migrateOrphanIntegrations(defaultOrgId));
         executeMigrationStep("migrateOrphanForms", () -> migrateOrphanForms(defaultOrgId));
         executeMigrationStep("migrateOrphanConnectors", () -> migrateOrphanConnectors(defaultOrgId));
@@ -202,14 +199,7 @@ public class DataMigrationStartupRunner {
             }
         }
 
-        // 4. Executions
-        List<WorkflowExecution> executions = executionRepository.findAll();
-        for (WorkflowExecution e : executions) {
-            if ("default-org".equals(e.getOrganizationId())) {
-                e.setOrganizationId("platform-admin-org");
-                executionRepository.save(e);
-            }
-        }
+        // Execution roots are deliberately excluded from this bulk legacy relabel.
 
         // 5. Integrations
         List<IntegrationEntity> integrations = integrationRepository.findAll();
@@ -677,35 +667,6 @@ public class DataMigrationStartupRunner {
         }
         if (migrated > 0) {
             log.info("Successfully migrated {} credential(s) to organization '{}'",
-                    migrated, defaultOrgId);
-        }
-    }
-
-    private void migrateOrphanExecutions(String defaultOrgId) {
-        Set<String> validOrgIds = getValidOrganizationIds();
-        Map<String, String> workflowOrgMap = workflowDefinitionRepository.findAll().stream()
-                .filter(w -> w.getId() != null && w.getOrganizationId() != null)
-                .collect(Collectors.toMap(WorkflowDefinition::getId, WorkflowDefinition::getOrganizationId, (a, b) -> a));
-
-        List<WorkflowExecution> executions = executionRepository.findAll();
-        int migrated = 0;
-        for (WorkflowExecution exec : executions) {
-            String orgId = exec.getOrganizationId();
-            if (orgId == null || orgId.isBlank() || !validOrgIds.contains(orgId.trim())) {
-                String targetOrg = defaultOrgId;
-                if (exec.getWorkflowDefinitionId() != null) {
-                    String wfOrg = workflowOrgMap.get(exec.getWorkflowDefinitionId());
-                    if (wfOrg != null && validOrgIds.contains(wfOrg)) {
-                        targetOrg = wfOrg;
-                    }
-                }
-                exec.setOrganizationId(targetOrg);
-                executionRepository.save(exec);
-                migrated++;
-            }
-        }
-        if (migrated > 0) {
-            log.info("Successfully migrated {} workflow execution(s) to organization '{}'",
                     migrated, defaultOrgId);
         }
     }

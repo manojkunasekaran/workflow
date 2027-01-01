@@ -1,5 +1,6 @@
 package com.app.api.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.api.dto.HumanTaskResponse;
 import com.app.api.exception.ManualAdmissionUnavailableException;
 import com.app.api.exception.RootAdmissionUnavailableException;
@@ -141,9 +142,9 @@ public class WorkflowExecutionService {
     }
 
     public void resumeAfterFormStep(String executionId, String taskExecutionId) {
-        WorkflowExecution execution = executionRepository.findById(executionId)
+        String organizationId = organizationAccess.requireOrganizationId();
+        WorkflowExecution execution = executionRepository.findLegacyByIdAndOrganizationId(executionId, organizationId)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
-
         organizationAccess.assertSameOrganization(execution.getOrganizationId());
         assertPaused(execution);
         WorkflowTaskExecution taskExecution = requireCurrentTask(execution, executionId, taskExecutionId);
@@ -155,9 +156,7 @@ public class WorkflowExecutionService {
             throw new ValidationException("Form step has not been submitted");
         }
 
-        execution.setStatus(WorkflowExecutionStatus.QUEUED);
-        execution.setEndTime(null);
-        executionRepository.save(execution);
+        queueLegacyContinuation(execution);
         messageDispatcherRegistry.dispatch(execution.getExecutionType(), executionId);
     }
 
@@ -244,6 +243,7 @@ public class WorkflowExecutionService {
     public WorkflowExecution triggerTestExecution(String definitionId, String targetTaskId, Map<String, Object> cachedSampleData) {
         requireLegacyManualIngressAvailable();
         WorkflowExecution execution = new WorkflowExecution();
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         execution.setWorkflowId(definitionId);
         execution.setWorkflowDefinitionId(definitionId);
         execution.setOrganizationId(organizationAccess.requireOrganizationId());
@@ -274,6 +274,7 @@ public class WorkflowExecutionService {
             Integer workflowVersion) {
         String definitionId = definition.getId();
         WorkflowExecution execution = new WorkflowExecution();
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         execution.setWorkflowId(definitionId);
         execution.setWorkflowDefinitionId(definitionId);
         execution.setOrganizationId(definition.getOrganizationId());
@@ -319,7 +320,7 @@ public class WorkflowExecutionService {
                                                     HumanTaskResponse response) {
         String organization = organizationAccess.requireOrganizationId();
         var actor = humanTaskResponseService.requireActor(organization);
-        WorkflowExecution execution = executionRepository.findByIdAndOrganizationId(executionId, organization)
+        WorkflowExecution execution = executionRepository.findLegacyByIdAndOrganizationId(executionId, organization)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
         if (!executionId.equals(execution.getId()) || !organization.equals(execution.getOrganizationId())) {
             throw new ResourceNotFoundException("WorkflowExecution", executionId);
@@ -335,15 +336,22 @@ public class WorkflowExecutionService {
         // generation-aware transactional continuation is needed for concurrent resumes.
         assertCurrentTask(execution, executionId, taskExecutionId, taskExecution);
 
-        execution.setStatus(WorkflowExecutionStatus.QUEUED);
-        execution.setEndTime(null);
-        executionRepository.save(execution);
+        queueLegacyContinuation(execution);
 
         messageDispatcherRegistry.dispatch(execution.getExecutionType(), executionId);
 
         log.info("Human task response dispatched");
 
         return taskExecution; // recorded response, not a post-dispatch mutable task reload
+    }
+
+    private void queueLegacyContinuation(WorkflowExecution execution) {
+        if (executionRepository.queueLegacyContinuation(execution.getId(), execution.getOrganizationId(),
+                execution.getCurrentTaskId()) != 1) {
+            throw new ValidationException("Execution is no longer waiting for this step");
+        }
+        execution.setStatus(WorkflowExecutionStatus.QUEUED);
+        execution.setEndTime(null);
     }
 
     private static void assertPaused(WorkflowExecution execution) {

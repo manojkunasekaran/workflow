@@ -18,14 +18,27 @@ import java.util.Optional;
 @Repository
 public interface WorkflowExecutionRepository extends MongoRepository<WorkflowExecution, String> {
 
-    /**
-     * Claim a single observed execution state without replacing the document.
-     * The caller supplies only an eligible pre-running state; MongoDB checks the
-     * predicate and updates the document in one operation.
-     */
-    @Query("{ '_id': ?0, 'status': { '$eq': ?1, '$in': ['PENDING', 'QUEUED', 'PAUSED'] } }")
+    @Query(value = "{ '_id': ?0, " + LegacyExecutionPredicate.FILTER + " }",
+            collation = LegacyExecutionPredicate.BINARY)
+    Optional<WorkflowExecution> findLegacyById(String executionId);
+
+    @Query(value = "{ '_id': ?0, 'organizationId': ?1, " + LegacyExecutionPredicate.FILTER + " }",
+            collation = LegacyExecutionPredicate.BINARY)
+    Optional<WorkflowExecution> findLegacyByIdAndOrganizationId(String executionId, String organizationId);
+
+    /** Atomically claim an observed pre-running state, only on a strictly legacy root. */
+    @Query(value = "{ '_id': ?0, 'organizationId': ?1,"
+            + " 'status': { '$eq': ?2, '$in': ['PENDING', 'QUEUED', 'PAUSED'] }, "
+            + LegacyExecutionPredicate.FILTER + " }", collation = LegacyExecutionPredicate.BINARY)
     @Update("{ '$set': { 'status': 'RUNNING', 'endTime': null }, '$currentDate': { 'updatedAt': true } }")
-    long claimRunning(String executionId, WorkflowExecutionStatus expectedStatus);
+    long claimLegacyRunning(String executionId, String organizationId, WorkflowExecutionStatus expectedStatus);
+
+    /** Atomically requeue only the observed legacy pause, without replacing the root. */
+    @Query(value = "{ '_id': ?0, 'organizationId': ?1, 'status': 'PAUSED', 'currentTaskId': ?2,"
+            + " '$and': [{ '$expr': { '$eq': [ { '$type': '$currentTaskId' }, 'string' ] } }], "
+            + LegacyExecutionPredicate.FILTER + " }", collation = LegacyExecutionPredicate.BINARY)
+    @Update("{ '$set': { 'status': 'QUEUED', 'endTime': null }, '$currentDate': { 'updatedAt': true } }")
+    long queueLegacyContinuation(String executionId, String organizationId, String currentTaskId);
 
     Optional<WorkflowExecution> findByIdAndOrganizationId(String id, String organizationId);
 

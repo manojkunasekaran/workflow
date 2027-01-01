@@ -1,5 +1,6 @@
 package com.app.persistence.admission;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.graph.DurableLinearGraphValidator;
 import com.app.common.graph.DurableLinearGraphValidator.Pin;
 import com.app.common.entity.WorkflowVersion;
@@ -13,6 +14,7 @@ import com.mongodb.WriteConcern;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoDatabase;
+import org.bson.BsonType;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.bson.types.Binary;
@@ -124,7 +126,8 @@ final class NativeExecutionClaimStore {
             if(!nativeMarkersReady(session))throw new Unavailable();
             var roots=db.getCollection(ROOTS);
             Document root=roots.find(session,eq("_id",executionId)).first();
-            if(root==null || !"QUEUED".equals(root.get("status")) || !"ASYNC".equals(root.get("executionType"))
+            if(root==null || !ExecutionProtocol.NATIVE_DURABLE_V1.equals(root.get(ExecutionProtocol.FIELD))
+                    || !"QUEUED".equals(root.get("status")) || !"ASYNC".equals(root.get("executionType"))
                     || !"MANUAL".equals(root.get("triggeredBy")) || !"PRODUCTION".equals(root.get("pool"))
                     || !Long.valueOf(0).equals(root.get("wakeGeneration")) || !Long.valueOf(0).equals(root.get("workerFence"))
                     || root.containsKey("workerOwner") || root.containsKey("workerLeaseUntil")
@@ -220,7 +223,7 @@ final class NativeExecutionClaimStore {
                     .append("workerAttempt",1L).append("status","HELD").append("policyRevision",revision)
                     .append("nativePayloadKeyVersion",lease.payloadKeyVersion()).append("nativePayloadKeyBinding",lease.payloadKeyBinding())
                     .append("inventoryEpoch",epoch).append("acquiredAt",time));
-            require(roots.updateOne(session,and(eq("_id",executionId),eq("organizationId",org),eq("status","QUEUED"),eq("workerFence",0L),eq("wakeGeneration",0L)),combine(set("status","RUNNING"),set("workerOwner",owner),
+            require(roots.updateOne(session,and(eq("_id",executionId),nativeRootProtocol(),eq("organizationId",org),eq("status","QUEUED"),eq("workerFence",0L),eq("wakeGeneration",0L)),combine(set("status","RUNNING"),set("workerOwner",owner),
                     set("workerLeaseUntil",expiry),set("workerFence",1L),set("workerAttempt",1L),
                     set("nativeTaskIds",tasks),set("nativeSnapshotId",snapshot.getId()),set("nativeSourceDigest",sourceDigest),
                     set("nativePayloadKeyVersion",lease.payloadKeyVersion()),set("nativePayloadKeyBinding",lease.payloadKeyBinding()),
@@ -454,7 +457,8 @@ final class NativeExecutionClaimStore {
                 || lease.expiresAt()==null || !lease.expiresAt().isAfter(now))return Optional.empty();
         if(!nativeMarkersReady(session))throw new Unavailable();
         var root=db.getCollection(ROOTS).find(session,active(lease,attemptState,invocation,Date.from(now))).first();
-        if(root==null || !"RUNNING".equals(root.get("status")) || !lease.organizationId().equals(root.get("organizationId"))
+        if(root==null || !ExecutionProtocol.NATIVE_DURABLE_V1.equals(root.get(ExecutionProtocol.FIELD))
+                || !"RUNNING".equals(root.get("status")) || !lease.organizationId().equals(root.get("organizationId"))
                 || !Long.valueOf(lease.fence()).equals(root.get("workerFence")) || !Long.valueOf(lease.attempt()).equals(root.get("workerAttempt"))
                 || !lease.owner().equals(root.get("workerOwner")) || !Date.from(lease.expiresAt()).equals(root.get("workerLeaseUntil"))
                 || !Long.valueOf(0).equals(root.get("wakeGeneration")) || !attemptState.equals(root.get("nativeAttemptState"))
@@ -560,8 +564,13 @@ final class NativeExecutionClaimStore {
                 && "VERIFIED_ORG".equals(delivery.get("partitionType")) && lease.organizationId().equals(delivery.get("partitionScopeId"));
     }
 
+    private static org.bson.conversions.Bson nativeRootProtocol() {
+        return and(eq(ExecutionProtocol.FIELD,ExecutionProtocol.NATIVE_DURABLE_V1),
+                type(ExecutionProtocol.FIELD,BsonType.STRING),not(type(ExecutionProtocol.FIELD,BsonType.ARRAY)));
+    }
+
     private static org.bson.conversions.Bson active(Lease lease,String state,String invocation,Date now) {
-        return and(eq("_id",lease.executionId()),eq("organizationId",lease.organizationId()),eq("status","RUNNING"),
+        return and(eq("_id",lease.executionId()),nativeRootProtocol(),eq("organizationId",lease.organizationId()),eq("status","RUNNING"),
                 eq("wakeGeneration",0L),eq("workerFence",lease.fence()),eq("workerAttempt",lease.attempt()),
                 eq("workerOwner",lease.owner()),eq("workerLeaseUntil",Date.from(lease.expiresAt())),gt("workerLeaseUntil",now),
                 eq("nativePayloadKeyVersion",lease.payloadKeyVersion()),eq("nativePayloadKeyBinding",lease.payloadKeyBinding()),
@@ -684,7 +693,8 @@ final class NativeExecutionClaimStore {
                 if(!nativeMarkersReady(session))return false;
                 String id=envelope.executionId();
                 var root=db.getCollection(ROOTS).find(session,eq("_id",id)).first();
-                if(root==null || !"COMPLETED".equals(root.get("status")) || !"COMPLETED".equals(root.get("nativeAttemptState"))
+                if(root==null || !ExecutionProtocol.NATIVE_DURABLE_V1.equals(root.get(ExecutionProtocol.FIELD))
+                        || !"COMPLETED".equals(root.get("status")) || !"COMPLETED".equals(root.get("nativeAttemptState"))
                         || !"ASYNC".equals(root.get("executionType")) || !"MANUAL".equals(root.get("triggeredBy"))
                         || !"PRODUCTION".equals(root.get("pool")) || !Boolean.FALSE.equals(root.get("concurrencySlotHeld"))
                         || root.containsKey("workerOwner") || root.containsKey("workerLeaseUntil")

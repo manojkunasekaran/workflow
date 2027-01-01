@@ -1,6 +1,7 @@
 package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.enums.WorkflowStatus;
 import com.app.common.graph.DurableLinearGraphValidator.Pin;
 import com.app.common.model.quota.ExecutionQuotaPolicy.Pool;
@@ -156,6 +157,7 @@ final class ManualRootAdmission {
                 .append("startTime",time).append("createdAt",time).append("updatedAt",time).append("createdBy",actorRef)
                 .append("lastModifiedBy",actorRef).append("taskExecutionSummaries",List.of())
                 .append("triggerInputs",new Document()).append("taskOutputs",new Document())
+                .append(ExecutionProtocol.FIELD,ExecutionProtocol.NATIVE_DURABLE_V1)
                 .append("admissionId",id).append("pool","PRODUCTION").append("wakeGeneration",0L).append("workerFence",0L)));
         var receipt=publication.chargeAndRecord(session,context.actor(),org,id,root,Pool.PRODUCTION,now);
         if(receipt.decision()!=AcceptedRootQuotaAccounting.Decision.CHARGED)

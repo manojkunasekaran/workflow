@@ -1,5 +1,6 @@
 package com.app.tests.e2e;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.api.migration.DataMigrationStartupRunner;
 import com.app.common.constant.ExecutionType;
 import com.app.common.constant.TriggerRegistrationStatus;
@@ -171,6 +172,7 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
         WorkflowEngine engine = bean(WorkflowEngine.class);
 
         WorkflowExecution exec = new WorkflowExecution();
+        exec.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         exec.setOrganizationId("demo-org");
         exec.setWorkflowId(wfId);
         exec.setWorkflowDefinitionId(wfId);
@@ -205,6 +207,7 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
         WorkflowExecutionRepository execRepo = bean(WorkflowExecutionRepository.class);
         WorkflowEngine engine = bean(WorkflowEngine.class);
         WorkflowExecution exec = new WorkflowExecution();
+        exec.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         exec.setOrganizationId("demo-org");
         exec.setWorkflowId(wfId);
         exec.setWorkflowDefinitionId(wfId);
@@ -271,6 +274,7 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
         WorkflowExecutionRepository execRepo = bean(WorkflowExecutionRepository.class);
         WorkflowEngine engine = bean(WorkflowEngine.class);
         WorkflowExecution exec = new WorkflowExecution();
+        exec.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         exec.setOrganizationId("demo-org");
         exec.setWorkflowId(wfId);
         exec.setWorkflowDefinitionId(wfId);
@@ -338,6 +342,7 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
         WorkflowExecutionRepository execRepo = bean(WorkflowExecutionRepository.class);
         WorkflowEngine engine = bean(WorkflowEngine.class);
         WorkflowExecution exec = new WorkflowExecution();
+        exec.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
         exec.setOrganizationId("demo-org");
         exec.setWorkflowId(wfId);
         exec.setWorkflowDefinitionId(wfId);

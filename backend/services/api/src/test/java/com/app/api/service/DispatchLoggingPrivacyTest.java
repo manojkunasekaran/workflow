@@ -1,5 +1,6 @@
 package com.app.api.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -57,6 +58,7 @@ class DispatchLoggingPrivacyTest {
                 eq(QueueConstants.TOPIC_WORKFLOW_EXECUTION), message.capture());
         assertThat(message.getValue().executionId()).isEqualTo(EXECUTION);
         assertThat(message.getValue().timestamp()).isNotNull();
+        assertThat(message.getValue().executionProtocol()).isEqualTo(ExecutionProtocol.LEGACY_V1);
     }
 
     @Test
@@ -69,7 +71,8 @@ class DispatchLoggingPrivacyTest {
         assertFixedLog(SyncExecutionMessageDispatcher.class, "Sync execution message dispatched",
                 () -> dispatcher.dispatch(EXECUTION));
         verify(stub).withDeadlineAfter(properties.getExecution().getSyncTimeoutSeconds(), TimeUnit.SECONDS);
-        verify(stub).processExecution(ProcessExecutionRequest.newBuilder().setExecutionId(EXECUTION).build());
+        verify(stub).processExecution(ProcessExecutionRequest.newBuilder().setExecutionId(EXECUTION)
+                .setExecutionProtocol(ExecutionProtocol.LEGACY_V1).build());
     }
 
     @Test
@@ -115,7 +118,8 @@ class DispatchLoggingPrivacyTest {
         // real response service rejects malformed IDs in its separate security regressions.
         var verifiedActor = mock(HumanTaskResponseService.VerifiedActor.class);
         when(access.requireOrganizationId()).thenReturn("org");
-        when(executions.findByIdAndOrganizationId(EXECUTION, "org")).thenReturn(Optional.of(root));
+        when(executions.findLegacyByIdAndOrganizationId(EXECUTION, "org")).thenReturn(Optional.of(root));
+        when(executions.queueLegacyContinuation(EXECUTION, "org", "current")).thenReturn(1L);
         when(responseService.requireActor("org")).thenReturn(verifiedActor);
         when(responseService.recordResponse(verifiedActor, root, TASK, response)).thenReturn(task);
         when(responseService.isTerminalOutcome(task)).thenReturn(true);
@@ -125,8 +129,8 @@ class DispatchLoggingPrivacyTest {
         verify(access).requireOrganizationId();
         verify(responseService).requireActor("org");
         verify(responseService).recordResponse(verifiedActor, root, TASK, response);
-        verify(executions).findByIdAndOrganizationId(EXECUTION, "org");
-        verify(executions).save(root);
+        verify(executions).findLegacyByIdAndOrganizationId(EXECUTION, "org");
+        verify(executions).queueLegacyContinuation(EXECUTION, "org", "current");
         verify(registry).dispatch(ExecutionType.ASYNC, EXECUTION);
         assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);
     }
