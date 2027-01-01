@@ -13,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
 @Service
@@ -86,7 +87,12 @@ public class FormRegistrationService {
                 });
         entity.setSlug(registrationSlug);
         entity.setActive(active && definition.getTrigger().getForm().isActive());
-        entity.setUpdatedAt(Instant.now());
+        // Record the exact candidate revision from the saved draft, not a client-supplied field.
+        // This is provenance metadata only; it cannot provision sharing readiness or a snapshot.
+        Integer draftVersion = definition.getDraftVersion();
+        entity.setSourceDraftVersion(environment == FormEnvironment.TEST && entity.isActive()
+                && draftVersion != null && draftVersion > 0 ? draftVersion : null);
+        entity.setUpdatedAt(Instant.now().truncatedTo(ChronoUnit.MILLIS));
         registrationRepository.save(entity);
     }
 }

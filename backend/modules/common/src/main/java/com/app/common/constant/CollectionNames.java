@@ -14,6 +14,7 @@ public class CollectionNames {
     public static final String OAUTH_STATES = "OAuthStates";
     public static final String CONNECTOR_OAUTH_PLATFORM_CONFIGS = "ConnectorOAuthPlatformConfigs";
     public static final String FORM_REGISTRATIONS = "FormRegistrations";
+    public static final String TEST_FORM_DRAFT_SNAPSHOTS = "test_form_draft_snapshots";
     public static final String FORM_SUBMISSIONS = "FormSubmissions";
     public static final String TRIGGER_REGISTRATIONS = "TriggerRegistrations";
     public static final String TRIGGER_POLL_STATES = "TriggerPollStates";

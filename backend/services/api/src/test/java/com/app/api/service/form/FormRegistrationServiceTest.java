@@ -39,6 +39,7 @@ class FormRegistrationServiceTest {
     @Test
     void syncTestFromWorkflowDefinition_onlyUpsertsTestEnvironment() {
         WorkflowDefinition def = formWorkflow("wf-1", "intake", true);
+        def.setDraftVersion(7);
         when(registrationRepository.findByWorkflowDefinitionIdAndEnvironment("wf-1", FormEnvironment.TEST))
                 .thenReturn(Optional.empty());
         when(registrationRepository.findByEnvironmentAndSlug(eq(FormEnvironment.TEST), any()))
@@ -51,7 +52,50 @@ class FormRegistrationServiceTest {
         verify(registrationRepository).save(captor.capture());
         assertThat(captor.getValue().getEnvironment()).isEqualTo(FormEnvironment.TEST);
         assertThat(captor.getValue().isActive()).isTrue();
+        assertThat(captor.getValue().getSourceDraftVersion()).isEqualTo(7);
+        assertThat(captor.getValue().getUpdatedAt().getNano() % 1_000_000).isZero();
         verify(registrationRepository, never()).findByWorkflowDefinitionIdAndEnvironment("wf-1", FormEnvironment.PROD);
+    }
+
+    @Test
+    void legacyAndInactiveTestRegistrationsCannotClaimCandidateDraftRevision() {
+        WorkflowDefinition def = formWorkflow("wf-1", "intake", true);
+        FormRegistrationEntity existing = new FormRegistrationEntity();
+        existing.setId("reg-test");
+        existing.setWorkflowDefinitionId("wf-1");
+        existing.setSourceDraftVersion(2);
+        when(registrationRepository.findByWorkflowDefinitionIdAndEnvironment("wf-1", FormEnvironment.TEST))
+                .thenReturn(Optional.of(existing));
+        when(registrationRepository.findByEnvironmentAndSlug(eq(FormEnvironment.TEST), any()))
+                .thenReturn(Optional.empty());
+        when(registrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.syncTestFromWorkflowDefinition(def);
+        assertThat(existing.getSourceDraftVersion()).isNull();
+
+        def.setDraftVersion(8);
+        def.getTrigger().getForm().setActive(false);
+        service.syncTestFromWorkflowDefinition(def);
+        assertThat(existing.getSourceDraftVersion()).isNull();
+        assertThat(existing.isActive()).isFalse();
+    }
+
+    @Test
+    void prodRegistrationNeverClaimsCandidateDraftRevision() {
+        WorkflowDefinition def = formWorkflow("wf-1", "intake", true);
+        def.setDraftVersion(9);
+        FormRegistrationEntity existing = new FormRegistrationEntity();
+        existing.setId("reg-prod");
+        existing.setWorkflowDefinitionId("wf-1");
+        existing.setSourceDraftVersion(2);
+        when(registrationRepository.findByWorkflowDefinitionIdAndEnvironment("wf-1", FormEnvironment.PROD))
+                .thenReturn(Optional.of(existing));
+        when(registrationRepository.findByEnvironmentAndSlug(eq(FormEnvironment.PROD), any()))
+                .thenReturn(Optional.empty());
+        when(registrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.syncProdFromWorkflowDefinition(def);
+        assertThat(existing.getSourceDraftVersion()).isNull();
     }
 
     @Test
