@@ -15,7 +15,7 @@ db.getCollection("WorkflowExecutions").createIndex(
 )
 ```
 
-The collection name is the current `CollectionNames.WORKFLOW_EXECUTIONS` value; the entity annotation records the same desired index. The repository explicitly hints the named index. Missing or incompatible index must fail the query rather than silently scan broadly. Verify the exact key order/collation, no sparse/partial/hidden option, and query plans for both directions and representative data cardinality. Verify scalar field shapes before migration so unexpected multikey indexes do not introduce blocking sorts. Do not create indexes on the request path.
+The collection name is the current `CollectionNames.WORKFLOW_EXECUTIONS` value; the entity annotation records the same desired index. The repository explicitly hints the named index. Missing or incompatible index must fail the query rather than silently scan broadly. Verify the exact key order/collation, no sparse/partial/hidden option, and query plans for both directions and representative data cardinality. Verify scalar field shapes before migration so unexpected multikey indexes do not introduce blocking sorts. The startup verifier checks index metadata via IndexInfo; that abstraction does not establish query-plan or multikey state. The release operator must additionally inspect the raw listIndexes entry for hidden state and run explain for the exact hinted scalar query, accepting only the named non-multikey IXSCAN without a blocking SORT or collection scan. Treat a hidden or multikey index as a release blocker rather than relying on a fallback scan. A hidden index cannot be used by the explicit repository hint. Do not create indexes on the request path.
 
 ## Authorization and audit limitations
 

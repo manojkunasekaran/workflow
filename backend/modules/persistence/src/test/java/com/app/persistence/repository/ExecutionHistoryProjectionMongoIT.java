@@ -8,6 +8,8 @@ import com.mongodb.MongoClientSettings;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import org.bson.BsonDocument;
+import org.bson.BsonString;
+import org.bson.BsonValue;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
@@ -39,7 +41,7 @@ class ExecutionHistoryProjectionMongoIT {
                 + "/?directConnection=true&replicaSet=wap-qa-rs&w=majority&journal=true"
                 + "&readConcernLevel=majority&serverSelectionTimeoutMS=5000"
                 + "&connectTimeoutMS=5000&socketTimeoutMS=10000");
-        var observedProjection = new AtomicReference<BsonDocument>();
+        var observedFind = new AtomicReference<BsonDocument>();
         var settings = MongoClientSettings.builder().applyConnectionString(uri)
                 .addCommandListener(new CommandListener() {
                     @Override
@@ -49,7 +51,9 @@ class ExecutionHistoryProjectionMongoIT {
                                 && command.containsKey("find")
                                 && CollectionNames.WORKFLOW_EXECUTIONS.equals(command.getString("find").getValue())
                                 && command.containsKey("projection")) {
-                            observedProjection.compareAndSet(null, command.getDocument("projection"));
+                            // Command events may expose a driver-owned pooled BSON buffer.
+                            // Materialize it while the callback still owns valid bytes.
+                            observedFind.compareAndSet(null, BsonDocument.parse(command.toJson()));
                         }
                     }
                 }).build();
@@ -71,15 +75,38 @@ class ExecutionHistoryProjectionMongoIT {
                         row("exec-b", "org-1", same).append("targetTaskId", null),
                         row("exec-old", "org-1", Date.from(same.toInstant().minusSeconds(1))),
                         row("exec-foreign", "org-2", same),
-                        row("exec-test", "org-1", same).append("targetTaskId", "task-1"),
-                        row("exec-array", List.of("org-1", "org-2"), same),
-                        row("exec-target-array", "org-1", same).append("targetTaskId", Arrays.asList((Object) null))));
+                        row("exec-test", "org-1", same).append("targetTaskId", "task-1")));
                 var repo = new MongoRepositoryFactory(new MongoTemplate(client, name))
                         .getRepository(WorkflowExecutionRepository.class);
                 var sort = Sort.by(Sort.Direction.DESC, "startTime", "_id");
                 var first = repo.findHistorySummaries("org-1", PageRequest.of(0, 2, sort));
                 assertEquals(3L, first.getTotalElements());
                 assertEquals(List.of("exec-b", "exec-a"), first.getContent().stream().map(ExecutionListSummary::id).toList());
+
+                // Verify the actual scalar-fixture query plan before deliberately introducing
+                // malformed arrays (which turn an otherwise valid compound index multikey).
+                var command = observedFind.get();
+                assertNotNull(command);
+                assertEquals("execution_history_org_root_start_id", command.getString("hint").getValue());
+                assertEquals(new BsonDocument("startTime", new org.bson.BsonInt32(-1))
+                        .append("_id", new org.bson.BsonInt32(-1)), command.getDocument("sort"));
+                var explainFind = new BsonDocument("find", new BsonString(CollectionNames.WORKFLOW_EXECUTIONS));
+                for (String field : List.of("filter", "projection", "sort", "hint", "collation", "skip", "limit")) {
+                    if (command.containsKey(field)) explainFind.put(field, command.get(field));
+                }
+                var plan = db.runCommand(new BsonDocument("explain", explainFind)
+                                .append("verbosity", new BsonString("queryPlanner")), BsonDocument.class)
+                        .getDocument("queryPlanner").getDocument("winningPlan");
+                assertTrue(hasScalarHistoryIndexScan(plan), "Expected named, non-multikey history index scan");
+                assertFalse(hasStage(plan, "SORT"), "History must not require a blocking sort on scalar data");
+                assertFalse(hasStage(plan, "COLLSCAN"), "History must not scan the collection");
+
+                rows.insertMany(List.of(
+                        row("exec-array", List.of("org-1", "org-2"), same),
+                        row("exec-target-array", "org-1", same).append("targetTaskId", Arrays.asList((Object) null))));
+                var afterMalformed = repo.findHistorySummaries("org-1", PageRequest.of(0, 2, sort));
+                assertEquals(3L, afterMalformed.getTotalElements());
+                assertEquals(List.of("exec-b", "exec-a"), afterMalformed.getContent().stream().map(ExecutionListSummary::id).toList());
                 assertEquals(List.of("exec-old"), repo.findHistorySummaries("org-1", PageRequest.of(1, 2, sort))
                         .getContent().stream().map(ExecutionListSummary::id).toList());
                 var result = first.getContent().getFirst();
@@ -96,7 +123,7 @@ class ExecutionHistoryProjectionMongoIT {
                         .getContent().stream().map(ExecutionListSummary::id).toList());
                 assertTrue(repo.findHistorySummaries("missing-org", PageRequest.of(0, 10, sort)).isEmpty());
                 // Observe the actual driver command, not just the DTO after mapping.
-                var projection = observedProjection.get();
+                var projection = command.getDocument("projection");
                 assertNotNull(projection);
                 assertEquals(Set.of("_id", "workflowId", "workflowDefinitionId", "workflowVersion", "triggeredBy",
                         "status", "startTime", "endTime", "currentTaskId", "nextTaskId",
@@ -107,10 +134,40 @@ class ExecutionHistoryProjectionMongoIT {
                 assertNotNull(stored);
                 assertTrue(stored.containsKey("taskOutputs"));
                 assertTrue(stored.containsKey("triggerInputs"));
+
+                // A hidden managed index must not silently fall back to another index or scan.
+                db.runCommand(new Document("collMod", CollectionNames.WORKFLOW_EXECUTIONS)
+                        .append("index", new Document("name", "execution_history_org_root_start_id").append("hidden", true)));
+                assertThrows(RuntimeException.class,
+                        () -> repo.findHistorySummaries("org-1", PageRequest.of(0, 2, sort)));
             } finally {
                 db.drop();
             }
         }
+    }
+
+    private static boolean hasStage(BsonValue value, String stage) {
+        if (value.isDocument()) {
+            var doc = value.asDocument();
+            if (doc.containsKey("stage") && doc.get("stage").isString()
+                    && stage.equals(doc.getString("stage").getValue())) return true;
+            return doc.values().stream().anyMatch(child -> hasStage(child, stage));
+        }
+        return value.isArray() && value.asArray().stream().anyMatch(child -> hasStage(child, stage));
+    }
+
+    private static boolean hasScalarHistoryIndexScan(BsonValue value) {
+        if (value.isDocument()) {
+            var doc = value.asDocument();
+            if (doc.containsKey("stage") && doc.get("stage").isString()
+                    && "IXSCAN".equals(doc.getString("stage").getValue())
+                    && doc.containsKey("indexName") && doc.get("indexName").isString()
+                    && "execution_history_org_root_start_id".equals(doc.getString("indexName").getValue())
+                    && doc.containsKey("isMultiKey") && doc.get("isMultiKey").isBoolean()
+                    && !doc.getBoolean("isMultiKey").getValue()) return true;
+            return doc.values().stream().anyMatch(ExecutionHistoryProjectionMongoIT::hasScalarHistoryIndexScan);
+        }
+        return value.isArray() && value.asArray().stream().anyMatch(ExecutionHistoryProjectionMongoIT::hasScalarHistoryIndexScan);
     }
 
     private static Document row(String id, Object organization, Date start) {
