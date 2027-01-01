@@ -26,4 +26,7 @@ public class FormRegistrationEntity {
     private boolean active;
     private String sessionSigningSecret;
     private Instant updatedAt;
+
+    /** Candidate TEST draft revision; null on legacy, inactive or production registration. */
+    private Integer sourceDraftVersion;
 }

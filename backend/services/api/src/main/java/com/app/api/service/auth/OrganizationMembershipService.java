@@ -1,6 +1,8 @@
 package com.app.api.service.auth;
 
 import com.app.api.dto.AuthOrganizationSummary;
+import com.app.api.config.AuthProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.entity.Organization;
 import com.app.common.entity.OrganizationMembership;
@@ -22,6 +24,8 @@ public class OrganizationMembershipService {
 
     private final OrganizationMembershipRepository membershipRepository;
     private final OrganizationRepository organizationRepository;
+    private final AuthProperties authProperties;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public List<AuthOrganizationSummary> listOrganizationsForUser(UserAccount user, boolean platformAdmin) {
         List<AuthOrganizationSummary> result = new ArrayList<>();
@@ -36,6 +40,7 @@ public class OrganizationMembershipService {
             return result;
         }
         for (OrganizationMembership membership : membershipRepository.findByUserId(user.getId())) {
+            if (isReservedForOperatorOrDemo(membership.getOrganizationId())) continue;
             organizationRepository.findById(membership.getOrganizationId()).ifPresent(org -> result.add(
                     new AuthOrganizationSummary(org.getId(), org.getName(), membership.getRole())));
         }
@@ -49,6 +54,9 @@ public class OrganizationMembershipService {
             }
             return;
         }
+        if (isReservedForOperatorOrDemo(organizationId)) {
+            throw new AccessDeniedException("You are not a member of this organization.");
+        }
         Optional<OrganizationMembership> membership =
                 membershipRepository.findByUserIdAndOrganizationId(userId, organizationId);
         if (membership.isEmpty()) {
@@ -56,8 +64,15 @@ public class OrganizationMembershipService {
         }
     }
 
+    private boolean isReservedForOperatorOrDemo(String organizationId) {
+        return !authProperties.isDemoSignInAvailable()
+                && (DemoSignInService.DEFAULT_ORG_ID.equals(organizationId)
+                || DemoSignInService.DEMO_ORG_ID.equals(organizationId));
+    }
+
     public OrganizationMembership addMembership(
             ObjectId userId, String organizationId, OrganizationRole role) {
+        sourceWriteGuard.requireLegacyWrites();
         Optional<OrganizationMembership> existing =
                 membershipRepository.findByUserIdAndOrganizationId(userId, organizationId);
         if (existing.isPresent()) {

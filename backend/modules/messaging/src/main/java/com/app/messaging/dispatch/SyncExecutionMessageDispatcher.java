@@ -1,5 +1,6 @@
 package com.app.messaging.dispatch;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.ExecutionType;
 import com.app.messaging.grpc.ProcessExecutionRequest;
 import com.app.messaging.grpc.WorkflowServiceGrpc;
@@ -34,7 +35,8 @@ public class SyncExecutionMessageDispatcher implements ExecutionMessageDispatche
                 .withDeadlineAfter(messagingProperties.getExecution().getSyncTimeoutSeconds(), TimeUnit.SECONDS)
                 .processExecution(ProcessExecutionRequest.newBuilder()
                         .setExecutionId(executionId)
+                        .setExecutionProtocol(ExecutionProtocol.LEGACY_V1)
                         .build());
-        log.info("Sync message dispatch: executionId={}", executionId);
+        log.info("Sync execution message dispatched");
     }
 }

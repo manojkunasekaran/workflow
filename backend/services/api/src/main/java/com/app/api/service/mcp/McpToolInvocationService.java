@@ -29,6 +29,8 @@ public class McpToolInvocationService {
     private final WorkflowApiProperties apiProperties;
 
     public McpToolCallResponse invoke(McpToolCatalogService.ResolvedMcpTool resolved, Map<String, Object> arguments) {
+        // Do not inspect arguments or attempt either execution mode when admission is unavailable.
+        executionService.requireLegacyRootIngressAvailable();
         WorkflowDefinition definition = resolved.definition();
         McpTriggerConfig mcp = definition.getTrigger().getMcp();
         Map<String, VariableValue> inputs = convertArguments(arguments, definition.getInputs());
@@ -41,8 +43,13 @@ public class McpToolInvocationService {
 
     private McpToolCallResponse invokeAsync(
             WorkflowDefinition definition, McpTriggerConfig mcp, Map<String, VariableValue> inputs) {
-        WorkflowExecution execution = executionService.triggerExecution(
-                definition.getId(), inputs, ExecutionType.ASYNC, TriggerType.MCP);
+        WorkflowExecution execution = executionService.triggerExecutionForOrganization(
+                definition.getId(),
+                definition.getOrganizationId(),
+                inputs,
+                ExecutionType.ASYNC,
+                TriggerType.MCP,
+                definition.getPublishedVersion());
 
         return McpToolCallResponse.builder()
                 .executionId(execution.getId())
@@ -60,8 +67,13 @@ public class McpToolInvocationService {
                 ? mcp.getWaitTimeoutSeconds()
                 : apiProperties.getExecution().getSyncTimeoutSeconds();
 
-        WorkflowExecution completed = executionService.triggerSyncExecutionWithTimeout(
-                definition.getId(), inputs, TriggerType.MCP, timeoutSeconds);
+        WorkflowExecution completed = executionService.triggerSyncExecutionWithTimeoutForOrganization(
+                definition.getId(),
+                definition.getOrganizationId(),
+                inputs,
+                TriggerType.MCP,
+                timeoutSeconds,
+                definition.getPublishedVersion());
 
         Object result = completed.getTaskOutputs() != null
                 ? completed.getTaskOutputs().get(mcp.getResponseTaskId())

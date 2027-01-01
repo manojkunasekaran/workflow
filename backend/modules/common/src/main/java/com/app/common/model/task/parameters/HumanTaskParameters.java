@@ -25,7 +25,7 @@ public class HumanTaskParameters implements TaskParameters {
     /** Detailed description of what needs to be done */
     private String description;
 
-    /** Who should handle this task (user ID, team name, email, etc.) */
+    /** Optional exact internal organization member ObjectId; blank means any explicit member. */
     private String assignee;
 
     /** Available actions the human can take — defines the task behavior */
@@ -48,7 +48,7 @@ public class HumanTaskParameters implements TaskParameters {
     }
 
     /**
-     * Optional: form schema for collecting structured data from the human (future)
+     * Historical configuration; action-only approval rejects nonempty schema until governed payload support.
      */
     private Map<String, Object> formSchema;
 

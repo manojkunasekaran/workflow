@@ -103,14 +103,14 @@ public class GeminiProviderAdapter implements LlmProviderAdapter {
             url += ctx.isStream() ? ":streamGenerateContent" : ":generateContent";
         }
         
-        if (ctx.getApiKey() != null && !ctx.getApiKey().isEmpty()) {
-            url += (url.contains("?") ? "&" : "?") + "key=" + ctx.getApiKey();
-        }
-
         HttpRequest.Builder requestBuilder = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofMinutes(5));
+
+        if (ctx.getApiKey() != null && !ctx.getApiKey().isEmpty()) {
+            requestBuilder.header("x-goog-api-key", ctx.getApiKey());
+        }
 
         if (ctx.getExtraHeaders() != null) {
             ctx.getExtraHeaders().forEach(requestBuilder::header);

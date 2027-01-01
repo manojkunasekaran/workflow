@@ -5,6 +5,9 @@ export type McpExposureMode = 'GLOBAL' | 'PER_WORKFLOW' | 'BOTH';
 
 export interface McpSettingsResponse {
     enabled: boolean;
+    configuredEnabled?: boolean;
+    inboundAvailable?: boolean;
+    inboundUnavailableReason?: string;
     exposureMode: McpExposureMode;
     globalEndpointPath: string;
     globalEndpointUrl: string;

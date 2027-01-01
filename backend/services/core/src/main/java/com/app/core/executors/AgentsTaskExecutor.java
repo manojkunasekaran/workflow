@@ -20,14 +20,20 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.nio.ByteBuffer;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -35,6 +41,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import com.app.core.executors.llm.LlmProviderAdapter;
+import com.app.core.executors.llm.LlmCredentialBinding;
 import com.app.core.model.llm.LlmRequestContext;
 import com.app.core.model.llm.LlmResponse;
 import com.app.core.model.llm.LlmStreamChunk;
@@ -45,7 +52,6 @@ import org.springframework.context.annotation.Lazy;
 
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class AgentsTaskExecutor implements TaskExecutor {
 
     private final CredentialProvider credentialProvider;
@@ -60,9 +66,59 @@ public class AgentsTaskExecutor implements TaskExecutor {
     @Lazy
     private com.app.core.service.WorkflowEngine workflowEngine;
 
-    private final HttpClient httpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
+    private final HttpClient httpClient;
+
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-loops:20}")
+    private int maxAllowedLoops = 20;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-output-tokens:8192}")
+    private int maxAllowedOutputTokens = 8192;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-tools-per-call:64}")
+    private int maxAllowedToolsPerCall = 64;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-mcp-calls:50}")
+    private int maxAllowedMcpCalls = 50;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-mcp-timeout-seconds:120}")
+    private int maxAllowedMcpTimeoutSeconds = 120;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-response-bytes-per-turn:1048576}")
+    private int maxResponseBytesPerTurn = 1_048_576;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-response-bytes-per-run:4194304}")
+    private int maxResponseBytesPerRun = 4_194_304;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-sse-line-bytes:65536}")
+    private int maxSseLineBytes = 65_536;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-decoded-provider-bytes-per-turn:262144}")
+    private int maxDecodedBytesPerTurn = 262_144;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-decoded-provider-bytes-per-run:1048576}")
+    private int maxDecodedBytesPerRun = 1_048_576;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.provider-turn-timeout-seconds:120}")
+    private int providerTurnTimeoutSeconds = 120;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.provider-body-idle-timeout-seconds:20}")
+    private int providerBodyIdleTimeoutSeconds = 20;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
+                              ObjectMapper objectMapper, ExecutionEventPublisher eventPublisher,
+                              List<LlmProviderAdapter> adapters, McpToolDiscoveryService mcpToolDiscoveryService,
+                              McpToolInvoker mcpToolInvoker) {
+        this(credentialProvider, variableResolver, objectMapper, eventPublisher, adapters,
+                mcpToolDiscoveryService, mcpToolInvoker, HttpClient.newBuilder()
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .build());
+    }
+
+    // Explicit transport seam for synthetic request/response tests; production constructs its own client.
+    AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
+                       ObjectMapper objectMapper, ExecutionEventPublisher eventPublisher,
+                       List<LlmProviderAdapter> adapters, McpToolDiscoveryService mcpToolDiscoveryService,
+                       McpToolInvoker mcpToolInvoker, HttpClient httpClient) {
+        this.credentialProvider = credentialProvider;
+        this.variableResolver = variableResolver;
+        this.objectMapper = objectMapper;
+        this.eventPublisher = eventPublisher;
+        this.adapters = adapters;
+        this.mcpToolDiscoveryService = mcpToolDiscoveryService;
+        this.mcpToolInvoker = mcpToolInvoker;
+        this.httpClient = httpClient;
+    }
 
     @Override
     public boolean canExecute(TaskType taskType) {
@@ -77,61 +133,48 @@ public class AgentsTaskExecutor implements TaskExecutor {
             throw new IllegalArgumentException("Invalid parameters for AGENTS task");
         }
 
+        if (context == null || context.getOrganizationId() == null || context.getOrganizationId().isBlank()) {
+            return deniedCredential();
+        }
+        int maxLoops = "SINGLE_CALL".equals(params.getAgentMode()) ? 1
+                : params.getMaxLoops() != null ? params.getMaxLoops() : 10;
+        int maxTokens = params.getMaxTokens() != null ? params.getMaxTokens() : 1024;
+        if (!validProviderByteLimits() || maxLoops < 1 || maxLoops > maxAllowedLoops
+                || maxTokens < 1 || maxTokens > maxAllowedOutputTokens
+                || (params.getTools() != null && params.getTools().size() > maxAllowedToolsPerCall)
+                || params.maxMcpToolCallsPerRunOrDefault() < 0
+                || params.maxMcpToolCallsPerRunOrDefault() > maxAllowedMcpCalls
+                || params.mcpToolCallTimeoutSecondsOrDefault() < 1
+                || params.mcpToolCallTimeoutSecondsOrDefault() > maxAllowedMcpTimeoutSeconds) {
+            return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
+                    .errorMessage("AI task exceeds configured execution limits").build();
+        }
         String providerUrl = resolveString(params.getProviderUrl(), null, context);
         String model = resolveString(params.getModel(), "gpt-3.5-turbo", context);
         String systemPrompt = resolveString(params.getSystemPrompt(), "", context);
         String userPrompt = resolveString(params.getUserPrompt(), "", context);
 
-        IntegrationCredential credential = resolveLlmCredential(params.getCredentialId(), context);
-        
-        LlmProviderType providerType = LlmProviderType.OPENAI;
-        String baseUrl = providerUrl;
-        Map<String, String> extraHeaders = null;
-        String apiKey = null;
-        
-        if (credential != null) {
-            Map<String, String> creds = credential.getCredentials();
-            if (creds != null) {
-                apiKey = creds.containsKey("token") ? creds.get("token") : creds.get("apiKey");
-                // Check multiple possible key names
-                if (apiKey == null && creds.containsKey("api_key")) apiKey = creds.get("api_key");
-            }
-            
-            String cId = credential.getConnectorId();
-            if (cId != null) {
-                switch(cId) {
-                    case "anthropic":
-                        providerType = LlmProviderType.ANTHROPIC;
-                        if (baseUrl == null || baseUrl.isEmpty()) baseUrl = "https://api.anthropic.com/v1";
-                        break;
-                    case "gemini":
-                        providerType = LlmProviderType.GEMINI;
-                        if (baseUrl == null || baseUrl.isEmpty()) baseUrl = "https://generativelanguage.googleapis.com/v1beta";
-                        break;
-                    case "openai":
-                    case "groq":
-                    case "mistral":
-                        providerType = LlmProviderType.OPENAI;
-                        if (baseUrl == null || baseUrl.isEmpty()) {
-                            if (cId.equals("groq")) baseUrl = "https://api.groq.com/openai/v1";
-                            else if (cId.equals("mistral")) baseUrl = "https://api.mistral.ai/v1";
-                            else baseUrl = "https://api.openai.com/v1";
-                        }
-                        break;
-                    case "azure_openai":
-                        providerType = LlmProviderType.OPENAI; // Uses same payload shape
-                        String azureBaseUrl = creds != null ? creds.get("baseUrl") : null;
-                        if (azureBaseUrl != null && !azureBaseUrl.isEmpty() && (baseUrl == null || baseUrl.isEmpty())) baseUrl = azureBaseUrl;
-                        if (extraHeaders == null) extraHeaders = new HashMap<>();
-                        if (apiKey != null) extraHeaders.put("api-key", apiKey);
-                        break;
-                }
-            }
+        IntegrationCredential credential;
+        try {
+            credential = resolveLlmCredential(params.getCredentialId(), context);
+        } catch (RuntimeException ex) {
+            // Repository/decryption failures at the credential boundary must not propagate raw causes.
+            log.warn("AI provider credential resolution failed");
+            return deniedCredential();
         }
 
-        if (baseUrl == null || baseUrl.isEmpty()) {
-            baseUrl = "https://api.openai.com/v1";
+        LlmCredentialBinding binding;
+        try {
+            binding = LlmCredentialBinding.resolve(credential, context.getOrganizationId(),
+                    context.getUserId(), providerUrl, model, Boolean.TRUE.equals(params.getStream()));
+        } catch (IllegalArgumentException ex) {
+            return deniedCredential();
         }
+
+        LlmProviderType providerType = binding.providerType();
+        String baseUrl = binding.endpoint().toString();
+        String apiKey = binding.apiKey();
+        Map<String, String> extraHeaders = binding.extraHeaders();
 
         final LlmProviderType finalProviderType = providerType;
         LlmProviderAdapter adapter = adapters.stream().filter(a -> a.supports(finalProviderType)).findFirst()
@@ -170,7 +213,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                             functionNode.set("parameters", objectMapper.createObjectNode().put("type", "object"));
                         }
                     } else {
-                        log.warn("MCP tool {} not found for credential {}", toolDef.getRemoteToolName(), toolDef.getCredentialId());
+                        log.warn("Configured MCP tool could not be discovered");
                         functionNode.put("description", toolDef.getDescription() != null ? toolDef.getDescription() : "");
                         functionNode.set("parameters", objectMapper.createObjectNode().put("type", "object"));
                     }
@@ -207,7 +250,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                         }
                         functionNode.set("parameters", schemaNode);
                     } catch (Exception e) {
-                        log.warn("Failed to generate schema for tool {}", toolDef.getName(), e);
+                        log.warn("Failed to generate agent tool schema");
                         functionNode.set("parameters", objectMapper.createObjectNode().put("type", "object"));
                     }
                 } else if (hasSchema) {
@@ -219,10 +262,6 @@ public class AgentsTaskExecutor implements TaskExecutor {
             }
         }
 
-        int maxLoops = params.getMaxLoops() != null ? params.getMaxLoops() : 10;
-        if ("SINGLE_CALL".equals(params.getAgentMode())) {
-            maxLoops = 1;
-        }
         int loopCount = 0;
         int[] mcpCallCount = new int[]{0};
         boolean pendingToolContinuation = false;
@@ -233,6 +272,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
         String finalGeneratedText = "";
         Map<String, Object> lastResponseBody = null;
         boolean isStream = Boolean.TRUE.equals(params.getStream());
+        ProviderRunBudget runBudget = new ProviderRunBudget(maxResponseBytesPerRun, maxDecodedBytesPerRun);
 
         while (loopCount < maxLoops) {
             loopCount++;
@@ -243,7 +283,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                     .messages(messages)
                     .tools(shapedTools)
                     .temperature(params.getTemperature())
-                    .maxTokens(params.getMaxTokens())
+                    .maxTokens(maxTokens)
                     .stream(isStream)
                     .apiKey(apiKey)
                     .extraHeaders(extraHeaders)
@@ -251,55 +291,80 @@ public class AgentsTaskExecutor implements TaskExecutor {
 
             try {
                 HttpRequest request = adapter.buildRequest(ctx);
+                binding.requireMatchingOrigin(request.uri());
 
+                ProviderTurnBudget turnBudget = new ProviderTurnBudget(runBudget, maxResponseBytesPerTurn, maxDecodedBytesPerTurn);
                 if (isStream) {
-                    HttpResponse<java.util.stream.Stream<String>> response = httpClient.send(request, HttpResponse.BodyHandlers.ofLines());
+                    HttpResponse<InputStream> response = sendProvider(request, runBudget);
                     
                     StringBuilder accumulatedText = new StringBuilder();
                     List<ObjectNode> toolCalls = new ArrayList<>();
+                    Map<Integer, StringBuilder> argumentBuilders = new HashMap<>();
                     
-                    response.body().forEach(line -> {
-                        try {
-                            LlmStreamChunk chunk = adapter.parseStreamChunk(line);
-                            if (chunk != null) {
-                                if (chunk.getPromptTokens() != null) {
-                                    promptTokensHolder[0] = chunk.getPromptTokens();
-                                }
-                                if (chunk.getCompletionTokens() != null) {
-                                    completionTokensHolder[0] = chunk.getCompletionTokens();
-                                }
-                                if (chunk.getText() != null) {
-                                    accumulatedText.append(chunk.getText());
-                                    eventPublisher.publish(ExecutionEvent.chunk(execution.getId(), task.getTaskId(), chunk.getText()));
-                                }
-                                if (chunk.getToolCalls() != null) {
-                                    for (ObjectNode tcDelta : chunk.getToolCalls()) {
-                                        int index = tcDelta.has("index") && !tcDelta.get("index").isNull()
-                                                ? tcDelta.get("index").asInt()
-                                                : toolCalls.size();
-                                        while (toolCalls.size() <= index) {
-                                            toolCalls.add(objectMapper.createObjectNode());
-                                        }
-                                        ObjectNode tc = toolCalls.get(index);
-                                        if (tcDelta.has("id") && !tcDelta.get("id").isNull()) tc.put("id", tcDelta.get("id").asText());
-                                        if (tcDelta.has("type") && !tcDelta.get("type").isNull()) tc.put("type", tcDelta.get("type").asText());
-                                        if (tcDelta.has("function")) {
-                                            if (!tc.has("function")) tc.set("function", objectMapper.createObjectNode());
-                                            ObjectNode func = (ObjectNode) tc.get("function");
-                                            JsonNode funcDelta = tcDelta.get("function");
-                                            if (funcDelta.has("name") && !funcDelta.get("name").isNull()) func.put("name", funcDelta.get("name").asText());
-                                            if (funcDelta.has("arguments") && !funcDelta.get("arguments").isNull()) {
-                                                String args = func.has("arguments") ? func.get("arguments").asText() : "";
-                                                func.put("arguments", args + funcDelta.get("arguments").asText());
+                    int[] turnPromptTokens = {0};
+                    int[] turnCompletionTokens = {0};
+                    try (var body = new BufferedInputStream(response.body())) {
+                        requireSuccessfulStatus(response.statusCode());
+                        BoundedSseLines lines = new BoundedSseLines(body, turnBudget, maxSseLineBytes);
+                        String line;
+                        while ((line = lines.next()) != null) {
+                            try {
+                                LlmStreamChunk chunk = adapter.parseStreamChunk(line);
+                                if (chunk != null) {
+                                    if (chunk.getPromptTokens() != null) {
+                                        turnPromptTokens[0] = checkedUsage(chunk.getPromptTokens());
+                                    }
+                                    if (chunk.getCompletionTokens() != null) {
+                                        turnCompletionTokens[0] = checkedUsage(chunk.getCompletionTokens());
+                                    }
+                                    if (chunk.getText() != null) {
+                                        turnBudget.decoded(chunk.getText());
+                                        accumulatedText.append(chunk.getText());
+                                        eventPublisher.publish(ExecutionEvent.chunk(execution.getId(), task.getTaskId(), chunk.getText()));
+                                    }
+                                    if (chunk.getToolCalls() != null) {
+                                        for (ObjectNode tcDelta : chunk.getToolCalls()) {
+                                            JsonNode indexNode = tcDelta.get("index");
+                                            if (indexNode != null && !indexNode.isNull()
+                                                    && (!indexNode.isIntegralNumber() || !indexNode.canConvertToInt())) {
+                                                throw new ProviderLimitException();
+                                            }
+                                            int index = indexNode != null && !indexNode.isNull()
+                                                    ? indexNode.intValue() : toolCalls.size();
+                                            if (index < 0 || index >= maxAllowedToolsPerCall) {
+                                                throw new ProviderLimitException();
+                                            }
+                                            while (toolCalls.size() <= index) {
+                                                toolCalls.add(objectMapper.createObjectNode());
+                                            }
+                                            ObjectNode tc = toolCalls.get(index);
+                                            copyBoundedText(tcDelta, tc, "id", turnBudget);
+                                            copyBoundedText(tcDelta, tc, "type", turnBudget);
+                                            if (tcDelta.has("function")) {
+                                                if (!tc.has("function")) tc.set("function", objectMapper.createObjectNode());
+                                                ObjectNode func = (ObjectNode) tc.get("function");
+                                                JsonNode funcDelta = tcDelta.get("function");
+                                                copyBoundedText(funcDelta, func, "name", turnBudget);
+                                                if (funcDelta.hasNonNull("arguments")) {
+                                                    String delta = boundedText(funcDelta.get("arguments"), turnBudget);
+                                                    argumentBuilders.computeIfAbsent(index, ignored -> new StringBuilder()).append(delta);
+                                                }
                                             }
                                         }
                                     }
                                 }
+                            } catch (ProviderLimitException e) {
+                                throw e;
+                            } catch (Exception e) {
+                                log.warn("Error parsing provider SSE chunk");
                             }
-                        } catch (Exception e) {
-                            log.warn("Error parsing SSE chunk: {}", e.getMessage());
                         }
-                    });
+                    }
+                    // Materialize arguments once after the bounded stream, never quadratic concatenation.
+                    argumentBuilders.forEach((index, args) -> ((ObjectNode) toolCalls.get(index).get("function")).put("arguments", args.toString()));
+                    promptTokensHolder[0] = Math.addExact(promptTokensHolder[0], turnPromptTokens[0]);
+                    completionTokensHolder[0] = Math.addExact(completionTokensHolder[0], turnCompletionTokens[0]);
+                    Math.addExact(promptTokensHolder[0], completionTokensHolder[0]);
                     
                     if (!toolCalls.isEmpty()) {
                         ObjectNode assistantMsg = objectMapper.createObjectNode();
@@ -322,18 +387,31 @@ public class AgentsTaskExecutor implements TaskExecutor {
                         break;
                     }
                 } else {
-                    HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                    LlmResponse llmResponse = adapter.parseResponse(response.body());
+                    HttpResponse<InputStream> response = sendProvider(request, runBudget);
+                    String responseText;
+                    try (var body = new BufferedInputStream(response.body())) {
+                        requireSuccessfulStatus(response.statusCode());
+                        responseText = readBoundedBody(body, turnBudget);
+                    }
+                    LlmResponse llmResponse = adapter.parseResponse(responseText);
+                    if (llmResponse.getGeneratedText() != null) turnBudget.decoded(llmResponse.getGeneratedText());
                     lastResponseBody = llmResponse.getRawResponseBody();
                     
                     if (llmResponse.getPromptTokens() != null) {
-                        promptTokensHolder[0] += llmResponse.getPromptTokens();
+                        promptTokensHolder[0] = Math.addExact(promptTokensHolder[0], checkedUsage(llmResponse.getPromptTokens()));
                     }
                     if (llmResponse.getCompletionTokens() != null) {
-                        completionTokensHolder[0] += llmResponse.getCompletionTokens();
+                        completionTokensHolder[0] = Math.addExact(completionTokensHolder[0], checkedUsage(llmResponse.getCompletionTokens()));
                     }
 
+                    Math.addExact(promptTokensHolder[0], completionTokensHolder[0]);
+                    if (llmResponse.getToolCalls() != null && llmResponse.getToolCalls().size() > maxAllowedToolsPerCall) {
+                        throw new ProviderLimitException();
+                    }
                     if (llmResponse.getToolCalls() != null && !llmResponse.getToolCalls().isEmpty()) {
+                        for (ObjectNode toolCall : llmResponse.getToolCalls()) {
+                            chargeToolCall(toolCall, turnBudget);
+                        }
                         ObjectNode assistantMsg = objectMapper.createObjectNode();
                         assistantMsg.put("role", "assistant");
                         if (llmResponse.getGeneratedText() != null && !llmResponse.getGeneratedText().isEmpty()) {
@@ -357,10 +435,11 @@ public class AgentsTaskExecutor implements TaskExecutor {
                     }
                 }
             } catch (Exception e) {
-                log.error("AGENTS request failed: {}", e.getMessage(), e);
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+                log.warn("AGENTS request failed");
                 return TaskExecutionResult.builder()
                         .status(TaskExecutionResult.Status.FAILED)
-                        .errorMessage("AGENTS request failed: " + e.getMessage())
+                        .errorMessage("AGENTS request failed")
                         .build();
             }
         }
@@ -403,7 +482,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
             String toolCallId = tc.has("id") ? tc.get("id").asText() : "call_" + System.currentTimeMillis();
             JsonNode funcNode = tc.get("function");
             if (funcNode == null || !funcNode.isObject()) {
-                log.warn("Tool call {} missing function payload", toolCallId);
+                log.warn("Provider tool call missing function payload");
                 ObjectNode toolMessage = objectMapper.createObjectNode();
                 toolMessage.put("role", "tool");
                 toolMessage.put("tool_call_id", toolCallId);
@@ -414,7 +493,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
             }
             ObjectNode func = (ObjectNode) funcNode;
             if (!func.has("name") || func.get("name").isNull() || func.get("name").asText().isBlank()) {
-                log.warn("Tool call {} missing function name", toolCallId);
+                log.warn("Provider tool call missing function name");
                 ObjectNode toolMessage = objectMapper.createObjectNode();
                 toolMessage.put("role", "tool");
                 toolMessage.put("tool_call_id", toolCallId);
@@ -437,7 +516,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                     try {
                         IntegrationCredential mcpCredential = mcpContext.credential(tool.getCredentialId());
                         if (mcpCredential == null) {
-                            toolOutput = "Error: MCP credential " + tool.getCredentialId() + " not found.";
+                            toolOutput = "Error: MCP credential unavailable.";
                         } else if (tool.getRemoteToolName() == null || tool.getRemoteToolName().isBlank()) {
                             toolOutput = "Error: MCP tool remoteToolName is required.";
                         } else {
@@ -451,8 +530,8 @@ public class AgentsTaskExecutor implements TaskExecutor {
                             toolOutput = objectMapper.writeValueAsString(result);
                         }
                     } catch (Exception e) {
-                        log.error("Failed to execute MCP tool {}: {}", name, e.getMessage());
-                        toolOutput = "Error: " + e.getMessage();
+                        log.warn("MCP tool execution failed");
+                        toolOutput = "Error: MCP tool execution failed.";
                     }
                 }
             } else if (tool != null && tool.getTargetTaskId() != null) {
@@ -468,18 +547,18 @@ public class AgentsTaskExecutor implements TaskExecutor {
                         
                         TaskExecutionResult result = workflowEngine.executeSubTask(targetTask, execution, context);
                         if (result.getStatus() == TaskExecutionResult.Status.FAILED) {
-                            toolOutput = "Error: " + result.getErrorMessage();
+                            toolOutput = "Error: Target task execution failed.";
                         } else if (result.getOutput() != null) {
                             toolOutput = objectMapper.writeValueAsString(result.getOutput());
                         } else {
                             toolOutput = "Task completed successfully with no output.";
                         }
                     } else {
-                        toolOutput = "Error: Target task " + tool.getTargetTaskId() + " not found.";
+                        toolOutput = "Error: Target task not found.";
                     }
                 } catch (Exception e) {
-                    log.error("Failed to execute tool {}: {}", name, e.getMessage());
-                    toolOutput = "Error: " + e.getMessage();
+                    log.warn("Agent tool execution failed");
+                    toolOutput = "Error: Agent tool execution failed.";
                 }
             } else {
                 toolOutput = "Error: Tool definition or target task not found.";
@@ -507,6 +586,140 @@ public class AgentsTaskExecutor implements TaskExecutor {
         return variableResolver.resolveString(value, context);
     }
 
+    private static TaskExecutionResult deniedCredential() {
+        return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
+                .errorMessage("An authorized AI provider connection and matching HTTPS endpoint are required")
+                .build();
+    }
+
+
+    private HttpResponse<InputStream> sendProvider(HttpRequest request, ProviderRunBudget budget)
+            throws IOException, InterruptedException {
+        return ProviderResponseTransport.send(httpClient, request,
+                Duration.ofSeconds(providerTurnTimeoutSeconds), Duration.ofSeconds(providerBodyIdleTimeoutSeconds),
+                Math.min(maxResponseBytesPerTurn, budget.maxRaw - budget.raw));
+    }
+
+    private boolean validProviderByteLimits() {
+        // Deployment may tune within fixed safety ceilings; invalid values fail before credentials/network.
+        return between(maxResponseBytesPerTurn, 8_388_608) && between(maxResponseBytesPerRun, 33_554_432)
+                && between(maxSseLineBytes, 262_144) && between(maxDecodedBytesPerTurn, 2_097_152)
+                && between(maxDecodedBytesPerRun, 8_388_608)
+                && between(providerTurnTimeoutSeconds, 300) && between(providerBodyIdleTimeoutSeconds, 120);
+    }
+
+    private static boolean between(int value, int ceiling) {
+        return value > 0 && value <= ceiling;
+    }
+
+    private static void requireSuccessfulStatus(int status) {
+        if (status < 200 || status >= 300) throw new IllegalStateException("Provider returned an unsuccessful status");
+    }
+
+    private static String readBoundedBody(InputStream body, ProviderTurnBudget budget) throws IOException {
+        var bytes = new ByteArrayOutputStream();
+        byte[] block = new byte[8192];
+        int count;
+        while ((count = body.read(block)) != -1) {
+            budget.raw(count);
+            bytes.write(block, 0, count);
+        }
+        return decodeUtf8(bytes.toByteArray());
+    }
+
+    private static String decodeUtf8(byte[] bytes) throws IOException {
+        // Reject malformed UTF-8 rather than substitute replacement characters.
+        return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();
+    }
+
+    /** Byte-level bounded SSE lines: cap before accumulating/decoding any line. LF, CR, CRLF. */
+    private static final class BoundedSseLines {
+        private final InputStream body;
+        private final ProviderTurnBudget budget;
+        private final int lineLimit;
+        private boolean skipLf;
+        BoundedSseLines(InputStream body, ProviderTurnBudget budget, int lineLimit) {
+            this.body = body; this.budget = budget; this.lineLimit = lineLimit;
+        }
+        String next() throws IOException {
+            var line = new ByteArrayOutputStream();
+            for (;;) {
+                int value = body.read();
+                if (value == -1) return line.size() == 0 ? null : decodeUtf8(line.toByteArray());
+                budget.raw(1);
+                if (skipLf) {
+                    skipLf = false;
+                    if (value == '\n') continue;
+                }
+                if (value == '\r' || value == '\n') {
+                    skipLf = value == '\r';
+                    return decodeUtf8(line.toByteArray());
+                }
+                if (line.size() >= lineLimit) throw new ProviderLimitException();
+                line.write(value);
+            }
+        }
+    }
+
+    private static final class ProviderRunBudget {
+        private final int maxRaw;
+        private final int maxDecoded;
+        private int raw;
+        private int decoded;
+        ProviderRunBudget(int maxRaw, int maxDecoded) { this.maxRaw = maxRaw; this.maxDecoded = maxDecoded; }
+    }
+
+    private static final class ProviderTurnBudget {
+        private final ProviderRunBudget run;
+        private final int maxRaw;
+        private final int maxDecoded;
+        private int raw;
+        private int decoded;
+        ProviderTurnBudget(ProviderRunBudget run, int maxRaw, int maxDecoded) {
+            this.run = run; this.maxRaw = maxRaw; this.maxDecoded = maxDecoded;
+        }
+        void raw(int count) {
+            if (count < 0 || count > maxRaw - raw || count > run.maxRaw - run.raw) throw new ProviderLimitException();
+            raw += count;
+            run.raw += count;
+        }
+        void decoded(String value) {
+            if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) throw new ProviderLimitException();
+            int count = value.getBytes(StandardCharsets.UTF_8).length;
+            if (count > maxDecoded - decoded || count > run.maxDecoded - run.decoded) throw new ProviderLimitException();
+            decoded += count;
+            run.decoded += count;
+        }
+    }
+
+    private static String boundedText(JsonNode node, ProviderTurnBudget budget) {
+        if (!node.isTextual()) throw new ProviderLimitException();
+        String value = node.textValue();
+        budget.decoded(value);
+        return value;
+    }
+
+    private static void copyBoundedText(JsonNode source, ObjectNode target, String field, ProviderTurnBudget budget) {
+        if (source.hasNonNull(field)) target.put(field, boundedText(source.get(field), budget));
+    }
+
+    private static void chargeToolCall(ObjectNode call, ProviderTurnBudget budget) {
+        for (String field : List.of("id", "type")) if (call.hasNonNull(field)) boundedText(call.get(field), budget);
+        JsonNode function = call.get("function");
+        if (function == null || !function.isObject()) return; // existing generic invalid-tool handling
+        for (String field : List.of("name", "arguments")) {
+            if (function.hasNonNull(field)) boundedText(function.get(field), budget);
+        }
+    }
+
+    private static int checkedUsage(int count) {
+        if (count < 0) throw new ProviderLimitException();
+        return count;
+    }
+
+    private static final class ProviderLimitException extends RuntimeException { }
+
     private IntegrationCredential resolveLlmCredential(String credentialId, ExecutionContext context) {
         if (credentialId != null && !credentialId.isEmpty()) {
             String resolvedCredentialId = variableResolver.resolveString(credentialId, context);
@@ -532,7 +745,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                 String resolvedCredentialId = variableResolver.resolveString(credentialId, context);
                 Optional<IntegrationCredential> credentialOpt = credentialProvider.resolveCredential(resolvedCredentialId, null, context);
                 if (credentialOpt.isEmpty()) {
-                    log.warn("MCP credential {} could not be resolved for prefetch", credentialId);
+                    log.warn("MCP credential could not be resolved for prefetch");
                     continue;
                 }
                 IntegrationCredential credential = credentialOpt.get();
@@ -542,7 +755,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                             credentialId,
                             mcpToolDiscoveryService.listTools(credential, credential.getCredentials()));
                 } catch (Exception e) {
-                    log.warn("Failed to prefetch MCP tools for credential {}", credentialId, e);
+                    log.warn("Failed to prefetch MCP tools");
                     toolsByCredentialId.put(credentialId, List.of());
                 }
             }

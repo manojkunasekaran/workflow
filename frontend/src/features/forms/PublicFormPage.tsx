@@ -1,54 +1,87 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import { fetchPublicForm, submitPublicForm } from '@/api/formPublicApi';
+import { fetchPublicForm, submitPublicForm, publicFormErrorMessage } from '@/api/formPublicApi';
 import { FormRenderer } from '@/features/forms/FormRenderer';
 import type { FormPublicView } from '@/types/form';
 import { Loader2 } from 'lucide-react';
 import DOMPurify from 'dompurify';
+import { navigateToPublicFormCompletion } from './lib/publicFormRedirect';
 
 export default function PublicFormPage() {
     const { slug } = useParams<{ slug: string }>();
     const [searchParams] = useSearchParams();
     const testMode = searchParams.get('test') === '1';
 
+    // A public form's slug and test mode are its identity. Remount before a
+    // different identity can display or submit a previous session's data.
+    if (!slug) return <p role="alert">Form not found</p>;
+    return <PublicFormSession key={JSON.stringify([slug, testMode])} slug={slug} testMode={testMode} />;
+}
+
+function PublicFormSession({ slug, testMode }: { slug: string; testMode: boolean }) {
     const [view, setView] = useState<FormPublicView | null>(null);
-    const [sessionToken, setSessionToken] = useState<string | undefined>();
     const [error, setError] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
-
-    const load = useCallback(async () => {
-        if (!slug) return;
-        setLoading(true);
-        setError(null);
-        try {
-            const data = await fetchPublicForm(slug, testMode);
-            setView(data);
-            setSessionToken(data.sessionToken);
-        } catch (e) {
-            setError(e instanceof Error ? e.message : 'Failed to load form');
-        } finally {
-            setLoading(false);
-        }
-    }, [slug, testMode]);
+    const active = useRef(false);
+    const submitting = useRef(false);
+    const redirectedTo = useRef<string | null>(null);
 
     useEffect(() => {
-        void load();
-    }, [load]);
+        active.current = true;
+        let cancelled = false;
+        // The initial loading state belongs to this keyed session. Only an
+        // asynchronous result may change it; ignore a superseded request.
+        void fetchPublicForm(slug, testMode).then(
+            data => {
+                if (cancelled) return;
+                setView(data);
+                setLoading(false);
+            },
+            (e: unknown) => {
+                if (cancelled) return;
+                setError(publicFormErrorMessage(e, 'load'));
+                setLoading(false);
+            },
+        );
+        return () => {
+            cancelled = true;
+            active.current = false;
+        };
+    }, [slug, testMode]);
+
+    const redirectUrl = view?.phase === 'COMPLETE' && view.completionType === 'REDIRECT'
+        ? view.redirectUrl
+        : undefined;
+    useEffect(() => {
+        if (!redirectUrl || redirectedTo.current === redirectUrl) return;
+        // Navigation is an external side effect, never performed during render
+        // or by a stale submission. Strict Mode may repeat effect setup.
+        redirectedTo.current = redirectUrl;
+        navigateToPublicFormCompletion(redirectUrl);
+    }, [redirectUrl]);
 
     const handleSubmit = async (answers: Record<string, unknown>) => {
-        if (!slug) return;
-        const res = await submitPublicForm(slug, testMode, { answers, sessionToken });
-        setView(res.next);
-        setSessionToken(res.next.sessionToken);
-        if (res.next.completionType === 'REDIRECT' && res.next.redirectUrl) {
-            window.location.href = res.next.redirectUrl;
+        if (!view || view.phase === 'COMPLETE' || submitting.current) return;
+        submitting.current = true;
+        try {
+            const res = await submitPublicForm(slug, testMode, {
+                answers,
+                sessionToken: view.sessionToken,
+            });
+            if (active.current) setView(res.next);
+        } catch (e) {
+            // A current submission still reports failure through FormRenderer;
+            // an obsolete session must not publish its diagnostic.
+            if (active.current) throw new Error(publicFormErrorMessage(e, 'submit'));
+        } finally {
+            submitting.current = false;
         }
     };
 
     if (loading) {
         return (
-            <div className="flex min-h-screen items-center justify-center">
-                <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+            <div role="status" aria-label="Loading form" className="flex min-h-screen items-center justify-center">
+                <Loader2 aria-hidden="true" className="h-8 w-8 animate-spin text-muted-foreground" />
             </div>
         );
     }
@@ -56,16 +89,12 @@ export default function PublicFormPage() {
     if (error || !view) {
         return (
             <div className="flex min-h-screen items-center justify-center p-6">
-                <p className="text-destructive text-sm">{error ?? 'Form not found'}</p>
+                <p role="alert" className="text-destructive text-sm">{error ?? 'Form not found'}</p>
             </div>
         );
     }
 
     if (view.phase === 'COMPLETE') {
-        if (view.completionType === 'REDIRECT' && view.redirectUrl) {
-            window.location.href = view.redirectUrl;
-            return null;
-        }
         return (
             <div className="mx-auto max-w-lg p-8 space-y-4">
                 {testMode ? (

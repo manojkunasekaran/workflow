@@ -10,6 +10,7 @@ import com.app.common.constant.ExecutionType;
 import com.app.common.entity.TriggerPollState;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.enums.WorkflowStatus;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.trigger.ChangeDetectionConfig;
@@ -22,6 +23,8 @@ import com.app.common.model.variable.VariableType;
 import com.app.common.model.variable.VariableValue;
 import com.app.common.entity.TriggerPollLog;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
@@ -45,6 +48,8 @@ import java.util.stream.Collectors;
 public class PollExecutionService {
 
     private final WorkflowDefinitionRepository definitionRepository;
+    private final WorkflowVersionRepository versionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
     private final TriggerRegistrationService registrationService;
     private final PollHttpExecutor httpExecutor;
     private final PollResponseParser responseParser;
@@ -99,12 +104,12 @@ public class PollExecutionService {
     }
 
     public PollReprocessResult reprocessItems(String workflowDefinitionId, PollReprocessRequest request) {
+        executionService.requireLegacyRootIngressAvailable();
         if (request == null || request.getItemKeys() == null || request.getItemKeys().isEmpty()) {
             throw new ValidationException("At least one item key is required for reprocess.");
         }
 
-        WorkflowDefinition definition = definitionRepository.findById(workflowDefinitionId)
-                .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", workflowDefinitionId));
+        WorkflowDefinition definition = resolveDefinitionForPoll(workflowDefinitionId, false);
 
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() != TriggerType.POLL || trigger.getPoll() == null) {
@@ -117,7 +122,7 @@ public class PollExecutionService {
 
         Set<String> requestedKeys = new HashSet<>(request.getItemKeys());
         long start = System.currentTimeMillis();
-        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp());
+        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp(), definition.getOrganizationId());
         long durationMs = httpResult.getDurationMs() > 0 ? httpResult.getDurationMs() : System.currentTimeMillis() - start;
 
         if (!httpResult.isSuccess()) {
@@ -148,7 +153,7 @@ public class PollExecutionService {
 
         boolean triggered = false;
         if (!matchedItems.isEmpty()) {
-            triggered = triggerWorkflows(definition.getId(), poll, matchedItems);
+            triggered = triggerWorkflows(definition, poll, matchedItems);
         }
 
         registrationService.writePollLog(
@@ -174,8 +179,8 @@ public class PollExecutionService {
     }
 
     private PollCycleResult runPoll(String workflowDefinitionId, boolean testMode) {
-        WorkflowDefinition definition = definitionRepository.findById(workflowDefinitionId)
-                .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", workflowDefinitionId));
+        if (!testMode) executionService.requireLegacyRootIngressAvailable();
+        WorkflowDefinition definition = resolveDefinitionForPoll(workflowDefinitionId, testMode);
 
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() != TriggerType.POLL || trigger.getPoll() == null) {
@@ -190,7 +195,7 @@ public class PollExecutionService {
         TriggerPollState stateSnapshot = cloneState(state);
 
         long start = System.currentTimeMillis();
-        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp(), state.getLastEtag());
+        PollHttpResult httpResult = httpExecutor.execute(poll.getHttp(), definition.getOrganizationId(), state.getLastEtag());
         long durationMs = httpResult.getDurationMs() > 0 ? httpResult.getDurationMs() : System.currentTimeMillis() - start;
 
         if (!httpResult.isSuccess()) {
@@ -241,7 +246,7 @@ public class PollExecutionService {
 
         boolean triggered = false;
         if (!testMode && !detectionResult.getTriggerItems().isEmpty()) {
-            triggered = triggerWorkflows(definition.getId(), poll, detectionResult.getTriggerItems());
+            triggered = triggerWorkflows(definition, poll, detectionResult.getTriggerItems());
         }
 
         if (testMode) {
@@ -277,7 +282,29 @@ public class PollExecutionService {
                 .build();
     }
 
-    private boolean triggerWorkflows(String definitionId, PollConfig poll, List<Map<String, Object>> items) {
+    private WorkflowDefinition resolveDefinitionForPoll(String workflowDefinitionId, boolean testMode) {
+        WorkflowDefinition draft = definitionRepository.findById(workflowDefinitionId)
+                .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", workflowDefinitionId));
+        if (testMode || draft.getStatus() == null) {
+            return draft;
+        }
+        if (draft.getStatus() != WorkflowStatus.PUBLISHED || draft.getPublishedVersion() == null) {
+            throw new ValidationException("Workflow is not published");
+        }
+        return versionRepository
+                .findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                        draft.getOrganizationId(), draft.getId(), draft.getPublishedVersion())
+                .filter(snapshot -> WorkflowVersionSnapshotMapper.matchesPublishedPin(
+                        snapshot, draft.getOrganizationId(), draft.getId(), draft.getPublishedVersion()))
+                .map(snapshotMapper::toReadOnlyDefinition)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "WorkflowVersion", draft.getId() + "@v" + draft.getPublishedVersion()));
+    }
+
+    private boolean triggerWorkflows(WorkflowDefinition definition, PollConfig poll, List<Map<String, Object>> items) {
+        String definitionId = definition.getId();
+        String organizationId = definition.getOrganizationId();
+        Integer workflowVersion = definition.getPublishedVersion();
         if (poll.getRunMode() == PollRunMode.BATCH) {
             Map<String, VariableValue> inputs = new HashMap<>();
             inputs.put("items", VariableValue.builder()
@@ -290,7 +317,8 @@ public class PollExecutionService {
                     .type(VariableType.NUMBER)
                     .value(items.size())
                     .build());
-            executionService.triggerExecution(definitionId, inputs, ExecutionType.ASYNC, TriggerType.POLL);
+            executionService.triggerExecutionForOrganization(
+                    definitionId, organizationId, inputs, ExecutionType.ASYNC, TriggerType.POLL, workflowVersion);
             return true;
         }
 
@@ -299,7 +327,8 @@ public class PollExecutionService {
             for (Map.Entry<String, Object> entry : item.entrySet()) {
                 inputs.put(entry.getKey(), toVariableValue(entry.getKey(), entry.getValue()));
             }
-            executionService.triggerExecution(definitionId, inputs, ExecutionType.ASYNC, TriggerType.POLL);
+            executionService.triggerExecutionForOrganization(
+                    definitionId, organizationId, inputs, ExecutionType.ASYNC, TriggerType.POLL, workflowVersion);
         }
         return !items.isEmpty();
     }

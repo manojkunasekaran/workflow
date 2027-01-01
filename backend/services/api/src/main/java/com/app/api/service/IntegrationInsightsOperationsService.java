@@ -6,6 +6,7 @@ import com.app.api.dto.IntegrationInsightsRetryItemResult;
 import com.app.api.dto.IntegrationInsightsRetryResponse;
 import com.app.api.dto.RecentExecutionInsightItem;
 import com.app.api.dto.UseCaseInsightsResponse;
+import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.util.CsvWriter;
 import com.app.common.constant.ExecutionType;
 import com.app.common.constant.WorkflowExecutionStatus;
@@ -44,10 +45,17 @@ public class IntegrationInsightsOperationsService {
     private final IntegrationInsightsService integrationInsightsService;
     private final WorkflowExecutionService workflowExecutionService;
     private final WorkflowApiProperties workflowApiProperties;
+    private final OrganizationAccess organizationAccess;
+
+    /** Loads the integration only if it belongs to the caller's organization (H-1). */
+    private IntegrationEntity requireIntegration(String integrationId) {
+        return integrationRepository
+                .findByIdAndOrganizationId(integrationId, organizationAccess.requireOrganizationId())
+                .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
+    }
 
     public byte[] exportInsightsCsv(String integrationId) {
-        IntegrationEntity integration = integrationRepository.findById(integrationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
+        IntegrationEntity integration = requireIntegration(integrationId);
 
         IntegrationInsightsResponse insights = integrationInsightsService.getInsights(integrationId);
         Instant exportedAt = Instant.now();
@@ -100,8 +108,7 @@ public class IntegrationInsightsOperationsService {
     }
 
     public String exportFilename(String integrationId) {
-        IntegrationEntity integration = integrationRepository.findById(integrationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
+        IntegrationEntity integration = requireIntegration(integrationId);
         String slug = sanitizeFilenameSegment(integration.getName());
         if (slug.isBlank()) {
             slug = "integration";
@@ -110,8 +117,7 @@ public class IntegrationInsightsOperationsService {
     }
 
     public byte[] exportUseCaseInsightsCsv(String integrationId, String workflowDefinitionId) {
-        IntegrationEntity integration = integrationRepository.findById(integrationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
+        IntegrationEntity integration = requireIntegration(integrationId);
 
         UseCaseInsightsResponse detail = integrationInsightsService.getUseCaseInsights(
                 integrationId, workflowDefinitionId);
@@ -177,8 +183,7 @@ public class IntegrationInsightsOperationsService {
     }
 
     public String exportUseCaseFilename(String integrationId, String workflowDefinitionId) {
-        integrationRepository.findById(integrationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
+        requireIntegration(integrationId);
 
         UseCaseInsightsResponse detail = integrationInsightsService.getUseCaseInsights(
                 integrationId, workflowDefinitionId);
@@ -195,8 +200,10 @@ public class IntegrationInsightsOperationsService {
     public IntegrationInsightsRetryResponse retryFailedExecutions(
             String integrationId,
             Optional<String> workflowDefinitionId) {
-        integrationRepository.findById(integrationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Integration", integrationId));
+        // Retry creates a new manual root. Do not return a misleading successful
+        // batch response or fetch/copy source inputs when admission is unavailable.
+        workflowExecutionService.requireLegacyManualIngressAvailable();
+        requireIntegration(integrationId);
 
         List<String> definitionIds = resolveDefinitionIds(integrationId, workflowDefinitionId);
 
@@ -227,7 +234,7 @@ public class IntegrationInsightsOperationsService {
         int triggerFailures = 0;
 
         for (WorkflowExecution source : toRetry) {
-            IntegrationInsightsRetryItemResult item = retrySingleExecution(integrationId, source);
+            IntegrationInsightsRetryItemResult item = retrySingleExecution(source);
             results.add(item);
             if (item.isQueued()) {
                 queued++;
@@ -239,8 +246,7 @@ public class IntegrationInsightsOperationsService {
         boolean batchLimitApplied = eligible > batchLimit;
 
         log.info(
-                "Integration insights retry completed: integrationId={}, eligible={}, selected={}, queued={}, triggerFailures={}, batchLimitApplied={}",
-                integrationId,
+                "Integration insights retry completed: eligible={}, selected={}, queued={}, triggerFailures={}, batchLimitApplied={}",
                 eligible,
                 toRetry.size(),
                 queued,
@@ -259,9 +265,7 @@ public class IntegrationInsightsOperationsService {
                 .build();
     }
 
-    private IntegrationInsightsRetryItemResult retrySingleExecution(
-            String integrationId,
-            WorkflowExecution source) {
+    private IntegrationInsightsRetryItemResult retrySingleExecution(WorkflowExecution source) {
         String definitionId = source.getWorkflowDefinitionId();
         ExecutionType executionType = source.getExecutionType() != null
                 ? source.getExecutionType()
@@ -269,18 +273,20 @@ public class IntegrationInsightsOperationsService {
         Map<String, VariableValue> inputs = copyTriggerInputs(source.getTriggerInputs());
 
         try {
-            WorkflowExecution newExecution = workflowExecutionService.triggerExecution(
-                    definitionId,
-                    inputs,
-                    executionType,
-                    TriggerType.MANUAL);
+            WorkflowExecution newExecution = source.getWorkflowVersion() != null
+                    ? workflowExecutionService.triggerExecution(
+                            definitionId,
+                            inputs,
+                            executionType,
+                            TriggerType.MANUAL,
+                            source.getWorkflowVersion())
+                    : workflowExecutionService.triggerExecution(
+                            definitionId,
+                            inputs,
+                            executionType,
+                            TriggerType.MANUAL);
 
-            log.info(
-                    "Retried failed execution: integrationId={}, sourceExecutionId={}, newExecutionId={}, workflowDefinitionId={}",
-                    integrationId,
-                    source.getId(),
-                    newExecution.getId(),
-                    definitionId);
+            log.info("Integration insights retry queued");
 
             return IntegrationInsightsRetryItemResult.builder()
                     .sourceExecutionId(source.getId())
@@ -289,12 +295,7 @@ public class IntegrationInsightsOperationsService {
                     .queued(true)
                     .build();
         } catch (Exception ex) {
-            log.warn(
-                    "Failed to queue retry for execution: integrationId={}, sourceExecutionId={}, workflowDefinitionId={}, reason={}",
-                    integrationId,
-                    source.getId(),
-                    definitionId,
-                    ex.getMessage());
+            log.warn("Integration insights retry failed");
 
             return IntegrationInsightsRetryItemResult.builder()
                     .sourceExecutionId(source.getId())
@@ -317,7 +318,8 @@ public class IntegrationInsightsOperationsService {
             Optional<String> workflowDefinitionId) {
         if (workflowDefinitionId.isPresent()) {
             String workflowId = workflowDefinitionId.get();
-            WorkflowDefinition definition = workflowDefinitionRepository.findById(workflowId)
+            WorkflowDefinition definition = workflowDefinitionRepository
+                    .findByIdAndOrganizationId(workflowId, organizationAccess.requireOrganizationId())
                     .orElseThrow(() -> new ResourceNotFoundException("Workflow", workflowId));
             if (!integrationId.equals(definition.getIntegrationId())) {
                 throw new IllegalArgumentException("Workflow is not assigned to this integration");
@@ -325,8 +327,8 @@ public class IntegrationInsightsOperationsService {
             return List.of(workflowId);
         }
 
-        List<WorkflowDefinition> definitions =
-                workflowDefinitionRepository.findByIntegrationId(integrationId);
+        List<WorkflowDefinition> definitions = workflowDefinitionRepository
+                .findByIntegrationIdAndOrganizationId(integrationId, organizationAccess.requireOrganizationId());
         return definitions.stream().map(WorkflowDefinition::getId).toList();
     }
 

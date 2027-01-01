@@ -4,6 +4,7 @@ import type { WorkflowDefinition } from '@/types/api';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { Hint } from '@/components/ui/hint';
+import { WorkflowStatusBadges } from './WorkflowStatusBadges';
 
 interface WorkflowCardProps {
     workflow: WorkflowDefinition;
@@ -12,6 +13,8 @@ interface WorkflowCardProps {
 
 export function WorkflowCard({ workflow, onClick }: WorkflowCardProps) {
     const navigate = useNavigate();
+    const id = workflow.id?.trim();
+    const taskCount = workflow.tasks?.length ?? 0;
 
     const formatDate = (dateString?: string) => {
         if (!dateString) return '—';
@@ -19,33 +22,50 @@ export function WorkflowCard({ workflow, onClick }: WorkflowCardProps) {
     };
 
     return (
-        <div 
+        <div
+            data-testid={id ? `workflow-card-${id}` : undefined}
+            role="button"
+            tabIndex={0}
             onClick={onClick}
-            className="flex cursor-pointer flex-col justify-between rounded-lg border border-border bg-card p-4 shadow-sm transition-all hover:shadow-md hover:border-primary/50"
+            onKeyDown={(event) => {
+                if (
+                    event.target === event.currentTarget &&
+                    (event.key === 'Enter' || event.key === ' ')
+                ) {
+                    event.preventDefault();
+                    onClick();
+                }
+            }}
+            className="flex min-w-0 cursor-pointer flex-col justify-between rounded-lg border border-border bg-card p-4 shadow-sm outline-none transition-all hover:border-primary/50 hover:shadow-md focus-visible:ring-2 focus-visible:ring-ring"
         >
-            <div>
-                <h3 className="font-bold text-base leading-tight">{workflow.name}</h3>
-                <p className="mt-1 text-sm text-muted-foreground line-clamp-2">
-                    {workflow.tasks.length} {workflow.tasks.length === 1 ? 'task' : 'tasks'} configured
+            <div className="min-w-0">
+                <h3 className="break-words text-base font-bold leading-tight text-foreground">
+                    {workflow.name}
+                </h3>
+                <WorkflowStatusBadges workflow={workflow} className="mt-2.5" />
+                <p className="mt-2 line-clamp-2 text-sm text-muted-foreground">
+                    {taskCount} {taskCount === 1 ? 'task' : 'tasks'} configured
                 </p>
             </div>
-            
-            <div className="mt-4 flex items-center justify-between border-t border-border pt-3">
-                <div className="flex flex-col">
+
+            <div className="mt-4 flex items-center justify-between gap-2 border-t border-border pt-3">
+                <div className="flex min-w-0 flex-col">
                     <span className="text-xs text-muted-foreground">
-                        Tasks: {workflow.tasks?.length ?? 0}
+                        Tasks: {taskCount}
                     </span>
-                    <span className="text-[10px] text-muted-foreground">
+                    <span className="truncate text-[10px] text-muted-foreground">
                         Updated: {formatDate(workflow.updatedAt ?? workflow.createdAt)}
                     </span>
                 </div>
-                
+
                 <Hint content={`Open ${workflow.name}`}>
                     <Button
+                        type="button"
+                        data-testid={id ? `open-workflow-btn-${id}` : undefined}
                         variant="ghost"
                         size="sm"
                         className={cn(
-                            'text-muted-foreground',
+                            'shrink-0 text-muted-foreground',
                             'hover:bg-muted hover:text-foreground',
                         )}
                         onClick={(event) => {

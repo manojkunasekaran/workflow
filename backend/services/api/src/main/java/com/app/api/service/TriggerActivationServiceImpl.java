@@ -3,6 +3,7 @@ package com.app.api.service;
 import com.app.api.service.mcp.McpTriggerRegistrationService;
 import com.app.api.service.webhook.WebhookRegistrationService;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.common.model.trigger.TriggerType;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -25,10 +26,33 @@ public class TriggerActivationServiceImpl implements TriggerActivationService {
 
     @Override
     public void sync(WorkflowDefinition definition) {
-        schedulerService.syncSchedule(definition);
-        schedulerService.syncPollTrigger(definition);
-        webhookRegistrationService.sync(definition);
-        mcpTriggerRegistrationService.sync(definition);
+        TriggerType targetType = definition.getTrigger() != null ? definition.getTrigger().getType() : null;
+
+        // Phase 1: Deactivate all non-target trigger types BEFORE Phase 2 upserts the target TriggerType,
+        // because TriggerRegistration is keyed 1:1 by workflowDefinitionId.
+        if (targetType != TriggerType.SCHEDULE) {
+            schedulerService.cancelSchedule(definition.getId());
+        }
+        if (targetType != TriggerType.POLL) {
+            schedulerService.syncPollTrigger(definition);
+        }
+        if (targetType != TriggerType.WEBHOOK) {
+            webhookRegistrationService.deactivate(definition.getId());
+        }
+        if (targetType != TriggerType.MCP) {
+            mcpTriggerRegistrationService.deactivate(definition.getId());
+        }
+
+        // Phase 2: Upsert / activate the target trigger type.
+        if (targetType == TriggerType.SCHEDULE) {
+            schedulerService.syncSchedule(definition);
+        } else if (targetType == TriggerType.POLL) {
+            schedulerService.syncPollTrigger(definition);
+        } else if (targetType == TriggerType.WEBHOOK) {
+            webhookRegistrationService.sync(definition);
+        } else if (targetType == TriggerType.MCP) {
+            mcpTriggerRegistrationService.sync(definition);
+        }
     }
 
     @Override
@@ -37,6 +61,6 @@ public class TriggerActivationServiceImpl implements TriggerActivationService {
         schedulerService.cancelPollTrigger(definitionId);
         webhookRegistrationService.deactivate(definitionId);
         mcpTriggerRegistrationService.deactivate(definitionId);
-        log.debug("Deactivated triggers for workflow definition {}", definitionId);
+        log.debug("Workflow triggers deactivated");
     }
 }

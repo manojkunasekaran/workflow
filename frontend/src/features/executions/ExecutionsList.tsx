@@ -1,468 +1,341 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { TableVirtuoso, type TableComponents } from 'react-virtuoso';
-import { executionApi, type WorkflowExecution } from '@/api/executionApi';
-import { workflowApi } from '@/api/workflowApi';
-import type { WorkflowDefinition, WorkflowTask } from '@/types/api';
+import { ArrowRight, ChevronLeft, ChevronRight, ChevronsLeft, ListChecks, Loader2, RefreshCw } from 'lucide-react';
 import { PageHeader } from '@/layouts/PageHeader';
 import { Button } from '@/components/ui/button';
 import { ErrorBanner } from '@/components/ui/error-banner';
-import { Hint } from '@/components/ui/hint';
 import { Skeleton } from '@/components/ui/skeleton';
-import { cn } from '@/lib/utils';
-import { Loader2, RefreshCw, ArrowRight } from 'lucide-react';
+import { StatusBadge } from '@/components/ui/status-badge';
+import { useAuthStore } from '@/auth/authStore';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { ExecutionStatusBadge } from './ExecutionStatusBadge';
+import { getExecutionScope } from './lib/executionScope';
 import {
-    formatExecutionDuration,
-    formatExecutionTimestamp,
-} from '@/features/executions/lib/executionDisplay';
-import { ExecutionStatusBadge } from '@/features/executions/ExecutionStatusBadge';
-import { taskTypeLabel } from '@/features/workflow-studio/lib/taskDisplayName';
+    MAX_HISTORY_PAGE, fallbackWorkflowName, historyDuration, historyStarted,
+    type DefinitionMetadata, type DefinitionMetadataMap, type HistoryPage, type HistoryRow,
+} from './lib/executionHistoryModel';
+import { useExecutionHistory } from './lib/useExecutionHistory';
 
-const PAGE_SIZE = 30;
+type RowProps = { row: HistoryRow; definition: DefinitionMetadata | null | undefined };
+const controlClass = 'min-h-11 min-w-11 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background aria-disabled:cursor-not-allowed aria-disabled:opacity-50';
+const cellClass = 'border-b border-border px-3 py-[var(--density-table-cell-p)] align-middle text-sm text-muted-foreground';
+const headerClass = 'border-b border-border px-3 py-[var(--density-table-cell-p)] text-left text-xs font-medium text-muted-foreground';
 
-function createVirtuosoTableComponents(
-    onRowClick: (execution: WorkflowExecution) => void,
-): TableComponents<WorkflowExecution> {
-    return {
-        Table: ({ style, children }) => (
-            <table style={style} className="w-full table-fixed border-separate border-spacing-0">
-                {children}
-            </table>
-        ),
-        TableRow: ({ item, children, ...props }) => (
-            <tr
-                {...props}
-                className="cursor-pointer transition-colors hover:bg-muted/40"
-                onClick={() => onRowClick(item)}
-            >
-                {children}
-            </tr>
-        ),
-    };
+function executionPath(row: HistoryRow): string {
+    return `/executions/${encodeURIComponent(row.id)}`;
 }
 
-function findFailedStepId(execution: WorkflowExecution): string | null {
-    const failed = execution.taskExecutionSummaries?.find(
-        (summary) => summary.status.toUpperCase() === 'FAILED',
+function WorkflowIdentity({ row, definition }: RowProps) {
+    const name = definition?.name ?? (definition === null ? fallbackWorkflowName(row) : 'Workflow');
+    const version = row.version === null ? 'Draft' : `v${row.version}`;
+    const label = `${name} — ${version}, ${historyStarted(row)}. View execution details`;
+    return (
+        <div className="min-w-0">
+            <div className="flex min-w-0 items-center gap-2">
+                <Link
+                    to={executionPath(row)}
+                    data-testid={`open-execution-link-${row.id}`}
+                    aria-label={label}
+                    onClick={event => event.stopPropagation()}
+                    className="flex min-h-11 min-w-11 flex-1 items-center gap-2 rounded-md px-2 text-sm font-semibold text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+                >
+                    <div
+                        data-testid={`execution-workflow-name-${row.id}`}
+                        className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]"
+                        title={definition?.name}
+                    >
+                        {definition === undefined
+                            ? <Skeleton className="h-4 w-28 max-w-full" aria-label="Loading workflow name" />
+                            : definition === null
+                                ? <span className="font-medium text-muted-foreground">{name}</span>
+                                : name}
+                    </div>
+                    <ArrowRight aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
+                </Link>
+                {row.version !== null ? (
+                    <StatusBadge
+                        data-testid={`execution-version-badge-${row.id}`}
+                        variant="info"
+                        size="sm"
+                        className="shrink-0 font-mono normal-case tabular-nums"
+                    >
+                        {version}
+                    </StatusBadge>
+                ) : (
+                    <StatusBadge data-testid={`execution-draft-badge-${row.id}`} variant="neutral" size="sm" className="shrink-0">
+                        Draft
+                    </StatusBadge>
+                )}
+            </div>
+            {row.version === null && (
+                <p className="px-2 text-xs leading-relaxed text-muted-foreground">Current draft name · no published version</p>
+            )}
+        </div>
     );
-    return failed?.taskDefinitionId ?? null;
 }
 
-function executionDefinitionId(execution: WorkflowExecution): string {
-    return execution.workflowId;
-}
-
-function resolveWorkflowName(
-    execution: WorkflowExecution,
-    definitions: Record<string, WorkflowDefinition>,
-    failedDefinitionIds: Set<string>,
-) {
-    const definitionId = executionDefinitionId(execution);
-    const definition = definitions[definitionId];
-
-    if (definition?.name) {
-        return <span>{definition.name}</span>;
+function RecordedTasks({ row, definition }: RowProps) {
+    if (row.version === null) return <span>{row.completedIds.size} recorded done</span>;
+    if (definition === undefined) return <Skeleton className="h-4 w-16" aria-label="Loading recorded task counts" />;
+    if (definition === null || definition.definedCount === null) return <span>Unavailable</span>;
+    if (definition.definedCount === 0) return <span>—</span>;
+    let completed = 0;
+    for (const id of row.completedIds) {
+        if (definition.observedDefinedCompleted.has(id)) completed++;
     }
-
-    if (failedDefinitionIds.has(definitionId)) {
-        return <span className="text-muted-foreground">Workflow unavailable</span>;
-    }
-
-    return <Skeleton className="h-4 w-40" aria-label="Loading workflow name" />;
+    return (
+        <span
+            className="tabular-nums"
+            title="Distinct recorded completed steps / defined non-tool steps. Branches may not run."
+            aria-label={`${completed} recorded completed steps of ${definition.definedCount} defined non-tool steps`}
+        >
+            {completed} / {definition.definedCount}
+        </span>
+    );
 }
 
-function resolveTaskDisplayName(definition: WorkflowDefinition | undefined, taskId: string): string | null {
-    if (!definition) return null;
-
-    const task = definition.tasks.find((item) => item.taskId === taskId);
-    if (!task) return null;
-
-    const layoutName = definition.layout?.[taskId]?.displayName?.trim();
-    if (layoutName) return layoutName;
-
-    const parameterName = String(task.parameters?.displayName ?? '').trim();
-    if (parameterName) return parameterName;
-
-    return taskTypeLabel(task.type);
-}
-
-function primaryStepId(execution: WorkflowExecution): string | null {
-    const status = execution.status.toUpperCase();
-
-    if (status === 'FAILED') {
-        return findFailedStepId(execution);
-    }
-
-    if (status === 'RUNNING' || status === 'PAUSED') {
-        return execution.currentTaskId ?? execution.nextTaskId ?? null;
-    }
-
-    return null;
-}
-
-function renderStepLabel(
-    execution: WorkflowExecution,
-    definitions: Record<string, WorkflowDefinition>,
-    failedDefinitionIds: Set<string>,
-) {
-    const status = execution.status.toUpperCase();
-    const stepId = primaryStepId(execution);
-
-    if (!stepId) {
-        if (status === 'COMPLETED' || status === 'SUCCESS') return 'Completed';
-        if (status === 'QUEUED' || status === 'PENDING') return 'Waiting to start';
+function CurrentStep({ row, definition }: RowProps) {
+    if (row.stepId === null) {
+        if (row.status === 'COMPLETED' || row.status === 'SUCCESS') return 'Completed';
+        if (row.status === 'QUEUED' || row.status === 'PENDING') return 'Waiting to start';
         return '—';
     }
-
-    const definitionId = executionDefinitionId(execution);
-    const displayName = resolveTaskDisplayName(definitions[definitionId], stepId);
-
-    if (displayName) {
-        return (
-            <span className={status === 'FAILED' ? 'text-destructive' : undefined}>
-                {displayName}
-            </span>
-        );
+    if (row.version === null) {
+        // The mutable draft cannot authenticate a historical step label.
+        return <span className="break-words [overflow-wrap:anywhere]">Recorded ID: {row.stepId}</span>;
     }
-
-    if (failedDefinitionIds.has(definitionId)) {
-        return <span className="text-muted-foreground">Step unavailable</span>;
-    }
-
-    return <Skeleton className="h-4 w-32" aria-label="Loading step name" />;
+    if (definition === undefined) return <Skeleton className="h-4 w-24" aria-label="Loading step name" />;
+    const step = definition?.stepLabels.get(row.stepId);
+    if (!step) return <span>Step unavailable</span>;
+    return <span className={row.status === 'FAILED' ? 'text-destructive break-words [overflow-wrap:anywhere]' : 'break-words [overflow-wrap:anywhere]'}>{step}</span>;
 }
 
-function renderProgress(
-    execution: WorkflowExecution,
-    definitions: Record<string, WorkflowDefinition>,
-    failedDefinitionIds: Set<string>,
-) {
-    const definitionId = executionDefinitionId(execution);
-    const definition = definitions[definitionId];
-    const completed = execution.taskExecutionSummaries?.filter(
-        (summary) => summary.status.toUpperCase() === 'COMPLETED',
-    ).length ?? 0;
-
-    if (!definition) {
-        if (failedDefinitionIds.has(definitionId)) {
-            return <span className="text-muted-foreground">Unavailable</span>;
-        }
-        return <Skeleton className="h-4 w-16" aria-label="Loading execution progress" />;
-    }
-
-    const total = definition.tasks.filter((task: WorkflowTask) => !task.isTool).length;
-    if (total === 0) return '—';
-
-    return `${Math.min(completed, total)} / ${total}`;
+function HistoryTable({ rows, metadata }: { rows: HistoryRow[]; metadata: DefinitionMetadataMap }) {
+    const navigate = useNavigate();
+    return (
+        <section
+            role="region"
+            aria-label="Execution history"
+            tabIndex={0}
+            data-testid="executions-table-container"
+            className="min-h-0 min-w-0 flex-1 overflow-auto rounded-xl border border-border bg-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+            <table aria-label="Executions" className="w-full min-w-[1020px] table-fixed border-separate border-spacing-0">
+                <thead className="sticky top-0 z-[1] bg-muted">
+                    <tr>
+                        <th scope="col" className={`w-[30%] ${headerClass}`}>Workflow</th>
+                        <th scope="col" className={`w-[12%] ${headerClass}`}>Status</th>
+                        <th scope="col" className={`w-[9%] ${headerClass}`}>Trigger</th>
+                        <th scope="col" className={`w-[12%] ${headerClass}`}>Recorded / defined</th>
+                        <th scope="col" className={`w-[15%] ${headerClass}`}>Started</th>
+                        <th scope="col" className={`w-[8%] ${headerClass}`}>Duration</th>
+                        <th scope="col" className={`w-[14%] ${headerClass}`}>Current / Failed Step</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows.map(row => {
+                        const definition = metadata.get(row.definitionKey);
+                        return (
+                            <tr key={row.id} onClick={() => navigate(executionPath(row))} className="cursor-pointer motion-safe:transition-colors hover:bg-muted/40">
+                                <td data-testid={`execution-row-${row.id}`} className={cellClass}>
+                                    <WorkflowIdentity row={row} definition={definition} />
+                                </td>
+                                <td data-testid={`execution-status-cell-${row.id}`} className={cellClass}><ExecutionStatusBadge status={row.status} size="lg" /></td>
+                                <td className={cellClass}>{row.triggeredBy}</td>
+                                <td className={cellClass}><RecordedTasks row={row} definition={definition} /></td>
+                                <td data-testid={`execution-timestamp-${row.id}`} className={`${cellClass} tabular-nums`}>{historyStarted(row)}</td>
+                                <td data-testid={`execution-duration-${row.id}`} className={`${cellClass} tabular-nums`}>{historyDuration(row)}</td>
+                                <td data-testid={`execution-failed-step-${row.id}`} className={cellClass}><CurrentStep row={row} definition={definition} /></td>
+                            </tr>
+                        );
+                    })}
+                </tbody>
+            </table>
+        </section>
+    );
 }
 
-function triggerLabel(execution: WorkflowExecution): string {
-    if (execution.targetTaskId) return 'Test';
-    const triggeredBy = (execution.triggeredBy ?? 'MANUAL').toUpperCase();
-    if (triggeredBy === 'POLL') return 'Poll';
-    if (triggeredBy === 'WEBHOOK') return 'Webhook';
-    if (triggeredBy === 'WEBHOOK_SUBSCRIBE') return 'App registers';
-    return triggeredBy.charAt(0).toUpperCase() + triggeredBy.slice(1).toLowerCase();
+function CardFact({ label, children, testId }: { label: string; children: ReactNode; testId?: string }) {
+    return (
+        <div className="min-w-0">
+            <dt className="mb-0.5 text-xs text-muted-foreground">{label}</dt>
+            <dd data-testid={testId} className="min-w-0 break-words text-sm font-medium text-card-foreground [overflow-wrap:anywhere]">{children}</dd>
+        </div>
+    );
+}
+
+function HistoryCards({ rows, metadata }: { rows: HistoryRow[]; metadata: DefinitionMetadataMap }) {
+    const navigate = useNavigate();
+    return (
+        <section
+            role="region"
+            aria-label="Execution history"
+            tabIndex={0}
+            data-testid="executions-table-container"
+            className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+            <ul className="space-y-3 pb-1">
+                {rows.map(row => {
+                    const definition = metadata.get(row.definitionKey);
+                    return (
+                        <li
+                            key={row.id}
+                            data-testid={`execution-row-${row.id}`}
+                            onClick={() => navigate(executionPath(row))}
+                            className="min-w-0 cursor-pointer space-y-3 rounded-xl border border-border bg-card p-3 text-card-foreground shadow-sm"
+                        >
+                            <WorkflowIdentity row={row} definition={definition} />
+                            <div className="flex flex-wrap items-center justify-between gap-2 border-y border-border/70 py-2">
+                                <span data-testid={`execution-status-cell-${row.id}`}><ExecutionStatusBadge status={row.status} size="md" /></span>
+                                <span className="text-xs text-muted-foreground">{row.triggeredBy}</span>
+                            </div>
+                            <dl className="grid grid-cols-2 gap-3 px-1">
+                                <CardFact label="Started" testId={`execution-timestamp-${row.id}`}>{historyStarted(row)}</CardFact>
+                                <CardFact label="Duration" testId={`execution-duration-${row.id}`}>{historyDuration(row)}</CardFact>
+                                <CardFact label="Recorded / defined"><RecordedTasks row={row} definition={definition} /></CardFact>
+                                <CardFact label="Current / failed step" testId={`execution-failed-step-${row.id}`}><CurrentStep row={row} definition={definition} /></CardFact>
+                            </dl>
+                        </li>
+                    );
+                })}
+            </ul>
+        </section>
+    );
+}
+
+function summary(page: HistoryPage): string {
+    if (page.rows.length === 0) return page.totalElements === 0 ? 'No recorded executions' : 'No results on this page';
+    const start = page.number * page.size + 1;
+    const end = start + page.rows.length - 1;
+    return end <= page.totalElements
+        ? `Showing ${start.toLocaleString()}–${end.toLocaleString()} of ${page.totalElements.toLocaleString()} executions`
+        : `${page.rows.length} records on this page`;
 }
 
 export default function ExecutionsList() {
-    const [executions, setExecutions] = useState<WorkflowExecution[]>([]);
-    const [definitions, setDefinitions] = useState<Record<string, WorkflowDefinition>>({});
-    const [loadingDefinitionIds, setLoadingDefinitionIds] = useState<Set<string>>(() => new Set());
-    const [failedDefinitionIds, setFailedDefinitionIds] = useState<Set<string>>(() => new Set());
-    const [isLoading, setIsLoading] = useState(true);
-    const [isLoadingNextPage, setIsLoadingNextPage] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-    const [nextPageError, setNextPageError] = useState<string | null>(null);
-    const [page, setPage] = useState(0);
-    const [totalPages, setTotalPages] = useState(0);
-    const navigate = useNavigate();
-
-    const loadExecutions = useCallback(async (pageNumber = 0, mode: 'replace' | 'append' = 'replace') => {
-        try {
-            if (mode === 'replace') {
-                setIsLoading(true);
-                setError(null);
-                setNextPageError(null);
-            } else {
-                setIsLoadingNextPage(true);
-                setNextPageError(null);
-            }
-
-            const executionPage = await executionApi.getPage({
-                page: pageNumber,
-                size: PAGE_SIZE,
-                sort: 'startTime,desc',
-            });
-
-            setExecutions((current) =>
-                mode === 'replace'
-                    ? executionPage.content
-                    : [...current, ...executionPage.content],
-            );
-            setPage(executionPage.number);
-            setTotalPages(executionPage.totalPages);
-        } catch (err) {
-            console.error('Failed to load executions', err);
-            if (mode === 'replace') {
-                setExecutions([]);
-                setError("We couldn't load executions right now.");
-            } else {
-                setNextPageError('Could not load more executions');
-            }
-        } finally {
-            setIsLoading(false);
-            setIsLoadingNextPage(false);
-        }
-    }, []);
-
-    useEffect(() => {
-        void loadExecutions();
-    }, [loadExecutions]);
-
-    useEffect(() => {
-        const missingDefinitionIds = Array.from(
-            new Set(executions.map(executionDefinitionId)),
-        ).filter(
-            (definitionId) =>
-                definitionId
-                && !definitions[definitionId]
-                && !loadingDefinitionIds.has(definitionId)
-                && !failedDefinitionIds.has(definitionId),
-        );
-
-        if (missingDefinitionIds.length === 0) return;
-
-        setLoadingDefinitionIds((current) => {
-            const next = new Set(current);
-            missingDefinitionIds.forEach((definitionId) => next.add(definitionId));
-            return next;
-        });
-
-        void Promise.allSettled(
-            missingDefinitionIds.map(async (definitionId) => {
-                const definition = await workflowApi.getById(definitionId);
-                return { definitionId, definition };
-            }),
-        ).then((results) => {
-            setDefinitions((current) => {
-                const next = { ...current };
-                results.forEach((result) => {
-                    if (result.status === 'fulfilled') {
-                        next[result.value.definitionId] = result.value.definition;
-                    }
-                });
-                return next;
-            });
-
-            setFailedDefinitionIds((current) => {
-                const next = new Set(current);
-                results.forEach((result, index) => {
-                    if (result.status === 'rejected') {
-                        next.add(missingDefinitionIds[index]);
-                    }
-                });
-                return next;
-            });
-
-            setLoadingDefinitionIds((current) => {
-                const next = new Set(current);
-                missingDefinitionIds.forEach((definitionId) => next.delete(definitionId));
-                return next;
-            });
-        });
-    }, [definitions, executions, failedDefinitionIds, loadingDefinitionIds]);
-
-    const sortedExecutions = useMemo(
-        () => [...executions],
-        [executions],
-    );
-
-    const virtuosoTableComponents = useMemo(
-        () => createVirtuosoTableComponents((execution) => navigate(`/executions/${execution.id}`)),
-        [navigate],
-    );
-
-    const hasMore = totalPages === 0 ? false : page < totalPages - 1;
-
-    const loadMore = useCallback(() => {
-        if (isLoading || isLoadingNextPage || !hasMore) return;
-        void loadExecutions(page + 1, 'append');
-    }, [hasMore, isLoading, isLoadingNextPage, loadExecutions, page]);
-
-    if (isLoading) {
+    const scope = useAuthStore(state => getExecutionScope(state.me));
+    if (scope === null) {
         return (
-            <div className="flex h-full flex-col bg-background">
-                <PageHeader title={<h1 className="text-sm font-semibold">Executions</h1>} />
-                <div className="flex flex-1 items-center justify-center">
-                    <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+            <div className="flex h-full min-h-0 flex-col bg-background">
+                <PageHeader title={<h1 data-testid="executions-list-heading" className="text-sm font-semibold">Executions</h1>} />
+                <div className="flex flex-1 items-center justify-center p-6 text-center">
+                    <p role="alert" className="text-sm text-muted-foreground">Execution history requires an active signed-in organization.</p>
                 </div>
             </div>
         );
     }
+    return <ScopedExecutionsList key={scope} scope={scope} />;
+}
+
+function ScopedExecutionsList({ scope }: { scope: string }) {
+    const { state, pageIndex, sort, metadata, requestPage } = useExecutionHistory(scope);
+    const mobile = useIsMobile();
+    const refreshRef = useRef<HTMLButtonElement>(null);
+    const loading = state.status === 'loading';
+    const page = state.status === 'ready' ? state.page : null;
+    const accessiblePages = page ? Math.min(page.totalPages, MAX_HISTORY_PAGE + 1) : null;
+    const canPrevious = !loading && pageIndex > 0;
+    const canNext = !loading && page !== null && accessiblePages !== null
+        && page.rows.length > 0 && pageIndex + 1 < accessiblePages;
+    const refresh = () => { if (!loading) requestPage(pageIndex, sort); };
 
     return (
-        <div className="flex h-full flex-col bg-background">
+        <div className="flex h-full min-h-0 min-w-0 flex-col bg-background">
             <PageHeader
                 title={<h1 data-testid="executions-list-heading" className="text-sm font-semibold">Executions</h1>}
                 actions={
-                    <Button data-testid="refresh-executions-btn" variant="outline" size="sm" onClick={() => void loadExecutions()}>
-                        <RefreshCw className="h-4 w-4" />
-                        Refresh
+                    <Button ref={refreshRef} type="button" data-testid="refresh-executions-btn" variant="outline" size="sm"
+                        aria-disabled={loading} onClick={refresh} className={controlClass} title="Refresh current history page">
+                        <RefreshCw aria-hidden className={loading ? 'h-4 w-4 motion-safe:animate-spin' : 'h-4 w-4'} /> Refresh
                     </Button>
                 }
             />
-
-            <div className="flex flex-1 flex-col overflow-hidden p-[var(--density-page-p)]">
-                {error ? (
-                    <ErrorBanner
-                        data-testid="executions-error-banner"
-                        message={error}
-                        className="mb-4 shrink-0"
-                    />
-                ) : null}
-
-                {sortedExecutions.length === 0 && !error ? (
-                    <div data-testid="executions-empty-state" className="py-12 text-center text-muted-foreground">
-                        No executions found. Run a workflow to see executions here.
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden p-[var(--density-page-p)]">
+                <div className="flex shrink-0 flex-wrap items-end justify-between gap-x-4 gap-y-2">
+                    <div className="min-w-0 space-y-1">
+                        <h2 className="text-base font-semibold tracking-tight text-foreground">Execution history</h2>
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                            Recorded runs in this organization. Open a run for its details and live monitoring when active.
+                        </p>
+                        {state.status === 'ready' && (
+                            <p className="text-xs text-muted-foreground tabular-nums">
+                                Page refreshed <time dateTime={state.receivedAt}>{new Date(state.receivedAt).toLocaleTimeString()}</time>
+                            </p>
+                        )}
                     </div>
-                ) : sortedExecutions.length > 0 ? (
-                    <div data-testid="executions-table-container" className="flex-1 min-h-0 overflow-hidden rounded-lg border border-border bg-card">
-                        <TableVirtuoso
-                            data={sortedExecutions}
-                            endReached={loadMore}
-                            overscan={360}
-                            style={{ height: '100%' }}
-                            components={virtuosoTableComponents}
-                            fixedHeaderContent={() => (
-                                <tr className="border-b border-border bg-muted/50 h-[var(--density-table-head-h)]">
-                                    <th className="w-[24%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Workflow
-                                    </th>
-                                    <th className="w-[12%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Status
-                                    </th>
-                                    <th className="w-[10%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Trigger
-                                    </th>
-                                    <th className="w-[9%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Progress
-                                    </th>
-                                    <th className="w-[15%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Started
-                                    </th>
-                                    <th className="w-[10%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Duration
-                                    </th>
-                                    <th className="w-[16%] px-4 py-[var(--density-table-cell-p)] text-left text-xs font-medium uppercase text-muted-foreground">
-                                        Current / Failed Step
-                                    </th>
-                                    <th className="w-[4%] px-4 py-[var(--density-table-cell-p)]" />
-                                </tr>
-                            )}
-                            fixedFooterContent={() => (
-                                isLoadingNextPage || nextPageError ? (
-                                    <tr>
-                                        <td colSpan={8} className="border-t border-border bg-card px-4 py-4">
-                                            {isLoadingNextPage ? (
-                                                <div className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
-                                                    <Loader2 className="h-4 w-4 animate-spin" />
-                                                    Loading more executions
-                                                </div>
-                                            ) : (
-                                                <div className="flex items-center justify-center gap-3 text-sm text-destructive">
-                                                    <span>{nextPageError}</span>
-                                                    <Button variant="outline" size="sm" onClick={loadMore}>
-                                                        Retry
-                                                    </Button>
-                                                </div>
-                                            )}
-                                        </td>
-                                    </tr>
-                                ) : null
-                            )}
-                            itemContent={(_, execution) => {
-                                const duration = formatExecutionDuration(
-                                    execution.startTime,
-                                    execution.endTime,
-                                );
-
-                                return (
-                                    <>
-                                        <td
-                                            data-testid={`execution-row-${execution.id}`}
-                                            className="border-b border-border px-4 py-[var(--density-table-cell-p)]"
-                                        >
-                                            <div
-                                                data-testid={`execution-workflow-name-${execution.id}`}
-                                                className="min-w-0 text-sm font-medium text-foreground"
-                                            >
-                                                {resolveWorkflowName(execution, definitions, failedDefinitionIds)}
-                                            </div>
-                                        </td>
-                                        <td
-                                            data-testid={`execution-status-cell-${execution.id}`}
-                                            className="border-b border-border px-4 py-[var(--density-table-cell-p)]"
-                                        >
-                                            <ExecutionStatusBadge status={execution.status} size="lg" />
-                                        </td>
-                                        <td className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground">
-                                            {triggerLabel(execution)}
-                                        </td>
-                                        <td className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground">
-                                            {renderProgress(execution, definitions, failedDefinitionIds)}
-                                        </td>
-                                        <td
-                                            data-testid={`execution-timestamp-${execution.id}`}
-                                            className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground"
-                                        >
-                                            {formatExecutionTimestamp(execution.startTime)}
-                                        </td>
-                                        <td
-                                            data-testid={`execution-duration-${execution.id}`}
-                                            className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground"
-                                        >
-                                            {duration}
-                                        </td>
-                                        <td
-                                            data-testid={`execution-failed-step-${execution.id}`}
-                                            className="border-b border-border px-4 py-[var(--density-table-cell-p)] text-sm text-muted-foreground"
-                                        >
-                                            <div className="truncate">
-                                                {renderStepLabel(execution, definitions, failedDefinitionIds)}
-                                            </div>
-                                        </td>
-                                        <td
-                                            className="border-b border-border px-4 py-[var(--density-table-cell-p)]"
-                                            onClick={(event) => event.stopPropagation()}
-                                        >
-                                            <div className="flex items-center justify-end gap-1">
-                                                <Hint content="View execution details">
-                                                    <Button
-                                                        variant="ghost"
-                                                        size="sm"
-                                                        asChild
-                                                        className={cn(
-                                                            'text-muted-foreground',
-                                                            'hover:bg-muted hover:text-foreground',
-                                                        )}
-                                                    >
-                                                        <Link
-                                                            data-testid={`open-execution-link-${execution.id}`}
-                                                            to={`/executions/${execution.id}`}
-                                                        >
-                                                            <ArrowRight className="h-4 w-4" />
-                                                        </Link>
-                                                    </Button>
-                                                </Hint>
-                                            </div>
-                                        </td>
-                                    </>
-                                );
+                    <label className="flex shrink-0 items-center gap-2 text-xs font-medium text-muted-foreground">
+                        Order
+                        <select aria-label="Execution order" value={sort}
+                            onChange={event => {
+                                const next = event.target.value;
+                                if ((next === 'desc' || next === 'asc') && next !== sort) requestPage(0, next, true);
                             }}
-                        />
+                            className="min-h-11 rounded-md border border-input bg-background px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                            <option value="desc">Newest first</option>
+                            <option value="asc">Oldest first</option>
+                        </select>
+                    </label>
+                </div>
+
+                {state.status === 'loading' ? (
+                    <div role="status" className="flex min-h-0 flex-1 items-center justify-center gap-2 rounded-xl border border-border bg-card p-4 text-center text-sm text-muted-foreground">
+                        <Loader2 aria-hidden className="h-5 w-5 motion-safe:animate-spin" />
+                        Loading executions
                     </div>
-                ) : null}
+                ) : state.status === 'error' ? (
+                    <div className="min-h-0 flex-1 overflow-auto">
+                        <ErrorBanner data-testid="executions-error-banner" message="We couldn't load executions right now."
+                            className="[&_button]:min-h-11 [&_button]:min-w-11"
+                            onRetry={() => {
+                                refreshRef.current?.focus({ preventScroll: true });
+                                refresh();
+                            }} />
+                    </div>
+                ) : page && page.rows.length > 0 ? (
+                    mobile ? <HistoryCards rows={page.rows} metadata={metadata} /> : <HistoryTable rows={page.rows} metadata={metadata} />
+                ) : (
+                    <div data-testid="executions-empty-state" className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 overflow-auto rounded-xl border border-dashed border-border bg-card p-5 text-center">
+                        <ListChecks aria-hidden className="h-8 w-8 text-muted-foreground" />
+                        <div role="status" className="space-y-2">
+                            <p className="text-sm font-semibold text-foreground">{page?.totalElements === 0 ? 'No executions found' : 'No executions on this page'}</p>
+                            <p className="max-w-sm text-sm text-muted-foreground">
+                                {page?.totalElements === 0 ? 'Run a workflow to see recorded executions here.' : 'History may have changed. Refresh or go to another page.'}
+                            </p>
+                        </div>
+                        {page?.totalElements === 0 && <Button variant="outline" asChild className="min-h-11"><Link to="/workflows">Browse workflows</Link></Button>}
+                    </div>
+                )}
+
+                <nav aria-label="Execution history pagination" className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+                    <p role="status" data-testid="execution-page-summary" className="text-xs text-muted-foreground tabular-nums">
+                        {loading ? `Loading page ${pageIndex + 1}` : page ? summary(page) : `Page ${pageIndex + 1} unavailable`}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                        <Button type="button" size="sm" variant="outline" aria-label="First page"
+                            aria-disabled={!canPrevious} className={controlClass}
+                            onClick={() => { if (canPrevious) requestPage(0, sort); }}>
+                            <ChevronsLeft aria-hidden className="h-4 w-4" />
+                        </Button>
+                        <Button type="button" size="sm" variant="outline" aria-label="Previous page"
+                            aria-disabled={!canPrevious} className={controlClass}
+                            onClick={() => { if (canPrevious) requestPage(pageIndex - 1, sort); }}>
+                            <ChevronLeft aria-hidden className="h-4 w-4" />
+                        </Button>
+                        <span className="px-1 text-xs font-medium text-foreground tabular-nums">
+                            Page {pageIndex + 1}{accessiblePages !== null && accessiblePages > 0
+                                ? pageIndex + 1 > accessiblePages ? ' no longer available' : ` of ${accessiblePages.toLocaleString()}`
+                                : ''}
+                        </span>
+                        <Button type="button" size="sm" variant="outline" aria-label="Next page"
+                            aria-disabled={!canNext} className={controlClass}
+                            onClick={() => { if (canNext) requestPage(pageIndex + 1, sort); }}>
+                            <ChevronRight aria-hidden className="h-4 w-4" />
+                        </Button>
+                    </div>
+                    {page && page.totalPages > MAX_HISTORY_PAGE + 1 && (
+                        <p className="basis-full text-xs text-muted-foreground">Deep history navigation is bounded by the server. Switch order to inspect the other end of history.</p>
+                    )}
+                </nav>
             </div>
         </div>
     );

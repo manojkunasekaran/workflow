@@ -1,8 +1,10 @@
 package com.app.api.service.auth;
 
 import com.app.api.config.AuthProperties;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
+import com.app.common.auth.AuthenticationProtocol;
 import com.app.common.entity.Organization;
 import com.app.common.entity.OrganizationMembership;
 import com.app.common.entity.UserAccount;
@@ -31,6 +33,7 @@ public class DemoSignInService {
     private final UserAccountRepository userAccountRepository;
     private final OrganizationRepository organizationRepository;
     private final OrganizationMembershipRepository membershipRepository;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public UserAccount signInAsAdmin() {
         assertDemoMode();
@@ -63,6 +66,7 @@ public class DemoSignInService {
         if (!authProperties.isDemoSignInAvailable()) {
             throw new ValidationException("Demo sign-in is not enabled.");
         }
+        sourceWriteGuard.requireLegacyWrites();
     }
 
     private void ensureOrganizationsExist() {
@@ -110,6 +114,8 @@ public class DemoSignInService {
                     return created;
                 });
 
+        user.setAuthenticationProtocol(AuthenticationProtocol.DEMO_V1);
+        user.setAuthenticationGrantEpoch(null);
         user.setProviderUserId(providerUserId);
         user.setDisplayName(displayName);
         user.setEmail(email);

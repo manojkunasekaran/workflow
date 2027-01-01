@@ -9,5 +9,7 @@ import org.springframework.stereotype.Repository;
 @Repository
 public interface TriggerMcpLogRepository extends MongoRepository<TriggerMcpLog, String> {
 
+    Page<TriggerMcpLog> findByOrganizationIdOrderByTimestampDesc(String organizationId, Pageable pageable);
+
     Page<TriggerMcpLog> findAllByOrderByTimestampDesc(Pageable pageable);
 }

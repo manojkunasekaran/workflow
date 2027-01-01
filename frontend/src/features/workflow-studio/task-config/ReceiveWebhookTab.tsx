@@ -26,8 +26,10 @@ import type {
     WebhookVerificationMode,
 } from '@/types/api';
 
+const MASKED_SECRET_PATTERN = /^[•*]+$/;
+
 const VERIFICATION_OPTIONS: Array<{ value: WebhookVerificationMode; label: string; description: string }> = [
-    { value: 'NONE', label: 'None', description: 'Anyone with the URL can send events.' },
+    { value: 'NONE', label: 'None', description: 'Unsigned delivery is unavailable.' },
     { value: 'HEADER_SECRET', label: 'Shared secret', description: 'Require a secret value in a header.' },
     { value: 'HMAC_SHA256', label: 'Signature', description: 'Verify a cryptographic signature header.' },
 ];
@@ -38,7 +40,7 @@ export function createDefaultWebhookConfig(): WebhookConfig {
         active: false,
         method: 'POST',
         inbound: {
-            verificationMode: 'HEADER_SECRET',
+            verificationMode: 'HMAC_SHA256',
             ignoreDuplicates: true,
         },
     };
@@ -63,8 +65,39 @@ export function ReceiveWebhookTab({
     const [isSaving, setIsSaving] = useState(false);
     const [webhookUrl, setWebhookUrl] = useState<string | null>(null);
     const [urlLoading, setUrlLoading] = useState(false);
+    const [secretEditState, setSecretEditState] = useState<{
+        workflowId?: string;
+        edited: boolean;
+        lastEmitted?: string;
+    }>({ workflowId, edited: false });
+
+    if (secretEditState.workflowId !== workflowId) {
+        setSecretEditState({ workflowId, edited: false });
+    }
 
     const inbound = webhook.inbound ?? {};
+    const inboundSecret = inbound.secret;
+    const isFreshMaskedServerValue =
+        inboundSecret !== secretEditState.lastEmitted &&
+        typeof inboundSecret === 'string' &&
+        MASKED_SECRET_PATTERN.test(inboundSecret.trim());
+    const hasEditedSecret =
+        secretEditState.edited &&
+        secretEditState.workflowId === workflowId &&
+        !isFreshMaskedServerValue;
+
+    const isMaskedSecret =
+        !hasEditedSecret &&
+        typeof inboundSecret === 'string' &&
+        MASKED_SECRET_PATTERN.test(inboundSecret.trim());
+    const isBlankUneditedSecret =
+        !hasEditedSecret &&
+        typeof inboundSecret === 'string' &&
+        inboundSecret.trim().length === 0;
+    const displayedSecret =
+        isMaskedSecret || isBlankUneditedSecret ? '' : (inboundSecret ?? '');
+    const hasConfiguredSecret = Boolean(inbound.hasInboundSecret) || isMaskedSecret;
+    const showConfiguredSecretHint = hasConfiguredSecret && !displayedSecret;
     const canLoadUrl = !!workflowId && workflowId !== 'NEW_WORKFLOW';
 
     const loadWebhookUrl = useCallback(async () => {
@@ -91,6 +124,16 @@ export function ReceiveWebhookTab({
         });
     };
 
+    const handleSecretChange = (rawValue: string) => {
+        if (rawValue.trim().length === 0) {
+            setSecretEditState({ workflowId, edited: false, lastEmitted: undefined });
+            updateInbound({ secret: undefined });
+            return;
+        }
+        setSecretEditState({ workflowId, edited: true, lastEmitted: rawValue });
+        updateInbound({ secret: rawValue });
+    };
+
     const handleCopyUrl = () => {
         if (!webhookUrl) return;
         navigator.clipboard.writeText(webhookUrl);
@@ -109,7 +152,7 @@ export function ReceiveWebhookTab({
         }
     };
 
-    const verificationMode = inbound.verificationMode ?? 'NONE';
+    const verificationMode = inbound.verificationMode ?? 'HMAC_SHA256';
     const deliveryMode = webhook.deliveryMode ?? 'PASSIVE';
 
     const setDeliveryMode = (mode: WebhookDeliveryMode) => {
@@ -168,6 +211,14 @@ export function ReceiveWebhookTab({
     return (
         <div className="space-y-5 py-4 min-w-0">
             {deliveryModeSelector}
+            {verificationMode === 'NONE' && (
+                <div role="alert" className={CALLOUT_WARNING_SM}>
+                    <p className="font-medium">
+                        This webhook uses an old unsigned configuration. Events are refused.
+                    </p>
+                    <p className="mt-1">Choose a verified mode before saving or publishing.</p>
+                </div>
+            )}
             <div className="flex items-center justify-between">
                 <Label htmlFor="webhook-active" className="text-base font-medium">
                     Accept incoming events
@@ -271,27 +322,37 @@ export function ReceiveWebhookTab({
                     <div className="space-y-3 pb-2">
                         <Label>Verify events are genuine</Label>
                         <div className="space-y-2">
-                            {VERIFICATION_OPTIONS.map((option) => (
-                                <label key={option.value} className="flex items-start gap-2 text-sm cursor-pointer">
-                                    <input
-                                        type="radio"
-                                        name="webhook-verification"
-                                        checked={verificationMode === option.value}
-                                        onChange={() => updateInbound({ verificationMode: option.value })}
-                                        className="accent-primary mt-0.5"
-                                    />
-                                    <span>
-                                        <span className="font-medium">{option.label}</span>
-                                        <span className="block text-xs text-muted-foreground">{option.description}</span>
-                                    </span>
-                                </label>
-                            ))}
+                            {VERIFICATION_OPTIONS.map((option) => {
+                                const openDisabled = option.value === 'NONE';
+                                return (
+                                    <label
+                                        key={option.value}
+                                        className={cn(
+                                            'flex items-start gap-2 text-sm',
+                                            openDisabled ? 'cursor-not-allowed opacity-70' : 'cursor-pointer',
+                                        )}
+                                    >
+                                        <input
+                                            type="radio"
+                                            name="webhook-verification"
+                                            checked={verificationMode === option.value}
+                                            disabled={openDisabled}
+                                            onChange={() => updateInbound({ verificationMode: option.value })}
+                                            className="accent-primary mt-0.5"
+                                        />
+                                        <span>
+                                            <span className="font-medium">{option.label}</span>
+                                            <span className="block text-xs text-muted-foreground">{option.description}</span>
+                                            {openDisabled && (
+                                                <span className="block text-xs text-warning">
+                                                    Unavailable until secured admission is implemented. Choose a verified mode.
+                                                </span>
+                                            )}
+                                        </span>
+                                    </label>
+                                );
+                            })}
                         </div>
-                        {verificationMode === 'NONE' && (
-                            <p className={CALLOUT_WARNING_SM}>
-                                Without verification, anyone who knows the URL can trigger this workflow.
-                            </p>
-                        )}
                         {(verificationMode === 'HEADER_SECRET' || verificationMode === 'HMAC_SHA256') && (
                             <div className="space-y-2 pl-1">
                                 <div className="space-y-2">
@@ -304,14 +365,28 @@ export function ReceiveWebhookTab({
                                     />
                                 </div>
                                 <div className="space-y-2">
-                                    <Label>Secret</Label>
+                                    <Label htmlFor="webhook-inbound-secret">Secret</Label>
                                     <Input
+                                        id="webhook-inbound-secret"
+                                        data-testid="webhook-inbound-secret-input"
                                         type="password"
-                                        value={inbound.secret ?? ''}
-                                        onChange={(e) => updateInbound({ secret: e.target.value || undefined })}
-                                        placeholder="Your signing secret"
+                                        value={displayedSecret}
+                                        onChange={(e) => handleSecretChange(e.target.value)}
+                                        placeholder={
+                                            showConfiguredSecretHint
+                                                ? 'Secret configured (enter new value to replace)'
+                                                : 'Your signing secret'
+                                        }
                                         className="font-mono text-sm"
                                     />
+                                    {showConfiguredSecretHint && (
+                                        <p
+                                            data-testid="inbound-secret-configured-hint"
+                                            className="text-xs text-muted-foreground"
+                                        >
+                                            A signing secret is already configured. Leave blank to keep it, or enter a new value to replace it.
+                                        </p>
+                                    )}
                                 </div>
                             </div>
                         )}

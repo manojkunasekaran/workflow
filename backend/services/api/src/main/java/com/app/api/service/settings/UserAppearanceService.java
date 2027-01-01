@@ -2,6 +2,7 @@ package com.app.api.service.settings;
 
 import com.app.api.dto.UserAppearancePatchRequest;
 import com.app.api.dto.UserAppearanceResponse;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.entity.Organization;
 import com.app.common.exception.ValidationException;
@@ -11,8 +12,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
-import java.util.HashMap;
-import java.util.Map;
+import java.time.Instant;
 import java.util.Set;
 
 @Service
@@ -30,13 +30,16 @@ public class UserAppearanceService {
     private final OrganizationRepository organizationRepository;
     private final OrganizationAccess organizationAccess;
     private final ObjectMapper objectMapper;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public UserAppearanceResponse getAppearance() {
-        return toResponse(loadSettings());
+        return toResponse(loadSettings(organizationAccess.requireOrganization()));
     }
 
     public UserAppearanceResponse patchAppearance(UserAppearancePatchRequest request) {
-        UserAppearanceSettings current = loadSettings();
+        sourceWriteGuard.requireLegacyWrites();
+        Organization org = organizationAccess.requireOrganization();
+        UserAppearanceSettings current = loadSettings(org);
         if (request.getThemeMode() != null) {
             String mode = request.getThemeMode().trim();
             if (!THEME_MODES.contains(mode)) {
@@ -65,27 +68,21 @@ public class UserAppearanceService {
             }
             current.setRadiusPreset(radius);
         }
-        saveSettings(current);
+        Long revision = org.getSettingsRevision();
+        long next = OrganizationSettingsRevision.next(revision);
+        Instant now = Instant.now();
+        OrganizationSettingsRevision.requireUpdated(org.getSettings() == null
+                ? organizationRepository.initializeUserAppearanceSettings(org.getId(), revision, current, next, now)
+                : organizationRepository.compareAndSetUserAppearanceSettings(org.getId(), revision, current, next, now));
         return toResponse(current);
     }
 
-    private UserAppearanceSettings loadSettings() {
-        Organization org = organizationAccess.requireOrganization();
+    private UserAppearanceSettings loadSettings(Organization org) {
         Object raw = org.getSettings() != null ? org.getSettings().get(SETTINGS_KEY) : null;
         if (raw == null) {
             return defaultSettings();
         }
         return objectMapper.convertValue(raw, UserAppearanceSettings.class);
-    }
-
-    private void saveSettings(UserAppearanceSettings settings) {
-        Organization org = organizationAccess.requireOrganization();
-        Map<String, Object> settingsMap = org.getSettings() != null
-                ? new HashMap<>(org.getSettings())
-                : new HashMap<>();
-        settingsMap.put(SETTINGS_KEY, settings);
-        org.setSettings(settingsMap);
-        organizationRepository.save(org);
     }
 
     private UserAppearanceSettings defaultSettings() {

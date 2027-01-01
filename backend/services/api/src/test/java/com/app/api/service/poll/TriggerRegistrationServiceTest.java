@@ -5,18 +5,21 @@ import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.TriggerPollLog;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.exception.ResourceNotFoundException;
+import com.app.common.exception.ValidationException;
 import com.app.persistence.repository.TriggerPollLogRepository;
 import com.app.persistence.repository.TriggerPollStateRepository;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 
 import java.util.List;
 import java.util.Optional;
@@ -98,13 +101,16 @@ class TriggerRegistrationServiceTest {
 
         when(registrationRepository.findByWorkflowDefinitionId(workflowId))
                 .thenReturn(Optional.of(TriggerRegistration.builder().id("reg-3").build()));
-        when(pollLogRepository.findByWorkflowDefinitionIdOrderByPolledAtDesc(workflowId, pageable))
+        when(pollLogRepository.findByWorkflowDefinitionIdOrderByPolledAtDesc(eq(workflowId), any()))
                 .thenReturn(page);
 
         Page<TriggerPollLog> result = registrationService.getPollLogs(workflowId, pageable);
 
         assertEquals(1, result.getContent().size());
         assertEquals("log-1", result.getContent().get(0).getId());
+        ArgumentCaptor<Pageable> captor = ArgumentCaptor.forClass(Pageable.class);
+        verify(pollLogRepository).findByWorkflowDefinitionIdOrderByPolledAtDesc(eq(workflowId), captor.capture());
+        assertEquals(Sort.by(Sort.Direction.DESC, "polledAt"), captor.getValue().getSort());
     }
 
     @Test
@@ -113,5 +119,14 @@ class TriggerRegistrationServiceTest {
 
         assertThrows(ResourceNotFoundException.class,
                 () -> registrationService.getPollLogs("missing", PageRequest.of(0, 10)));
+    }
+
+    @Test
+    void getPollLogs_rejectsUnsupportedSortField() {
+        when(registrationRepository.findByWorkflowDefinitionId("wf-3"))
+                .thenReturn(Optional.of(TriggerRegistration.builder().id("reg-3").build()));
+
+        assertThrows(ValidationException.class, () -> registrationService.getPollLogs(
+                "wf-3", PageRequest.of(0, 10, Sort.by(Sort.Direction.DESC, "$where"))));
     }
 }

@@ -1,5 +1,6 @@
 package com.app.api.service.form;
 
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.form.FormSlugUtils;
@@ -13,6 +14,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
 @Service
@@ -20,23 +22,50 @@ import java.util.UUID;
 public class FormRegistrationService {
 
     private final FormRegistrationRepository registrationRepository;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public void deleteForWorkflowDefinition(String workflowDefinitionId) {
+        sourceWriteGuard.requireLegacyWrites();
         registrationRepository.findByWorkflowDefinitionId(workflowDefinitionId).forEach(registrationRepository::delete);
     }
 
     public void syncFromWorkflowDefinition(WorkflowDefinition definition) {
+        syncProdFromWorkflowDefinition(definition);
+        syncTestFromWorkflowDefinition(definition);
+    }
+
+    public void syncTestFromWorkflowDefinition(WorkflowDefinition definition) {
+        syncForEnvironment(definition, FormEnvironment.TEST, true);
+    }
+
+    public void syncProdFromWorkflowDefinition(WorkflowDefinition definition) {
+        syncForEnvironment(definition, FormEnvironment.PROD, true);
+    }
+
+    public void deactivateProd(String workflowDefinitionId) {
+        sourceWriteGuard.requireLegacyWrites();
+        registrationRepository.findByWorkflowDefinitionIdAndEnvironment(workflowDefinitionId, FormEnvironment.PROD)
+                .ifPresent(reg -> {
+                    reg.setActive(false);
+                    reg.setSourceDraftVersion(null);
+                    reg.setUpdatedAt(Instant.now().truncatedTo(ChronoUnit.MILLIS));
+                    registrationRepository.save(reg);
+                });
+    }
+
+    private void syncForEnvironment(WorkflowDefinition definition, FormEnvironment environment, boolean allowActive) {
+        sourceWriteGuard.requireLegacyWrites();
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() != TriggerType.FORM || trigger.getForm() == null) {
-            registrationRepository.findByWorkflowDefinitionId(definition.getId()).forEach(registrationRepository::delete);
+            registrationRepository.findByWorkflowDefinitionIdAndEnvironment(definition.getId(), environment)
+                    .ifPresent(registrationRepository::delete);
             return;
         }
         FormTriggerConfig form = trigger.getForm();
         if (form.getSlug() == null || form.getSlug().isBlank()) {
             throw new ValidationException("Form trigger requires a slug");
         }
-        upsertRegistration(definition, FormEnvironment.PROD, form.isActive());
-        upsertRegistration(definition, FormEnvironment.TEST, true);
+        upsertRegistration(definition, environment, allowActive && form.isActive());
     }
 
     private void upsertRegistration(WorkflowDefinition definition, FormEnvironment environment, boolean active) {
@@ -64,7 +93,12 @@ public class FormRegistrationService {
                 });
         entity.setSlug(registrationSlug);
         entity.setActive(active && definition.getTrigger().getForm().isActive());
-        entity.setUpdatedAt(Instant.now());
+        // Record the exact candidate revision from the saved draft, not a client-supplied field.
+        // This is provenance metadata only; it cannot provision sharing readiness or a snapshot.
+        Integer draftVersion = definition.getDraftVersion();
+        entity.setSourceDraftVersion(environment == FormEnvironment.TEST && entity.isActive()
+                && draftVersion != null && draftVersion > 0 ? draftVersion : null);
+        entity.setUpdatedAt(Instant.now().truncatedTo(ChronoUnit.MILLIS));
         registrationRepository.save(entity);
     }
 }

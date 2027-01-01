@@ -1,6 +1,6 @@
 import { Shuffle } from 'lucide-react';
 import { defineTaskPlugin } from '../pluginTypes';
-import { TRANSFORM_OPERATIONS } from './shared';
+import { CHECKSUM_ALGORITHM_ERROR, isSupportedChecksumAlgorithm, TRANSFORM_OPERATIONS } from './shared';
 import { formatPrimitive, recordFromUnknown } from '@/features/executions/lib/executionSummaryUtils';
 
 export const dataTransformTaskPlugin = defineTaskPlugin({
@@ -33,6 +33,11 @@ export const dataTransformTaskPlugin = defineTaskPlugin({
             placeholder: '$.users[?(@.active==true)].email',
         },
     ],
+    validate(params, _context, errors) {
+        if (params.operation === 'CALCULATE_HASH' && !isSupportedChecksumAlgorithm(params.expression)) {
+            errors.expression = CHECKSUM_ALGORITHM_ERROR;
+        }
+    },
     preview(params) {
         return { primary: String(params.operation ?? 'JSON_EXTRACT').replace(/_/g, ' ') };
     },

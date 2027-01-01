@@ -1,3 +1,4 @@
+import '@/features/forms/lib/externalTestShareEntry'
 import '@/api/httpClient'
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'

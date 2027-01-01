@@ -1,33 +1,40 @@
 <div align="center">
 
-# Workflow Automation Platform
+<img src="frontend/public/logo.png" alt="Workflow Automation Platform logo" width="72" />
 
-**Build, run and observe automations visually — webhooks, schedules, 83 app connectors, databases, AI agents and MCP — on infrastructure you own.**
+# Workflow Automation Platform (WAP)
+
+**Self-hosted visual workflow automation & AI agent platform — 83 connectors, human-in-the-loop approvals, and a native MCP server on infrastructure you own.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![CI](https://github.com/manojkunasekaran/workflow/actions/workflows/ci.yml/badge.svg)](https://github.com/manojkunasekaran/workflow/actions/workflows/ci.yml)
 [![Build](https://github.com/manojkunasekaran/workflow/actions/workflows/build.yml/badge.svg)](https://github.com/manojkunasekaran/workflow/actions/workflows/build.yml)
+[![CodeQL](https://github.com/manojkunasekaran/workflow/actions/workflows/codeql.yml/badge.svg)](https://github.com/manojkunasekaran/workflow/actions/workflows/codeql.yml)
+[![GitHub stars](https://img.shields.io/github/stars/manojkunasekaran/workflow?style=social)](https://github.com/manojkunasekaran/workflow/stargazers)
 ![Java 21](https://img.shields.io/badge/Java-21-orange)
 ![Spring Boot 3.3](https://img.shields.io/badge/Spring%20Boot-3.3-6DB33F)
 ![React 19](https://img.shields.io/badge/React-19-61DAFB)
-![Open Source](https://img.shields.io/badge/open%20source-yes-brightgreen)
 
-[Live demo](https://app.manojk.duckdns.org) · [Features](#-features) · [Quick start](#-quick-start) · [Architecture](#-architecture) · [Contributing](#-contributing)
+[Live Demo](https://app.manojk.duckdns.org) · [Quick Start](#-quick-start) · [Features](#-features) · [Architecture](#-architecture) · [Discussions](https://github.com/manojkunasekaran/workflow/discussions) · [Contributing](#-contributing)
 
 </div>
 
 ---
 
-## Why this exists
+## Why WAP?
 
-Most automation tools stop at "call an API when something happens." Real automations need more: branching and parallel paths, loops, waiting for a human to approve something, querying a database, talking to an LLM, and reacting to events from dozens of different apps. And you often want all of that running on your own servers, with your own data.
+Most automation tools stop at *"call an API when something happens."* Real production workflows need branching, parallel joins, loops, **human approvals**, direct database access, **LLM agents**, and **MCP tool exposure**—running on servers you control with zero per-task tax.
 
-**Workflow Automation Platform (WAP)** is a self-hostable workflow engine with a visual builder. You design a workflow on a canvas, connect it to the apps you already use, and the engine runs it reliably in the background while you watch every step.
+**Workflow Automation Platform (WAP)** gives you a visual React Flow studio backed by a layered Java 21 / Spring Boot 3 workflow engine:
 
-- **Visual first.** Drag tasks onto a canvas, wire them together, test any single node, and inspect every run step by step.
-- **Much more than HTTP.** 17 task types: HTTP, scripts, conditions, loops, parallel branches, human approvals, SQL, MongoDB, Redis, Neo4j, email, data transforms, connectors, AI agents and MCP tools.
-- **Connected out of the box.** 83 connectors with about 790 actions and over 300 ready-made triggers, covering Slack, Gmail, Stripe, Salesforce, Jira, GitHub, Google Workspace, OpenAI, Anthropic and many more.
-- **AI-native.** Run LLM agents inside a workflow, and expose your workflows as tools to any MCP-compatible AI client.
-- **Yours to run.** Docker Compose for local use, multi-arch container images for deployment, no vendor lock-in.
+- **Turn any workflow into an AI tool (Native MCP):** Expose workflows as MCP tools to Cursor, Claude, and other MCP clients with rotatable bearer tokens and audit logs—or call external MCP servers from inside a workflow.
+- **Built-in AI Agents (`SINGLE_CALL` & `REACT`):** Run OpenAI, Anthropic, Gemini, or custom LLMs with access to other workflow tasks and MCP tools.
+- **83 Connectors, 793 Actions, 307 Triggers:** Slack, Gmail, Stripe, Salesforce, Jira, GitHub, Google Workspace, OpenAI, Anthropic, and more—plus a no-code **Connector Builder** in Settings.
+- **Human-in-the-Loop Approvals:** Pause any execution for a person to approve or reject, then route dynamically on their decision.
+- **True Multi-Data & Code Support:** Native tasks for SQL (PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, SQLite), MongoDB, Redis, Neo4j, SMTP, and sandboxed GraalVM JavaScript.
+- **Enterprise-Ready & MIT Licensed:** AES-GCM encrypted credentials, ArchUnit-enforced module boundaries, and multi-arch Docker images (`amd64` / `arm64`).
+
+> **If you find WAP useful, please consider giving it a [star on GitHub](https://github.com/manojkunasekaran/workflow)** — it helps others discover the project! Have a question or connector request? Join [GitHub Discussions](https://github.com/manojkunasekaran/workflow/discussions).
 
 ### Open source
 
@@ -265,8 +272,8 @@ With Docker Compose, the Core and API containers also expose JVM debug ports (90
 ### Tests
 
 ```bash
-# Backend (unit, integration and architecture tests)
-cd backend && mvn test
+# Backend (unit, architecture and in-process API/engine E2E tests)
+cd backend && mvn -B -ntp verify
 
 # Frontend unit tests (Vitest)
 cd frontend && yarn test:unit:run
@@ -275,7 +282,45 @@ cd frontend && yarn test:unit:run
 cd frontend && yarn test:e2e
 ```
 
-`docker-compose-qa.yml` and `docker-compose-qa-e2e.yml` start the databases the integration and end-to-end tests need (MongoDB, Redis, Neo4j and PostgreSQL).
+The backend E2E suites (`backend/tests/src/test/java/com/app/tests/e2e/*E2E.java`)
+now participate in the regular Maven test phase, including CI's `mvn verify`.
+Leave `E2E_API_BASE_URL` unset or empty for the default in-process mode:
+MockMvc runs the real Spring API filters, controllers, services and workflow
+engine with in-memory repository/transport doubles. No standalone services
+or provider keys are required for these suites. This covers application
+behavior; it is **not** a test of real MongoDB persistence, RabbitMQ delivery,
+Redis behavior, gRPC, or multi-worker durability.
+
+To run just the backend E2E suites locally:
+
+```bash
+cd backend
+E2E_API_BASE_URL= mvn -B -ntp -pl tests -am -Dtest='*E2E' -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+For the live-HTTP mode, first start a **disposable local test stack** using the
+repository's development stack instructions, with its API, Core, MongoDB,
+Redis, RabbitMQ and gRPC services running. The tests create organizations,
+workflows and executions and use demo sign-in; configure demo access only in
+this isolated stack. If using plain HTTP, use local-only insecure-cookie
+configuration as documented above. Never point these tests at production or
+a shared environment with real data. Then run:
+
+```bash
+cd backend
+E2E_API_BASE_URL=http://localhost:8080 mvn -B -ntp -pl tests -am -Dtest='*E2E' -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+Use the deployed API's origin (the client adds the `/rest` path). Adjust the
+port to the isolated stack's actual API port. In live mode, test paths that
+require direct access to in-process repositories or beans return early by
+design, so the reported count must not be interpreted as full live-service
+coverage. Dedicated real-service persistence, broker and concurrency tests
+remain separate work.
+
+`docker-compose-qa.yml` and `docker-compose-qa-e2e.yml` define local QA
+database services; database containers alone do not start the live API/Core
+stack.
 
 ### Repository layout
 
@@ -287,7 +332,7 @@ cd frontend && yarn test:e2e
 │   ├── services/
 │   │   ├── api/        REST API, webhooks, schedules, inbound MCP server
 │   │   └── core/       workflow engine and task executors
-│   └── tests/          architecture tests
+│   └── tests/          architecture and API/engine E2E tests
 ├── frontend/           React app (Studio, executions, integrations, settings)
 ├── docs/               architecture, deployment and feature documentation
 ├── test-fixtures/      workflow topology fixtures

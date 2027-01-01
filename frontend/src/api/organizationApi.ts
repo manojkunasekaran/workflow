@@ -4,7 +4,6 @@ import { API_BASE_URL } from '@/api/config';
 export type Organization = {
   id: string;
   name: string;
-  settings?: Record<string, unknown>;
   memberCount?: number;
   workflowCount?: number;
   createdAt?: string;
@@ -12,7 +11,6 @@ export type Organization = {
 
 export type UpdateOrganizationRequest = {
   name: string;
-  settings?: Record<string, unknown>;
 };
 
 export const organizationApi = {

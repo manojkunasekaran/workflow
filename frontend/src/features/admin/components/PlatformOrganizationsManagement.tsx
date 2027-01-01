@@ -137,7 +137,6 @@ export const PlatformOrganizationsManagement = forwardRef<PlatformOrganizationsM
     try {
       await organizationApi.update(editingOrg.id, {
         name: editName.trim(),
-        settings: editingOrg.settings,
       });
       setEditingOrg(null);
       await loadOrganizations();
@@ -404,7 +403,7 @@ export const PlatformOrganizationsManagement = forwardRef<PlatformOrganizationsM
           <DialogHeader className="space-y-1.5 pb-2">
             <DialogTitle className="text-base font-semibold leading-none tracking-tight">Edit Organization</DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
-              Update organization display name and configuration.
+              Update the organization display name. Use organization settings for preferences and security policies.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-2">

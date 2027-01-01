@@ -1,16 +1,25 @@
 package com.app.api.migration;
 
+import com.app.api.service.TriggerActivationService;
+import com.app.api.config.AuthProperties;
+import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.service.auth.DemoSignInService;
+import com.app.api.service.form.FormRegistrationService;
 import com.app.common.auth.OrganizationRole;
 import com.app.common.auth.SignInMethod;
 import com.app.common.connector.ConnectorScope;
-import com.app.common.entity.CredentialScope;
-import com.app.common.entity.IntegrationCredential;
+import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.entity.Organization;
 import com.app.common.entity.OrganizationMembership;
+import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.UserAccount;
 import com.app.common.entity.WorkflowDefinition;
-import com.app.common.entity.WorkflowExecution;
+import com.app.common.entity.WorkflowVersion;
+import com.app.common.enums.WorkflowStatus;
+import com.app.common.enums.WorkflowVersionSnapshotType;
+import com.app.common.model.trigger.FormEnvironment;
+import com.app.common.model.trigger.TriggerConfig;
+import com.app.common.model.trigger.TriggerType;
 import com.app.persistence.entity.ConnectorManifestEntity;
 import com.app.persistence.entity.FormRegistrationEntity;
 import com.app.persistence.entity.FormSubmissionEntity;
@@ -21,14 +30,17 @@ import com.app.persistence.repository.AuthSessionRepository;
 import com.app.persistence.repository.ConnectorManifestRepository;
 import com.app.persistence.repository.FormRegistrationRepository;
 import com.app.persistence.repository.FormSubmissionRepository;
-import com.app.persistence.repository.IntegrationCredentialRepository;
 import com.app.persistence.repository.IntegrationRepository;
 import com.app.persistence.repository.OAuthStateRepository;
 import com.app.persistence.repository.OrganizationMembershipRepository;
 import com.app.persistence.repository.OrganizationRepository;
+import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.UserAccountRepository;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
-import com.app.persistence.repository.WorkflowExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import com.app.persistence.service.SecureWorkflowPinVerifier;
+import org.springframework.beans.factory.ObjectProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.bson.types.ObjectId;
@@ -43,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -51,39 +64,64 @@ import java.util.stream.Collectors;
  * <p>Ensures:
  * <ul>
  *   <li>A default admin organization exists and all organizations have initialized settings.</li>
- *   <li>All orphan workflows, credentials, integrations, forms, executions, sessions, and OAuth states have a valid organizationId.</li>
+ *   <li>All orphan workflows, integrations, forms, sessions, and OAuth states have a valid organizationId.</li>
  *   <li>All existing users have an active organization membership (without modifying user emails or credentials).</li>
  * </ul>
  */
 @Slf4j
 @Component
-@Order(Ordered.HIGHEST_PRECEDENCE)
 @RequiredArgsConstructor
 public class DataMigrationStartupRunner {
+
+    private static final int LEGACY_PUBLISHED_VERSION = 1;
+    private static final String LEGACY_VERSION_MIGRATION_NOTE = "Migrated legacy workflow";
 
     private final OrganizationRepository organizationRepository;
     private final OrganizationMembershipRepository membershipRepository;
     private final UserAccountRepository userAccountRepository;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
-    private final IntegrationCredentialRepository credentialRepository;
-    private final WorkflowExecutionRepository executionRepository;
+    private final WorkflowVersionRepository workflowVersionRepository;
+    private final WorkflowVersionSnapshotMapper snapshotMapper;
+    private final TriggerRegistrationRepository triggerRegistrationRepository;
+    private final TriggerActivationService triggerActivationService;
+    private final FormRegistrationService formRegistrationService;
     private final IntegrationRepository integrationRepository;
     private final FormRegistrationRepository formRegistrationRepository;
     private final FormSubmissionRepository formSubmissionRepository;
     private final ConnectorManifestRepository connectorManifestRepository;
     private final AuthSessionRepository authSessionRepository;
     private final OAuthStateRepository oauthStateRepository;
+    private final AuthProperties authProperties;
+    private final WorkflowApiProperties workflowApiProperties;
+    private final ObjectProvider<SecureWorkflowPinVerifier> securePinVerifier;
 
     @EventListener(ApplicationReadyEvent.class)
+    @Order(Ordered.HIGHEST_PRECEDENCE + 1) // Required persistence indexes are established first.
     public void runMigrations() {
+        if (!workflowApiProperties.legacySourceWritesAvailable()) {
+            // The legacy migration writes accounts, memberships and workflow source
+            // without an active durable writer fence. Never run it in cutover mode.
+            log.warn("Legacy startup source migration disabled by source writer mode");
+            verifySecureVersionPins();
+            return;
+        }
         log.info("Starting enterprise data consistency and migration check...");
+        // Legacy shared-tenant data and membership repair is a demo-only behavior.
+        // OAuth startup does not move or reauthorize legacy records.
+        if (!authProperties.isDemoSignInAvailable()) {
+            verifySecureVersionPins();
+            resolveOrCreateDefaultAdminOrganization(); // empty operator shell only
+            return;
+        }
         executeMigrationStep("migrateLegacyDefaultOrgToPlatformAdminOrg", this::migrateLegacyDefaultOrgToPlatformAdminOrg);
         String defaultOrgId = resolveOrCreateDefaultAdminOrganization();
 
         executeMigrationStep("ensureOrganizationSettingsInitialized", this::ensureOrganizationSettingsInitialized);
         executeMigrationStep("migrateOrphanWorkflowDefinitions", () -> migrateOrphanWorkflowDefinitions(defaultOrgId));
-        executeMigrationStep("migrateOrphanCredentials", () -> migrateOrphanCredentials(defaultOrgId));
-        executeMigrationStep("migrateOrphanExecutions", () -> migrateOrphanExecutions(defaultOrgId));
+        // Publication without a valid immutable snapshot is unsafe. Unlike best-effort legacy
+        // cleanup, this step must fail application startup if its invariant cannot be established.
+        migrateLegacyWorkflowVersioning();
+        // Execution ownership and worker identity are immutable here; historical rows require operator reconciliation.
         executeMigrationStep("migrateOrphanIntegrations", () -> migrateOrphanIntegrations(defaultOrgId));
         executeMigrationStep("migrateOrphanForms", () -> migrateOrphanForms(defaultOrgId));
         executeMigrationStep("migrateOrphanConnectors", () -> migrateOrphanConnectors(defaultOrgId));
@@ -144,26 +182,10 @@ public class DataMigrationStartupRunner {
             }
         }
 
-        // 3. Credentials
-        List<IntegrationCredential> credentials = credentialRepository.findAll();
-        for (IntegrationCredential c : credentials) {
-            if ("default-org".equals(c.getOrganizationId())) {
-                c.setOrganizationId("platform-admin-org");
-                if (c.getCredentialScope() == null) {
-                    c.setCredentialScope(CredentialScope.ORG_SHARED);
-                }
-                credentialRepository.save(c);
-            }
-        }
+        // Credentials are never adopted by a fallback tenant. Orphaned authority
+        // requires explicit reconciliation/re-issuance, not a startup rewrite.
 
-        // 4. Executions
-        List<WorkflowExecution> executions = executionRepository.findAll();
-        for (WorkflowExecution e : executions) {
-            if ("default-org".equals(e.getOrganizationId())) {
-                e.setOrganizationId("platform-admin-org");
-                executionRepository.save(e);
-            }
-        }
+        // Execution roots are deliberately excluded from this bulk legacy relabel.
 
         // 5. Integrations
         List<IntegrationEntity> integrations = integrationRepository.findAll();
@@ -408,63 +430,199 @@ public class DataMigrationStartupRunner {
         }
     }
 
-    private void migrateOrphanCredentials(String defaultOrgId) {
-        Set<String> validOrgIds = getValidOrganizationIds();
-        List<IntegrationCredential> credentials = credentialRepository.findAll();
-        int migrated = 0;
-        for (IntegrationCredential cred : credentials) {
-            if (cred.getCredentialScope() == CredentialScope.PLATFORM) {
-                continue; // Platform credentials do not have a tenant organization
+    /** Secure-mode startup validates version authority without relocating or publishing legacy data. */
+    private void verifySecureVersionPins() {
+        SecureWorkflowPinVerifier verifier = securePinVerifier.getIfAvailable();
+        if (verifier == null) {
+            throw new IllegalStateException("Secure workflow pin verification unavailable; persistence is required.");
+        }
+        verifier.verify();
+    }
+
+    private void migrateLegacyWorkflowVersioning() {
+        List<WorkflowDefinition> definitions = workflowDefinitionRepository.findAll();
+        int publishedMigrated = 0;
+        int draftMigrated = 0;
+
+        for (WorkflowDefinition def : definitions) {
+            if (def.getId() != null && def.getId().startsWith("draft_")) {
+                continue;
             }
-            String orgId = cred.getOrganizationId();
-            boolean needsUpdate = false;
-            if (orgId == null || orgId.isBlank() || !validOrgIds.contains(orgId.trim())) {
-                cred.setOrganizationId(defaultOrgId);
-                needsUpdate = true;
+            if (WorkflowStatus.DRAFT.equals(def.getStatus())) {
+                continue;
             }
-            if (cred.getCredentialScope() == null) {
-                cred.setCredentialScope(CredentialScope.ORG_SHARED);
-                needsUpdate = true;
+
+            String orgId = def.getOrganizationId();
+            String defId = def.getId();
+            if (orgId == null || orgId.isBlank() || defId == null || defId.isBlank()) {
+                throw versionMigrationFailure(def, "Workflow identity is missing");
             }
-            if (needsUpdate) {
-                credentialRepository.save(cred);
-                migrated++;
-                log.info("Migrated integration credential '{}' ('{}') to organization '{}'",
-                        cred.getId(), cred.getName(), defaultOrgId);
+
+            if (WorkflowStatus.PUBLISHED.equals(def.getStatus())) {
+                requirePublishedSnapshot(def);
+                continue;
+            }
+            if (def.getPublishedVersion() != null) {
+                throw versionMigrationFailure(def, "Legacy workflow has an unexpected published-version pointer");
+            }
+
+            // A prior interrupted migration may have inserted v1 without updating the definition.
+            // Only resume our own identifiable v1; never overwrite a snapshot or invent prior history.
+            var existingHistory = workflowVersionRepository.findTopByOrganizationIdAndWorkflowDefinitionIdOrderByVersionDesc(
+                    orgId, defId);
+            if (existingHistory.isPresent() || hasActiveLegacyTrigger(def)) {
+                WorkflowVersion v1 = existingHistory.isPresent()
+                        ? requireResumableLegacySnapshot(def, existingHistory.get())
+                        : insertLegacySnapshot(def);
+
+                // Register using the immutable snapshot, not the mutable legacy definition.
+                // Commit the publication pointer last so a failed snapshot/registration write leaves
+                // status unset and the migration can resume on the next startup.
+                ensureLegacyTriggerRegistrationSynced(snapshotMapper.toReadOnlyDefinition(v1));
+                if (def.getDraftVersion() == null || def.getDraftVersion() < 1) {
+                    def.setDraftVersion(1);
+                }
+                def.setPublishedVersion(LEGACY_PUBLISHED_VERSION);
+                def.setStatus(WorkflowStatus.PUBLISHED);
+                def.setHasUnpublishedChanges(false);
+                workflowDefinitionRepository.save(def);
+                publishedMigrated++;
+            } else {
+                if (def.getDraftVersion() == null || def.getDraftVersion() < 1) {
+                    def.setDraftVersion(1);
+                }
+                def.setStatus(WorkflowStatus.DRAFT);
+                def.setHasUnpublishedChanges(true);
+                workflowDefinitionRepository.save(def);
+                draftMigrated++;
             }
         }
-        if (migrated > 0) {
-            log.info("Successfully migrated {} credential(s) to organization '{}'",
-                    migrated, defaultOrgId);
+
+        if (publishedMigrated > 0 || draftMigrated > 0) {
+            log.info("Migrated legacy workflow versioning: {} published, {} draft",
+                    publishedMigrated, draftMigrated);
         }
     }
 
-    private void migrateOrphanExecutions(String defaultOrgId) {
-        Set<String> validOrgIds = getValidOrganizationIds();
-        Map<String, String> workflowOrgMap = workflowDefinitionRepository.findAll().stream()
-                .filter(w -> w.getId() != null && w.getOrganizationId() != null)
-                .collect(Collectors.toMap(WorkflowDefinition::getId, WorkflowDefinition::getOrganizationId, (a, b) -> a));
+    private WorkflowVersion insertLegacySnapshot(WorkflowDefinition def) {
+        WorkflowVersion snapshot = snapshotMapper.toSnapshot(
+                def, LEGACY_PUBLISHED_VERSION, WorkflowVersionSnapshotType.PUBLISHED,
+                null, null, LEGACY_VERSION_MIGRATION_NOTE, null);
+        snapshot.setId(UUID.randomUUID().toString());
+        return workflowVersionRepository.insert(snapshot);
+    }
 
-        List<WorkflowExecution> executions = executionRepository.findAll();
-        int migrated = 0;
-        for (WorkflowExecution exec : executions) {
-            String orgId = exec.getOrganizationId();
-            if (orgId == null || orgId.isBlank() || !validOrgIds.contains(orgId.trim())) {
-                String targetOrg = defaultOrgId;
-                if (exec.getWorkflowDefinitionId() != null) {
-                    String wfOrg = workflowOrgMap.get(exec.getWorkflowDefinitionId());
-                    if (wfOrg != null && validOrgIds.contains(wfOrg)) {
-                        targetOrg = wfOrg;
+    private void requirePublishedSnapshot(WorkflowDefinition def) {
+        if (def.getPublishedVersion() == null || def.getPublishedVersion() < 1) {
+            throw versionMigrationFailure(def, "Published workflow lacks a valid version pointer");
+        }
+        var snapshot = workflowVersionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                def.getOrganizationId(), def.getId(), def.getPublishedVersion());
+        if (snapshot.isEmpty() || snapshot.get().getSnapshotType() != WorkflowVersionSnapshotType.PUBLISHED) {
+            // Even v1 of an already-published workflow cannot safely be rebuilt from its current
+            // draft: the missing snapshot may have been edited or deleted after publication.
+            throw versionMigrationFailure(def, "Published snapshot is absent or invalid; restore authoritative history");
+        }
+    }
+
+    private WorkflowVersion requireResumableLegacySnapshot(WorkflowDefinition def, WorkflowVersion existing) {
+        if (!Objects.equals(existing.getVersion(), LEGACY_PUBLISHED_VERSION)
+                || existing.getSnapshotType() != WorkflowVersionSnapshotType.PUBLISHED
+                || !LEGACY_VERSION_MIGRATION_NOTE.equals(existing.getChangeNote())
+                || existing.getPublishedBy() != null
+                || existing.getPublishedByEmail() != null
+                || existing.getRestoredFromVersion() != null) {
+            throw versionMigrationFailure(def, "Legacy workflow has unexpected version history; reconcile from backup");
+        }
+
+        // Normalize through the existing snapshot mapper, and compare every persisted content
+        // field (not timestamps or actor metadata). Changes since the partial write need operator
+        // reconciliation; even a migration-created snapshot must never be overwritten.
+        WorkflowVersion expected = snapshotMapper.toSnapshot(
+                def, LEGACY_PUBLISHED_VERSION, WorkflowVersionSnapshotType.PUBLISHED,
+                null, null, LEGACY_VERSION_MIGRATION_NOTE, null);
+        if (!sameSnapshotContent(existing, expected)) {
+            throw versionMigrationFailure(def, "Legacy definition changed since the migration snapshot; reconcile from backup");
+        }
+        return existing;
+    }
+
+    private boolean sameSnapshotContent(WorkflowVersion existing, WorkflowVersion expected) {
+        return Objects.equals(existing.getName(), expected.getName())
+                && Objects.equals(existing.getTasks(), expected.getTasks())
+                && Objects.equals(existing.getTrigger(), expected.getTrigger())
+                && Objects.equals(existing.getLayout(), expected.getLayout())
+                && Objects.equals(existing.getVariables(), expected.getVariables())
+                && Objects.equals(existing.getInputs(), expected.getInputs())
+                && Objects.equals(existing.getIntegrationId(), expected.getIntegrationId())
+                && Objects.equals(existing.getUseCaseTitle(), expected.getUseCaseTitle())
+                && Objects.equals(existing.getUseCaseDescription(), expected.getUseCaseDescription());
+    }
+
+    private IllegalStateException versionMigrationFailure(WorkflowDefinition def, String reason) {
+        return new IllegalStateException("Workflow version migration failed for workflow " + def.getId() + ": " + reason);
+    }
+
+    private boolean hasActiveLegacyTrigger(WorkflowDefinition def) {
+        TriggerConfig trigger = def.getTrigger();
+        if (trigger != null && trigger.getType() != null) {
+            switch (trigger.getType()) {
+                case SCHEDULE:
+                    if (trigger.getSchedule() != null && trigger.getSchedule().isActive()) {
+                        return true;
                     }
-                }
-                exec.setOrganizationId(targetOrg);
-                executionRepository.save(exec);
-                migrated++;
+                    break;
+                case POLL:
+                    if (trigger.getPoll() != null && trigger.getPoll().isActive()) {
+                        return true;
+                    }
+                    break;
+                case WEBHOOK:
+                    if (trigger.getWebhook() != null && trigger.getWebhook().isActive()) {
+                        return true;
+                    }
+                    break;
+                case MCP:
+                    if (trigger.getMcp() != null && trigger.getMcp().isActive()) {
+                        return true;
+                    }
+                    break;
+                case FORM:
+                    if (trigger.getForm() != null && trigger.getForm().isActive()) {
+                        return true;
+                    }
+                    break;
+                default:
+                    break;
             }
         }
-        if (migrated > 0) {
-            log.info("Successfully migrated {} workflow execution(s) to organization '{}'",
-                    migrated, defaultOrgId);
+        boolean activeReg = triggerRegistrationRepository.findByWorkflowDefinitionId(def.getId())
+                .filter(reg -> reg.getStatus() == TriggerRegistrationStatus.ACTIVE)
+                .isPresent();
+        if (activeReg) {
+            return true;
+        }
+        return formRegistrationRepository.findByWorkflowDefinitionIdAndEnvironment(def.getId(), FormEnvironment.PROD)
+                .filter(FormRegistrationEntity::isActive)
+                .isPresent();
+    }
+
+    private void ensureLegacyTriggerRegistrationSynced(WorkflowDefinition publishedDef) {
+        TriggerConfig trigger = publishedDef.getTrigger();
+        if (trigger == null || trigger.getType() == null) {
+            return;
+        }
+        if (trigger.getType() == TriggerType.FORM) {
+            if (formRegistrationRepository
+                    .findByWorkflowDefinitionIdAndEnvironment(publishedDef.getId(), FormEnvironment.PROD)
+                    .isEmpty()) {
+                formRegistrationService.syncProdFromWorkflowDefinition(publishedDef);
+            }
+            return;
+        }
+        if (trigger.getType() != TriggerType.MANUAL
+                && triggerRegistrationRepository.findByWorkflowDefinitionId(publishedDef.getId()).isEmpty()) {
+            triggerActivationService.sync(publishedDef);
         }
     }
 

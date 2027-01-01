@@ -12,4 +12,7 @@ import jakarta.validation.constraints.NotNull;
 public class UpdateMemberRoleRequest {
     @NotNull
     private OrganizationRole role;
+
+    /** Required observed role for compare-and-set in durable source-writer mode. */
+    private OrganizationRole expectedRole;
 }

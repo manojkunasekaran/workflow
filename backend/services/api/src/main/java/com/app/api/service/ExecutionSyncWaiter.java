@@ -32,7 +32,7 @@ public class ExecutionSyncWaiter {
     private final ObjectMapper objectMapper;
 
     public WaitSession beginWait(String executionId) {
-        WorkflowExecution initial = executionRepository.findById(executionId)
+        WorkflowExecution initial = executionRepository.findLegacyById(executionId)
                 .orElseThrow(() -> new ValidationException("Execution not found: " + executionId));
 
         if (initial.getStatus() != null && WAIT_STATUSES.contains(initial.getStatus())) {
@@ -77,7 +77,7 @@ public class ExecutionSyncWaiter {
             eventSubscriber.removeListener(session.listener());
         }
 
-        return executionRepository.findById(session.executionId())
+        return executionRepository.findLegacyById(session.executionId())
                 .orElseThrow(() -> new ValidationException("Execution not found: " + session.executionId()));
     }
 

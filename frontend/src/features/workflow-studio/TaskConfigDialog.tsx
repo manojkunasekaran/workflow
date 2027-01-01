@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Code2, Trash2, X } from 'lucide-react';
 import type { Edge } from '@xyflow/react';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
@@ -31,6 +31,8 @@ interface TaskConfigDialogProps {
     open: boolean;
     task: TaskNodeData | null;
     isNewTask?: boolean;
+    /** Set only for a keyboard-activated catalog insertion. */
+    focusStepNameOnOpen?: boolean;
     workflowTasks?: TaskValidationContext['workflowTasks'];
     taskOrder?: string[];
     /** Live React Flow canvas nodes — for graph-aware variable explorer */
@@ -49,6 +51,7 @@ export function TaskConfigDialog({
     open,
     task,
     isNewTask = false,
+    focusStepNameOnOpen = false,
     workflowTasks = [],
     taskOrder = [],
     nodes = [],
@@ -62,6 +65,23 @@ export function TaskConfigDialog({
 }: TaskConfigDialogProps) {
     const [draft, setDraft] = useState<TaskNodeData | null>(null);
     const [errors, setErrors] = useState<TaskParameterErrors>({});
+    const focusedNewTask = useRef<string | null>(null);
+    const requestedTaskId = task?.taskId;
+    const draftTaskId = draft?.taskId;
+
+    useLayoutEffect(() => {
+        if (!open || !focusStepNameOnOpen) focusedNewTask.current = null;
+    }, [open, focusStepNameOnOpen]);
+
+    // The portal and draft input can mount on different commits. Focus the
+    // actual input once when it arrives for the requested keyboard-created
+    // task, not on later draft edits or ordinary pointer-driven inspection.
+    const focusStepNameRef = useCallback((element: HTMLInputElement | null) => {
+        if (!element || !open || !focusStepNameOnOpen || !isNewTask || !requestedTaskId
+            || draftTaskId !== requestedTaskId || focusedNewTask.current === requestedTaskId) return;
+        focusedNewTask.current = requestedTaskId;
+        element.focus({ preventScroll: true });
+    }, [open, focusStepNameOnOpen, isNewTask, requestedTaskId, draftTaskId]);
 
     const plugin = useMemo(() => {
         if (!draft) return undefined;
@@ -243,6 +263,7 @@ export function TaskConfigDialog({
                                 )}
                                 <DialogTitle asChild>
                                     <input
+                                        ref={focusStepNameRef}
                                         value={stepName}
                                         onChange={(e) => handleDisplayNameChange(e.target.value)}
                                         placeholder={stepNamePlaceholder}

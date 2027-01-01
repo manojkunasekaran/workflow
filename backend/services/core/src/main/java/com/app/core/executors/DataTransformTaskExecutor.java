@@ -6,6 +6,7 @@ import com.app.common.model.task.WorkflowTask;
 import com.app.common.model.task.execution.DataTransformExecutionData;
 import com.app.common.model.task.execution.TaskExecutionResult;
 import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.model.task.parameters.TransformOperation;
 import com.app.common.util.DataTransformUtils;
 import com.app.core.model.ExecutionContext;
 import com.app.core.service.TaskExecutor;
@@ -40,6 +41,9 @@ public class DataTransformTaskExecutor implements TaskExecutor {
                     .status(TaskExecutionResult.Status.FAILED)
                     .errorMessage("Invalid parameters for Data Transform task")
                     .build();
+        }
+        if (params.getOperation() == TransformOperation.CALCULATE_HASH) {
+            return executeHash(params, context);
         }
         log.info("Executing Data Transform task: {} with operation {}", task.getTaskId(), params.getOperation());
 
@@ -85,9 +89,6 @@ public class DataTransformTaskExecutor implements TaskExecutor {
                     case STRING_REPLACE:
                         transformedResult = DataTransformUtils.replaceStringPattern(rawInput, params.getExpression());
                         break;
-                    case CALCULATE_HASH:
-                        transformedResult = DataTransformUtils.calculateStringHash(rawInput, params.getExpression());
-                        break;
                     default:
                         throw new UnsupportedOperationException(
                                 "Transform operation " + params.getOperation() + " is not yet implemented.");
@@ -117,6 +118,45 @@ public class DataTransformTaskExecutor implements TaskExecutor {
                             .build())
                     .build();
         }
+    }
+
+    /** Validate before variable resolution, even when its result would be null. */
+    private TaskExecutionResult executeHash(DataTransformTaskParameters params, ExecutionContext context) {
+        try {
+            DataTransformUtils.requireSupportedHashAlgorithm(params.getExpression());
+        } catch (IllegalArgumentException rejected) {
+            return hashFailure(DataTransformUtils.HASH_ALGORITHM_ERROR);
+        }
+        final Object input;
+        try {
+            input = variableResolver.resolveValue(params.getInputData(), context);
+        } catch (Exception unavailable) {
+            return hashFailure("CALCULATE_HASH input could not be resolved.");
+        }
+        if (!(input instanceof String)) {
+            return hashFailure("Input data for CALCULATE_HASH must be a String.");
+        }
+        try {
+            Object result = DataTransformUtils.calculateStringHash(input, "SHA-256");
+            return TaskExecutionResult.builder()
+                    .status(TaskExecutionResult.Status.COMPLETED)
+                    .output(Map.of("result", result))
+                    .executionData(DataTransformExecutionData.builder().operation("CALCULATE_HASH")
+                            .expression("SHA-256").result(result).build())
+                    .build();
+        } catch (Exception unavailable) {
+            return hashFailure("Failed to calculate SHA-256 hash.");
+        }
+    }
+
+    private static TaskExecutionResult hashFailure(String safeMessage) {
+        // Deliberately avoid logging exception causes, input or untrusted algorithm text.
+        log.warn("CALCULATE_HASH rejected");
+        return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED)
+                .errorMessage(safeMessage)
+                .executionData(DataTransformExecutionData.builder().operation("CALCULATE_HASH")
+                        .error(safeMessage).build())
+                .build();
     }
 
     private Object executeObjectMerge(Object rawInput, DataTransformTaskParameters params, ExecutionContext context) {

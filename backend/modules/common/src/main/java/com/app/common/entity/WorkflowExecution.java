@@ -1,12 +1,15 @@
 package com.app.common.entity;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.index.Indexed;
+import org.springframework.data.mongodb.core.index.CompoundIndex;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +26,8 @@ import com.app.common.model.variable.VariableValue;
 @Data
 @EqualsAndHashCode(callSuper = true)
 @Document(collection = CollectionNames.WORKFLOW_EXECUTIONS)
+@CompoundIndex(name = "execution_history_org_root_start_id",
+        def = "{ 'organizationId': 1, 'targetTaskId': 1, 'startTime': -1, '_id': -1 }", collation = "{ 'locale': 'simple' }")
 public class WorkflowExecution extends Auditable {
     @Id
     private String id;
@@ -32,14 +37,19 @@ public class WorkflowExecution extends Auditable {
 
     private String workflowId;
     private String workflowDefinitionId;
+    private Integer workflowVersion;
     private ExecutionType executionType;
+
+    /** Internal immutable worker-routing identity, assigned only at root creation. */
+    @JsonIgnore
+    private String executionProtocol;
     private WorkflowExecutionStatus status;
 
     /** How this execution was triggered. Null or MANUAL for legacy executions. */
     private TriggerType triggeredBy;
     private Instant startTime;
     private Instant endTime;
-    private List<TaskExecutionSummary> taskExecutionSummaries;
+    private List<TaskExecutionSummary> taskExecutionSummaries = new ArrayList<>();
 
     /**
      * The task the workflow is on right now (running or paused on).

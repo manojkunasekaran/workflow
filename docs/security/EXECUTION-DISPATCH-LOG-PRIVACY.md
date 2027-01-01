@@ -1,0 +1,3 @@
+# Execution dispatch diagnostics
+
+Operational dispatch, human continuation and trigger deactivation logs use closed messages without raw execution, task, workflow identifiers or caller-controlled strings. The actual dispatcher payload and retry/continuation semantics are unchanged; no message is dropped or rerouted. Scope is limited to the four identified CodeQL sinks. The log-capture regression verifies synthetic newline-containing identifiers still reach the intended mocked transport while never appearing in these logs. Canonical authenticated audit needs actor/tenant/resource correlation stored separately from operational logs; do not infer all execution logging is private from these tests.

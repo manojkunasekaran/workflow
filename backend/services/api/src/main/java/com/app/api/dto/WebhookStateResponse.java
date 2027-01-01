@@ -16,4 +16,7 @@ public class WebhookStateResponse {
     private String status;
     private Instant lastInboundAt;
     private int consecutiveFailures;
+    private Long verificationFailureCount;
+    private Instant lastVerificationFailureAt;
+    private String lastVerificationFailureReason;
 }

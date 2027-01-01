@@ -4,6 +4,7 @@ import java.time.Instant;
 
 public record WorkflowExecutionMessage(
         String executionId,
-        Instant timestamp
+        Instant timestamp,
+        String executionProtocol
 ) {
 }

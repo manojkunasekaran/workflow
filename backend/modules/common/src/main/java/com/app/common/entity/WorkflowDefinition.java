@@ -18,11 +18,14 @@ import lombok.Builder;
 import java.util.List;
 import java.util.Map;
 import com.app.common.constant.CollectionNames;
+import com.app.common.enums.WorkflowStatus;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
 @Builder
 @EqualsAndHashCode(callSuper = true)
+@JsonIgnoreProperties(ignoreUnknown = true)
 @Document(collection = CollectionNames.WORKFLOW_DEFINITIONS)
 public class WorkflowDefinition extends Auditable {
     @Id
@@ -62,6 +65,11 @@ public class WorkflowDefinition extends Auditable {
     private String integrationId;
     private String useCaseTitle;
     private String useCaseDescription;
+
+    private Integer draftVersion;
+    private Integer publishedVersion;
+    private WorkflowStatus status;
+    private boolean hasUnpublishedChanges;
 
     /**
      * Defines an expected input parameter for the workflow.

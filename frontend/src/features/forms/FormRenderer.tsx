@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import GridLayout from 'react-grid-layout';
+import DOMPurify from 'dompurify';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -174,11 +175,20 @@ export function FormRenderer({
         }
     }, []);
 
-    const fields = page.fields ?? [];
     const visibleFields = useMemo(
-        () => fields.filter((f) => isFieldVisible(f, answers)),
-        [fields, answers],
+        () => (page.fields ?? []).filter((f) => isFieldVisible(f, answers)),
+        [page.fields, answers],
     );
+    const descriptionHtml = useMemo(() => page.descriptionHtml ? DOMPurify.sanitize(page.descriptionHtml, {
+        ALLOWED_TAGS: ['p', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'b', 'em', 'i', 'u', 's', 'del',
+            'blockquote', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'pre', 'code', 'a', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td'],
+        ALLOWED_ATTR: ['href', 'title', 'colspan', 'rowspan', 'scope'],
+        ALLOW_DATA_ATTR: false,
+        ALLOW_ARIA_ATTR: false,
+        // Allow explicit Web and contact links, plus ordinary relative paths;
+        // no protocol-relative, executable, data or credential-bearing URLs.
+        ALLOWED_URI_REGEXP: /^(?:https?:\/\/[^/?#@\\\s]+(?:[/?#][^\\\s]*)?|mailto:[^\\\s]+|tel:[+\d(). -]+|(?:\/(?![/\\])|\.\.?\/|[?#])[^\\\s]*|[a-z\d_~%-][a-z\d_~%./?#=&+-]*)$/i,
+    }) : '', [page.descriptionHtml]);
     const layoutMode = page.layoutMode ?? 'STACK';
 
     const gridLayout = useMemo(() => {
@@ -203,6 +213,7 @@ export function FormRenderer({
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (disabled) return;
         setError(null);
         const validationError = validateFormPage(page, answers);
         if (validationError) {
@@ -264,8 +275,8 @@ export function FormRenderer({
     return (
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
             {page.title ? <h2 className="text-lg font-semibold">{page.title}</h2> : null}
-            {page.descriptionHtml ? (
-                <div className="prose prose-sm dark:prose-invert max-w-none" dangerouslySetInnerHTML={{ __html: page.descriptionHtml }} />
+            {descriptionHtml ? (
+                <div className="prose prose-sm dark:prose-invert max-w-none" dangerouslySetInnerHTML={{ __html: descriptionHtml }} />
             ) : null}
 
             {layoutMode === 'GRID' && visibleFields.length > 0 ? (
@@ -295,7 +306,7 @@ export function FormRenderer({
                 </div>
             )}
 
-            {error ? <p className="text-sm text-destructive">{error}</p> : null}
+            {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
 
             {!hideSubmitButton ? (
                 <Button type="submit" disabled={disabled || submitting}>

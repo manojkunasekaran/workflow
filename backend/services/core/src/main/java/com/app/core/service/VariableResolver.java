@@ -112,7 +112,9 @@ public class VariableResolver {
             return null;
         }
 
-        log.debug("Resolving expression: {}", expression);
+        // Expressions, paths, values and even serializer diagnostics may contain secrets.
+        // Keep all resolver diagnostics fixed, including at DEBUG level.
+        log.debug("Variable expression resolution started");
 
         // Parse the expression to determine source and path
         String[] parts = expression.split("\\.", 2);
@@ -122,7 +124,7 @@ public class VariableResolver {
         Object rootValue = getRootValue(source, path, context);
 
         if (rootValue == null) {
-            log.warn("Could not resolve source '{}' from expression '{}'", source, expression);
+            log.warn("Variable source unavailable");
             return null;
         }
 
@@ -184,7 +186,7 @@ public class VariableResolver {
                 yield taskOutput;
             }
             default -> {
-                log.warn("Unknown variable source: {}", source);
+                log.warn("Unsupported variable source");
                 yield null;
             }
         };
@@ -221,7 +223,7 @@ public class VariableResolver {
             }
         } else {
             // For non-Map objects, we could add reflection support here
-            log.debug("Cannot navigate into non-Map object for key: {}", key);
+            log.debug("Variable path cannot traverse a non-map value");
             return null;
         }
 
@@ -248,7 +250,7 @@ public class VariableResolver {
         try {
             return objectMapper.writeValueAsString(value);
         } catch (JsonProcessingException e) {
-            log.error("Failed to serialize value to JSON: {}", e.getMessage());
+            log.error("Variable JSON serialization failed; using existing string fallback");
             return value.toString();
         }
     }

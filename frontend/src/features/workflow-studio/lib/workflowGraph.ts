@@ -1,5 +1,11 @@
 import type { Connection, Edge, Node } from '@xyflow/react';
-import type { TaskType, WorkflowDefinition, WorkflowTask } from '@/types/api';
+import type {
+    TaskType,
+    TriggerConfig,
+    WorkflowDefinition,
+    WorkflowTask,
+    WorkflowVersionDetail,
+} from '@/types/api';
 import {
     ADD_TASK_NODE_ID,
     CHAIN_LAYOUT,
@@ -390,7 +396,7 @@ export function flowToDefinition(
         id: workflowId ?? existing?.id,
         name,
         tasks,
-        trigger: existing?.trigger,
+        trigger: sanitizeTriggerForExport(existing?.trigger),
         inputs: existing?.inputs,
         variables: existing?.variables,
         layout: layoutWithChains,
@@ -399,6 +405,67 @@ export function flowToDefinition(
         useCaseDescription: existing?.useCaseDescription,
         createdAt: existing?.createdAt,
         updatedAt: existing?.updatedAt,
+        ...(existing?.draftVersion !== undefined ? { draftVersion: existing.draftVersion } : {}),
+        ...(existing?.publishedVersion !== undefined
+            ? { publishedVersion: existing.publishedVersion }
+            : {}),
+        ...(existing?.status !== undefined ? { status: existing.status } : {}),
+        ...(existing?.hasUnpublishedChanges !== undefined
+            ? { hasUnpublishedChanges: existing.hasUnpublishedChanges }
+            : {}),
+    };
+}
+
+const MASKED_SECRET_PATTERN = /^[•*]+$/;
+
+function sanitizeTriggerForExport(trigger?: TriggerConfig): TriggerConfig | undefined {
+    if (!trigger) return undefined;
+    const inbound = trigger.webhook?.inbound;
+    if (!inbound || typeof inbound.secret !== 'string') {
+        return trigger;
+    }
+    const trimmed = inbound.secret.trim();
+    if (trimmed.length > 0 && !MASKED_SECRET_PATTERN.test(trimmed)) {
+        return trigger;
+    }
+    const restInbound = { ...inbound };
+    delete restInbound.secret;
+    return {
+        ...trigger,
+        webhook: {
+            ...trigger.webhook,
+            inbound: restInbound,
+        },
+    };
+}
+
+function cloneSnapshotValue<T>(value: T): T {
+    if (value === undefined || value === null) return value;
+    if (typeof structuredClone === 'function') {
+        return structuredClone(value);
+    }
+    return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export function versionDetailToDefinition(detail: WorkflowVersionDetail): WorkflowDefinition {
+    return {
+        id: detail.workflowDefinitionId,
+        name: detail.name,
+        tasks: (detail.tasks ?? []).map((task) => ({
+            ...task,
+            parameters: cloneSnapshotValue(task.parameters ?? {}),
+        })),
+        trigger: detail.trigger ? cloneSnapshotValue(detail.trigger) : undefined,
+        layout: detail.layout ? cloneSnapshotValue(detail.layout) : undefined,
+        variables: detail.variables ? cloneSnapshotValue(detail.variables) : undefined,
+        inputs: detail.inputs ? cloneSnapshotValue(detail.inputs) : undefined,
+        integrationId: detail.integrationId ?? undefined,
+        useCaseTitle: detail.useCaseTitle ?? undefined,
+        useCaseDescription: detail.useCaseDescription ?? undefined,
+        publishedVersion: detail.version,
+        status: detail.snapshotType === 'PUBLISHED' ? 'PUBLISHED' : 'DRAFT',
+        hasUnpublishedChanges: false,
+        updatedAt: detail.publishedAt,
     };
 }
 

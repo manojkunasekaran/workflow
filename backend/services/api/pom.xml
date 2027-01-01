@@ -52,6 +52,12 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <!-- Official Nimbus release; verify signed Google ID tokens without installing a new web security filter chain. -->
+        <dependency>
+            <groupId>com.nimbusds</groupId>
+            <artifactId>nimbus-jose-jwt</artifactId>
+            <version>10.11.1</version>
+        </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>
@@ -69,6 +75,18 @@
             <scope>test</scope>
         </dependency>
         
+        <!-- Policy-layer rate limiting: token bucket (Bucket4j) with a bounded Caffeine cache.
+             Caffeine's version is managed by the Spring Boot BOM. -->
+        <dependency>
+            <groupId>com.bucket4j</groupId>
+            <artifactId>bucket4j_jdk17-core</artifactId>
+            <version>8.23.0</version>
+        </dependency>
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+        </dependency>
+
         <!-- ShedLock for distributed scheduling -->
         <dependency>
             <groupId>net.javacrumbs.shedlock</groupId>
@@ -91,6 +109,7 @@
                 <artifactId>spring-boot-maven-plugin</artifactId>
                 <configuration>
                     <skip>false</skip>
+                    <classifier>exec</classifier>
                 </configuration>
                 <executions>
                     <execution>

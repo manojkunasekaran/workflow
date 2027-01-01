@@ -3,6 +3,7 @@ package com.app.api.service.organization;
 import com.app.api.dto.CreateOrganizationRequest;
 import com.app.api.dto.OrganizationResponse;
 import com.app.api.dto.UpdateOrganizationRequest;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.Organization;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
@@ -24,8 +25,10 @@ public class OrganizationService {
     private final OrganizationRepository organizationRepository;
     private final OrganizationMembershipRepository membershipRepository;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public OrganizationResponse createOrganization(CreateOrganizationRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         if (request.getName() == null || request.getName().isBlank()) {
             throw new ValidationException("Organization name is required.");
         }
@@ -33,6 +36,7 @@ public class OrganizationService {
         org.setId(UUID.randomUUID().toString());
         org.setName(request.getName().trim());
         org.setSettings(new HashMap<>());
+        org.setSettingsRevision(0L);
         org.setCreatedAt(Instant.now());
         org.setUpdatedAt(Instant.now());
         Organization saved = organizationRepository.save(org);
@@ -52,21 +56,23 @@ public class OrganizationService {
     }
 
     public OrganizationResponse updateOrganization(String id, UpdateOrganizationRequest request) {
-        Organization org = organizationRepository.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException("Organization", id));
-
-        if (request.getName() != null && !request.getName().isBlank()) {
-            org.setName(request.getName().trim());
-        }
+        sourceWriteGuard.requireLegacyWrites();
         if (request.getSettings() != null) {
-            org.setSettings(request.getSettings());
+            throw new ValidationException("Use the dedicated organization settings APIs.");
         }
-        org.setUpdatedAt(Instant.now());
-        Organization saved = organizationRepository.save(org);
-        return toResponse(saved);
+        if (request.getName() == null || request.getName().isBlank()) {
+            throw new ValidationException("Organization name is required.");
+        }
+        // Target only the display name so a stale admin read cannot restore
+        // old security policy or credentials in the settings map.
+        organizationRepository.updateDisplayName(id, request.getName().trim(), Instant.now());
+        Organization current = organizationRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Organization", id));
+        return toResponse(current);
     }
 
     public void deleteOrganization(String id) {
+        sourceWriteGuard.requireLegacyWrites();
         Organization org = organizationRepository.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Organization", id));
 
@@ -91,7 +97,6 @@ public class OrganizationService {
         return OrganizationResponse.builder()
                 .id(org.getId())
                 .name(org.getName())
-                .settings(org.getSettings())
                 .memberCount(memberCount)
                 .workflowCount(workflowCount)
                 .createdAt(org.getCreatedAt())

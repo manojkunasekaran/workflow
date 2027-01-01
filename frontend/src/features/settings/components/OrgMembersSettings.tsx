@@ -1,4 +1,4 @@
-import { useEffect, useState, forwardRef, useImperativeHandle, useCallback, type FormEvent } from 'react';
+import { useEffect, useState, forwardRef, useImperativeHandle, useCallback, useRef, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -59,6 +59,7 @@ export const OrgMembersSettings = forwardRef<OrgMembersSettingsHandle>(
   const [isAdding, setIsAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [actionPendingId, setActionPendingId] = useState<string | null>(null);
+  const pendingAction = useRef(false);
 
   const getActiveOrgRole = () => {
     if (!me?.activeOrganizationId) return null;
@@ -118,38 +119,45 @@ export const OrgMembersSettings = forwardRef<OrgMembersSettingsHandle>(
   };
 
   const handleUpdateRole = async (member: OrgMemberResponse, nextRole: OrganizationRole) => {
+    if (pendingAction.current) return;
+    pendingAction.current = true;
     setError(null);
     setSuccessMessage(null);
     setActionPendingId(member.membershipId);
     try {
-      const updated = await orgMembersApi.updateMemberRole(member.membershipId, { role: nextRole });
-      setMembers((prev) =>
-        prev.map((m) => (m.membershipId === member.membershipId ? updated : m))
-      );
-      setSuccessMessage(`Role updated to ${nextRole === 'ORGANIZATION_ADMIN' ? 'Org admin' : 'Member'}.`);
+      await orgMembersApi.updateMemberRole(member.membershipId, { role: nextRole, expectedRole: member.role });
+      // A committed receipt refers to the operation, not the current membership row.
+      await fetchMembers();
+      setSuccessMessage('Role change accepted. Review the latest member list.');
     } catch {
-      setError('Unable to update member role. Please try again.');
+      await fetchMembers();
+      setError('Role change could not be confirmed. Review membership before trying again.');
     } finally {
+      pendingAction.current = false;
       setActionPendingId(null);
     }
   };
 
   const handleRemoveMember = async (member: OrgMemberResponse) => {
+    if (pendingAction.current) return;
     const memberLabel = member.displayName || member.email || member.userId;
     if (!window.confirm(`Are you sure you want to remove "${memberLabel}" from the organization?`)) {
       return;
     }
 
+    pendingAction.current = true;
     setError(null);
     setSuccessMessage(null);
     setActionPendingId(member.membershipId);
     try {
-      await orgMembersApi.removeMember(member.membershipId);
-      setMembers((prev) => prev.filter((m) => m.membershipId !== member.membershipId));
-      setSuccessMessage(`Member "${memberLabel}" removed.`);
+      await orgMembersApi.removeMember(member.membershipId, member.role);
+      await fetchMembers();
+      setSuccessMessage('Membership removal accepted. Review the latest member list.');
     } catch {
-      setError('Unable to remove member. Please try again.');
+      await fetchMembers();
+      setError('Membership removal could not be confirmed. Review membership before trying again.');
     } finally {
+      pendingAction.current = false;
       setActionPendingId(null);
     }
   };
@@ -311,7 +319,7 @@ export const OrgMembersSettings = forwardRef<OrgMembersSettingsHandle>(
                               size="icon"
                               className="h-8 w-8 p-0"
                               data-testid={`member-actions-btn-${member.membershipId}`}
-                              disabled={isPending}
+                              disabled={actionPendingId !== null}
                             >
                               {isPending ? (
                                 <Loader2 className="h-4 w-4 animate-spin" />

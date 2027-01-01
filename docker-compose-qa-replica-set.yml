@@ -1,0 +1,52 @@
+# Standalone local/QA fixture only. Never merge this file into production Compose.
+# Deliberately no published ports, external networks or production credentials.
+name: wap-qa-replica-set
+services:
+  qa-mongo-rs:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    command: ["mongod", "--replSet", "wap-qa-rs", "--bind_ip_all"]
+    volumes:
+      - qa-rs-data:/data/db
+    networks: [qa-rs]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "mongodb://127.0.0.1:27017/admin?directConnection=true&serverSelectionTimeoutMS=1000&socketTimeoutMS=3000", "--eval", "quit(db.hello().isWritablePrimary && db.hello().setName === 'wap-qa-rs' ? 0 : 1)"]
+      interval: 2s
+      timeout: 5s
+      retries: 40
+    restart: "no"
+
+  qa-mongo-init:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    user: "999:999"
+    environment:
+      HOME: /tmp
+    depends_on:
+      qa-mongo-rs:
+        condition: service_started
+    networks: [qa-rs]
+    volumes:
+      - ./test-fixtures/mongo-replica-set:/fixtures:ro
+    entrypoint: ["timeout", "--kill-after=10s", "150s", "sh", "/fixtures/init.sh"]
+    restart: "no"
+
+  qa-mongo-transaction-smoke:
+    image: mongo:8.0.40-noble@sha256:6fe1fa3359df93c70add59458a3b799dfb9bed3354909ce77d8026227986248e
+    user: "999:999"
+    environment:
+      HOME: /tmp
+    depends_on:
+      qa-mongo-rs:
+        condition: service_healthy
+      qa-mongo-init:
+        condition: service_completed_successfully
+    networks: [qa-rs]
+    volumes:
+      - ./test-fixtures/mongo-replica-set:/fixtures:ro
+    entrypoint: ["timeout", "--kill-after=10s", "90s", "mongosh", "--quiet", "mongodb://qa-mongo-rs:27017/admin?replicaSet=wap-qa-rs&w=majority&journal=true&readConcernLevel=majority&serverSelectionTimeoutMS=5000&connectTimeoutMS=5000&socketTimeoutMS=10000", "--file", "/fixtures/transaction-smoke.js"]
+    restart: "no"
+
+networks:
+  qa-rs:
+    internal: true
+volumes:
+  qa-rs-data:

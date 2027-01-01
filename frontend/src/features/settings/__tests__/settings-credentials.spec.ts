@@ -36,7 +36,7 @@ test.describe('Settings - Credentials Management', () => {
         await page.route('**/rest/credentials/cred-1', async (route) => {
             if (route.request().method() === 'DELETE') {
                 await route.fulfill({ status: 204 });
-            } else if (route.request().method() === 'POST') {
+            } else if (route.request().method() === 'PUT') {
                 await route.fulfill({
                     status: 200,
                     json: {

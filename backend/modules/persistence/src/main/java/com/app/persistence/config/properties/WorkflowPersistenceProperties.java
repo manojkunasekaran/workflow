@@ -3,6 +3,7 @@ package com.app.persistence.config.properties;
 import lombok.Data;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
+import java.time.Duration;
 
 @Data
 @Configuration
@@ -16,6 +17,15 @@ public class WorkflowPersistenceProperties {
     private boolean enabled = true;
 
     private final Connector connector = new Connector();
+    private final Indexes indexes = new Indexes();
+    private final SecurePinScan securePinScan = new SecurePinScan();
+
+    @Data
+    public static class SecurePinScan {
+        private long maxDocuments = 100_000;
+        private Duration maxDuration = Duration.ofMinutes(5);
+        private Duration queryTimeout = Duration.ofSeconds(5);
+    }
 
     @Data
     public static class Connector {
@@ -33,5 +43,14 @@ public class WorkflowPersistenceProperties {
          * Interval in milliseconds between seed retries when the database is unavailable.
          */
         private long seedRetryIntervalMs = 5000;
+    }
+
+    @Data
+    public static class Indexes {
+        /**
+         * Create MongoDB indexes on application startup. When disabled, the required unique
+         * workflow-version index must already exist and is still verified before migration.
+         */
+        private boolean ensureOnStartup = true;
     }
 }

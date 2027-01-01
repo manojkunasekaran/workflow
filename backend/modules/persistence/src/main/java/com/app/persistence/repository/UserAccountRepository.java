@@ -10,5 +10,6 @@ import java.util.Optional;
 
 @Repository
 public interface UserAccountRepository extends MongoRepository<UserAccount, ObjectId> {
+    @org.springframework.data.mongodb.repository.Query(value = "{'signInMethod': ?0, 'providerUserId': ?1}", collation = "simple")
     Optional<UserAccount> findBySignInMethodAndProviderUserId(SignInMethod signInMethod, String providerUserId);
 }

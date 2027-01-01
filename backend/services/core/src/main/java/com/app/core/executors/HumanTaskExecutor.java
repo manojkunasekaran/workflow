@@ -4,7 +4,6 @@ import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.entity.WorkflowTaskExecution;
-import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.task.HumanTaskAction;
 import com.app.common.model.task.HumanTaskOutcome;
@@ -14,14 +13,15 @@ import com.app.common.model.task.execution.HumanTaskExecutionData;
 import com.app.common.model.task.execution.TaskExecutionResult;
 import com.app.common.model.task.parameters.HumanTaskParameters;
 import com.app.core.model.ExecutionContext;
+import com.app.core.service.PinnedWorkflowDefinitionResolver;
 import com.app.core.service.TaskExecutor;
-import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 
@@ -34,12 +34,12 @@ import java.util.Optional;
 @Component
 public class HumanTaskExecutor implements TaskExecutor {
 
-    private final WorkflowDefinitionRepository definitionRepository;
+    private final PinnedWorkflowDefinitionResolver definitionResolver;
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
 
-    public HumanTaskExecutor(WorkflowDefinitionRepository definitionRepository,
+    public HumanTaskExecutor(PinnedWorkflowDefinitionResolver definitionResolver,
             WorkflowTaskExecutionRepository taskExecutionRepository) {
-        this.definitionRepository = definitionRepository;
+        this.definitionResolver = definitionResolver;
         this.taskExecutionRepository = taskExecutionRepository;
     }
 
@@ -59,7 +59,7 @@ public class HumanTaskExecutor implements TaskExecutor {
                 execution.getId(), task.getTaskId());
 
         if (responded.isPresent()) {
-            return buildResultFromResponse(responded.get(), task, execution);
+            return buildResultFromResponse(responded.get(), task, execution, context);
         }
 
         return pauseForHumanInput(task);
@@ -83,14 +83,26 @@ public class HumanTaskExecutor implements TaskExecutor {
                     .build();
         }
 
-        log.info("Human task '{}' requires input. Assignee: {}, Actions: {}",
-                params.getTitle(),
-                params.getAssignee(),
-                params.getActions().stream().map(HumanTaskAction::getId).toList());
+        if (params.getFormSchema() != null && !params.getFormSchema().isEmpty()) {
+            return rejectedPolicy("Human approval extra fields require a governed form task");
+        }
+        String assignee = params.getAssignee();
+        if (assignee != null && assignee.isBlank()) assignee = null;
+        if (assignee != null && !assignee.matches("[0-9a-f]{24}")) {
+            return rejectedPolicy("Human approval assignee must be an internal account ID");
+        }
+        var ids = new HashSet<String>();
+        if (params.getActions().size() > 50 || params.getActions().stream().anyMatch(action -> action == null
+                || action.getId() == null || !action.getId().matches("[A-Za-z0-9_-]{1,128}")
+                || action.getOutcome() == null || !ids.add(action.getId()))) {
+            return rejectedPolicy("Human approval action configuration is invalid");
+        }
+        log.info("Human approval waiting for response");
 
         HumanTaskExecutionData executionData = HumanTaskExecutionData.builder()
                 .title(params.getTitle())
-                .assignee(params.getAssignee())
+                .assignee(assignee)
+                .responsePolicyVersion(1)
                 .availableActions(params.getActions())
                 .currentOutcome(null)
                 .build();
@@ -102,13 +114,17 @@ public class HumanTaskExecutor implements TaskExecutor {
                 .build();
     }
 
+    private static TaskExecutionResult rejectedPolicy(String fixedMessage) {
+        return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED).errorMessage(fixedMessage).build();
+    }
+
     /**
      * Re-entry after the API recorded a terminal human response.
      * Resolves the next task (core routing) and returns a result the engine loop
      * can act on without any task-type logic in WorkflowEngine.
      */
     private TaskExecutionResult buildResultFromResponse(WorkflowTaskExecution taskExecution,
-            WorkflowTask task, WorkflowExecution execution) {
+            WorkflowTask task, WorkflowExecution execution, ExecutionContext context) {
 
         if (!(taskExecution.getExecutionData() instanceof HumanTaskExecutionData executionData)) {
             throw new ValidationException("Human task execution data is invalid");
@@ -119,9 +135,9 @@ public class HumanTaskExecutor implements TaskExecutor {
             throw new ValidationException("Human task has not been responded to yet");
         }
 
-        WorkflowDefinition definition = definitionRepository.findById(execution.getWorkflowDefinitionId())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "WorkflowDefinition", execution.getWorkflowDefinitionId()));
+        WorkflowDefinition definition = (context != null && context.getWorkflowDefinition() != null)
+                ? context.getWorkflowDefinition()
+                : definitionResolver.resolveForExecution(execution);
 
         HumanTaskAction action = executionData.getAvailableActions().stream()
                 .filter(a -> a.getId().equals(executionData.getActionTaken()))
@@ -130,8 +146,7 @@ public class HumanTaskExecutor implements TaskExecutor {
 
         String resolvedNextTaskId = resolveNextTaskId(action, definition, task.getTaskId());
 
-        log.info("Human task '{}' re-entry: outcome={}, nextTask={}",
-                task.getTaskId(), outcome, resolvedNextTaskId);
+        log.info("Human approval response routing evaluated");
 
         if (outcome == HumanTaskOutcome.REJECTED && resolvedNextTaskId == null) {
             return TaskExecutionResult.builder()
@@ -167,10 +182,12 @@ public class HumanTaskExecutor implements TaskExecutor {
             return action.getNextTaskId();
         }
 
-        WorkflowTask task = definition.getTasks().stream()
-                .filter(t -> t.getTaskId().equals(currentTaskId))
-                .findFirst()
-                .orElse(null);
+        WorkflowTask task = definition.getTasks() != null
+                ? definition.getTasks().stream()
+                        .filter(t -> t.getTaskId().equals(currentTaskId))
+                        .findFirst()
+                        .orElse(null)
+                : null;
 
         if (task != null && task.getParameters() instanceof HumanTaskParameters params) {
             if (action.getOutcome() == HumanTaskOutcome.APPROVED && params.getApprovedNextTaskId() != null) {

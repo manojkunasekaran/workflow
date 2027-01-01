@@ -18,7 +18,6 @@ import com.app.persistence.repository.OrganizationMembershipRepository;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
-import org.bson.types.ObjectId;
 import org.springframework.core.env.Environment;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -54,18 +53,26 @@ public class AuthController {
     }
 
     @PostMapping("/demo/sign-in")
-    public AuthMeResponse demoSignIn(@RequestBody(required = false) DemoSignInRequest body, HttpServletResponse response) {
+    public AuthMeResponse demoSignIn(
+            @RequestBody(required = false) DemoSignInRequest body,
+            HttpServletRequest request,
+            HttpServletResponse response) {
+        // Demo is a deliberate unauthenticated presentation mode, never an OAuth fallback.
+        // Keep the service-side mode checks as defense in depth before account writes.
+        if (!authProperties.isDemoSignInAvailable()) {
+            throw new ValidationException("Demo sign-in is not enabled.");
+        }
         String role = (body != null && body.getRole() != null) ? body.getRole() : "admin";
         UserAccount user = resolveDemoUser(role);
         String activeOrgId = resolveInitialOrganizationId(user);
-        AuthSession session = authSessionService.createSession(user, activeOrgId);
-        authSessionService.writeSessionCookie(response, session.getId());
+        AuthSession session = authSessionService.startSession(request, response, user, activeOrgId);
         return userAuthService.buildMeResponse(user, session);
     }
 
     /** OAuth sign-in — only when {@link AuthMode#OAUTH} is enabled and configured. */
     @GetMapping("/sign-in")
     public RedirectView oauthSignIn(HttpServletResponse response) {
+        protectSignInResponse(response);
         requireOauthMode();
         String url = oauthSignInService.buildAuthorizationRedirect(response);
         return new RedirectView(url);
@@ -78,28 +85,26 @@ public class AuthController {
             @RequestParam(required = false) String state,
             HttpServletRequest request,
             HttpServletResponse response) {
+        protectSignInResponse(response);
         requireOauthMode();
         if (code == null || code.isBlank()) {
+            oauthSignInService.clearSignInCookies(response);
             return errorRedirect("Sign-in was cancelled.");
         }
-        OAuthSignInService.OAuthUserProfile profile =
+        OAuthSignInService.VerifiedOAuthIdentity identity =
                 oauthSignInService.exchangeCodeAndFetchProfile(code, state, request, response);
-        UserAccount user = userAuthService.upsertOAuthUser(
-                profile.getSub(),
-                profile.getEmail(),
-                profile.getName(),
-                profile.getPictureUrl());
+        UserAccount user = userAuthService.upsertOAuthUser(identity);
 
-        return completeSignIn(response, user);
+        return completeSignIn(request, response, user);
     }
 
     @GetMapping("/me")
     public AuthMeResponse me(HttpServletRequest request) {
-        ObjectId sessionId = authSessionService
-                .readSessionIdFromCookie(request)
+        String token = authSessionService
+                .readSessionTokenFromCookie(request)
                 .orElseThrow(() -> new com.app.common.exception.UnauthorizedException("Not signed in."));
-        AuthSession session = authSessionService.requireValidSession(sessionId);
-        UserAccount user = userAuthService.requireUser(session.getUserId());
+        AuthSession session = authSessionService.requireValidSession(token);
+        UserAccount user = userAuthService.requireUser(session);
         AuthContext.set(user.getId(), session.getId(), user.isPlatformAdmin());
         try {
             return userAuthService.buildMeResponse(user, session);
@@ -110,8 +115,7 @@ public class AuthController {
 
     @PostMapping("/logout")
     public void logout(HttpServletRequest request, HttpServletResponse response) {
-        authSessionService.readSessionIdFromCookie(request).ifPresent(authSessionService::revokeSession);
-        authSessionService.clearSessionCookie(response);
+        authSessionService.logout(request, response);
     }
 
     @PostMapping("/session/organization")
@@ -122,14 +126,17 @@ public class AuthController {
         if (body.getOrganizationId() == null || body.getOrganizationId().isBlank()) {
             throw new ValidationException("organizationId is required.");
         }
-        ObjectId sessionId = authSessionService
-                .readSessionIdFromCookie(request)
+        String token = authSessionService
+                .readSessionTokenFromCookie(request)
                 .orElseThrow(() -> new com.app.common.exception.UnauthorizedException("Not signed in."));
-        AuthSession session = authSessionService.requireValidSession(sessionId);
-        UserAccount user = userAuthService.requireUser(session.getUserId());
+        AuthSession session = authSessionService.requireValidSession(token);
+        UserAccount user = userAuthService.requireUser(session);
         session = authSessionService.switchActiveOrganization(
                 session, user, body.getOrganizationId().trim(), user.isPlatformAdmin());
-        authSessionService.writeSessionCookie(response, session.getId());
+        // Switching a tenant does not renew the cookie or extend the server-side expiry.
+        // A concurrent grant rotation after the initial read must not be returned
+        // as a successful switch response merely because the old session row survived.
+        user = userAuthService.requireUser(session);
         return userAuthService.buildMeResponse(user, session);
     }
 
@@ -150,20 +157,29 @@ public class AuthController {
         throw new ValidationException("role must be admin, org-admin, or user.");
     }
 
+    private static void protectSignInResponse(HttpServletResponse response) {
+        // Authorization code and random browser proof parameters must not be
+        // propagated by a subsequent same-origin redirect or cached response.
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Referrer-Policy", "no-referrer");
+    }
+
     private void requireOauthMode() {
         if (!authProperties.isOauthSignInAvailable()) {
             throw new ValidationException("OAuth sign-in is not enabled.");
         }
     }
 
-    private RedirectView completeSignIn(HttpServletResponse response, UserAccount user) {
+    private RedirectView completeSignIn(HttpServletRequest request, HttpServletResponse response, UserAccount user) {
         String activeOrgId = resolveInitialOrganizationId(user);
-        AuthSession session = authSessionService.createSession(user, activeOrgId);
-        authSessionService.writeSessionCookie(response, session.getId());
+        authSessionService.startSession(request, response, user, activeOrgId);
         return new RedirectView(getFrontendBaseUrl() + "/");
     }
 
     private String resolveInitialOrganizationId(UserAccount user) {
+        if (user.getSignInMethod() == com.app.common.auth.SignInMethod.OAUTH) {
+            return userAuthService.initialOAuthOrganizationId(user);
+        }
         if (user.isPlatformAdmin()) {
             return "platform-admin-org";
         }

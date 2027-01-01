@@ -21,8 +21,8 @@ public class DataTransformTaskParameters implements TaskParameters {
     private Object inputData;
 
     /**
-     * The query expression for the extraction operation.
-     * e.g., "$.users[?(@.active==true)].email"
+     * Operation-specific expression, such as a JSONPath extraction query.
+     * CALCULATE_HASH permits only SHA-256 (missing/blank uses SHA-256).
      */
     private String expression;
 }

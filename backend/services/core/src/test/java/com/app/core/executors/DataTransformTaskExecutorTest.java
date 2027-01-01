@@ -20,6 +20,8 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 
@@ -59,6 +61,58 @@ class DataTransformTaskExecutorTest {
 
         assertEquals(TaskExecutionResult.Status.COMPLETED, result.getStatus());
         assertEquals("Alice", result.getOutput().get("result"));
+    }
+
+    @Test
+    void execute_hashRejectsLegacyAndUnknownBeforeAnyInputResolution() {
+        var params=(DataTransformTaskParameters)task.getParameters();
+        params.setOperation(TransformOperation.CALCULATE_HASH);
+        for(String algorithm:java.util.List.of("MD5"," SHA-1 ","secret-untrusted-algorithm")) {
+            params.setExpression(algorithm);
+            var result=executor.execute(task,new WorkflowExecution(),context);
+            assertEquals(TaskExecutionResult.Status.FAILED,result.getStatus());
+            assertEquals(com.app.common.util.DataTransformUtils.HASH_ALGORITHM_ERROR,result.getErrorMessage());
+            assertFalse(result.getErrorMessage().contains(algorithm));
+            assertFalse(result.getExecutionData().toString().contains(algorithm));
+        }
+        verifyNoInteractions(variableResolver);
+    }
+
+    @Test
+    void execute_hashNullInputFailsRatherThanSuccessfulSkip() {
+        var params=(DataTransformTaskParameters)task.getParameters();
+        params.setOperation(TransformOperation.CALCULATE_HASH);
+        params.setExpression(null);
+        when(variableResolver.resolveValue(eq("{{$input.body}}"),eq(context))).thenReturn(null);
+        var result=executor.execute(task,new WorkflowExecution(),context);
+        assertEquals(TaskExecutionResult.Status.FAILED,result.getStatus());
+        assertEquals("Input data for CALCULATE_HASH must be a String.",result.getErrorMessage());
+    }
+
+    @Test
+    void execute_hashUsesSha256AndCanonicalAlgorithmMetadata() {
+        var params=(DataTransformTaskParameters)task.getParameters();
+        params.setOperation(TransformOperation.CALCULATE_HASH);
+        params.setExpression(" sha-256 ");
+        when(variableResolver.resolveValue(eq("{{$input.body}}"),eq(context))).thenReturn("abc");
+        var result=executor.execute(task,new WorkflowExecution(),context);
+        assertEquals(TaskExecutionResult.Status.COMPLETED,result.getStatus());
+        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",result.getOutput().get("result"));
+        var metadata=(com.app.common.model.task.execution.DataTransformExecutionData)result.getExecutionData();
+        assertEquals("SHA-256",metadata.getExpression());
+    }
+
+    @Test
+    void execute_hashResolutionFailureDoesNotExposeExceptions() {
+        var params=(DataTransformTaskParameters)task.getParameters();
+        params.setOperation(TransformOperation.CALCULATE_HASH);
+        params.setExpression("SHA-256");
+        when(variableResolver.resolveValue(eq("{{$input.body}}"),eq(context)))
+                .thenThrow(new IllegalStateException("secret-input"));
+        var result=executor.execute(task,new WorkflowExecution(),context);
+        assertEquals(TaskExecutionResult.Status.FAILED,result.getStatus());
+        assertEquals("CALCULATE_HASH input could not be resolved.",result.getErrorMessage());
+        assertFalse(result.getExecutionData().toString().contains("secret-input"));
     }
 
     @Test

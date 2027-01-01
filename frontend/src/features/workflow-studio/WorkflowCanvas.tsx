@@ -60,8 +60,10 @@ import { STUDIO_NODE_ORIGIN } from '@/features/workflow-studio/constants/taskNod
 import { cn } from '@/lib/utils';
 
 const CANVAS_TOOL_BUTTON_CLASS = cn(
-    'flex h-8 w-8 items-center justify-center rounded-md border border-border bg-card/95 text-muted-foreground shadow-lg backdrop-blur',
-    'transition-colors hover:bg-muted/60 hover:text-foreground',
+    'flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-card text-foreground shadow-sm',
+    '[@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11',
+    'transition-colors enabled:hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background',
+    'disabled:opacity-50 disabled:cursor-not-allowed',
 );
 
 /** Same fit-view glyph as React Flow's built-in Controls. */
@@ -393,7 +395,13 @@ function WorkflowCanvasInner({
                 proOptions={{ hideAttribution: true }}
                 className={cn(readOnly && 'opacity-95')}
             >
-                <Panel position="bottom-left" className="m-6 flex items-center gap-2">
+                <Panel
+                    position="bottom-left"
+                    role="group"
+                    aria-label="Canvas controls"
+                    className="flex flex-wrap items-center gap-2"
+                    style={{ margin: 12, maxWidth: 'calc(100% - 24px)' }}
+                >
                     <Hint content="Zoom in">
                         <button
                             type="button"
@@ -444,7 +452,7 @@ function WorkflowCanvasInner({
                                     onClick={() => useWorkflowStore.temporal.getState().undo()}
                                     disabled={!canUndo}
                                     aria-label="Undo"
-                                    className={cn(CANVAS_TOOL_BUTTON_CLASS, !canUndo && 'opacity-50 cursor-not-allowed')}
+                                    className={CANVAS_TOOL_BUTTON_CLASS}
                                 >
                                     <Undo2 className="h-4 w-4" strokeWidth={2.25} />
                                 </button>
@@ -455,7 +463,7 @@ function WorkflowCanvasInner({
                                     onClick={() => useWorkflowStore.temporal.getState().redo()}
                                     disabled={!canRedo}
                                     aria-label="Redo"
-                                    className={cn(CANVAS_TOOL_BUTTON_CLASS, !canRedo && 'opacity-50 cursor-not-allowed')}
+                                    className={CANVAS_TOOL_BUTTON_CLASS}
                                 >
                                     <Redo2 className="h-4 w-4" strokeWidth={2.25} />
                                 </button>

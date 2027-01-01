@@ -1,0 +1,30 @@
+name: Feature or Connector Request
+description: Suggest a new connector, task type, or platform enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: Request Type
+      options:
+        - New App Connector
+        - New Trigger Preset
+        - AI Agent / MCP Enhancement
+        - Workflow Studio UX
+        - Engine / Task Type
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What would you like to see?
+      description: Describe the connector, feature, or use case you want to automate.
+    validations:
+      required: true
+  - type: textarea
+    id: docs-link
+    attributes:
+      label: API / Reference Docs (for connector requests)
+      description: Link to the service's REST API or webhook documentation, if applicable.

@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
@@ -17,7 +18,6 @@ import com.app.common.model.task.parameters.BranchTaskParameters;
 import com.app.common.model.task.parameters.JoinTaskParameters;
 
 import com.app.core.model.ExecutionContext;
-import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 
@@ -40,7 +40,7 @@ public class WorkflowEngine {
 
     private final List<TaskExecutor> taskExecutors;
 
-    private final WorkflowDefinitionRepository definitionRepository;
+    private final PinnedWorkflowDefinitionResolver definitionResolver;
     private final WorkflowExecutionRepository executionRepository;
     private final WorkflowTaskExecutionRepository taskExecutionRepository;
     private final ExecutionEventPublisher eventPublisher;
@@ -51,14 +51,14 @@ public class WorkflowEngine {
     public WorkflowEngine(List<TaskExecutor> taskExecutors,
             WorkflowExecutionRepository executionRepository,
             WorkflowTaskExecutionRepository taskExecutionRepository,
-            WorkflowDefinitionRepository definitionRepository,
+            PinnedWorkflowDefinitionResolver definitionResolver,
             ExecutionEventPublisher eventPublisher,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.core-pool-size:10}") int corePoolSize,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.max-pool-size:50}") int maxPoolSize,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.queue-capacity:200}") int queueCapacity,
             @org.springframework.beans.factory.annotation.Value("${workflow.engine.join-barrier-timeout-ms:300000}") long defaultJoinBarrierTimeoutMs) {
         this.taskExecutors = taskExecutors;
-        this.definitionRepository = definitionRepository;
+        this.definitionResolver = definitionResolver;
         this.executionRepository = executionRepository;
         this.taskExecutionRepository = taskExecutionRepository;
         this.eventPublisher = eventPublisher;
@@ -75,38 +75,55 @@ public class WorkflowEngine {
     }
 
     /**
-     * Process an execution message — claims non-terminal status → RUNNING and runs the workflow.
+     * Process an execution message — claims an eligible status → RUNNING atomically and runs the workflow.
      */
     public void processExecution(String executionId) {
-        log.info("Processing execution: executionId={}", executionId);
+        if (executionId == null || executionId.isBlank()) {
+            throw new LegacyExecutionUnavailable();
+        }
 
-        WorkflowExecution execution = executionRepository.findById(executionId)
-                .orElseThrow(() -> new IllegalStateException("Execution not found: " + executionId));
+        WorkflowExecution execution = executionRepository.findLegacyById(executionId)
+                .filter(root -> ExecutionProtocol.LEGACY_V1.equals(root.getExecutionProtocol())
+                        && root.getOrganizationId() != null && !root.getOrganizationId().isBlank())
+                .orElseThrow(LegacyExecutionUnavailable::new);
 
-        if (shouldSkipProcessing(execution)) {
+        String organizationId = execution.getOrganizationId();
+        WorkflowExecutionStatus observedStatus = execution.getStatus();
+        if (!isClaimable(observedStatus)) {
             log.warn("Skipping execution {} — status {}", executionId, execution.getStatus());
             return;
         }
 
+        WorkflowDefinition definition = definitionResolver.resolveForExecution(execution);
+
+        // Resolve before claiming so a missing pinned definition leaves the
+        // execution eligible for a later corrected attempt.
+        if (executionRepository.claimLegacyRunning(executionId, organizationId, observedStatus) != 1) {
+            log.info("Execution {} was already claimed or its status changed", executionId);
+            return;
+        }
+
+        // The repository updates only the persisted status/end time. Reflect
+        // those fields in this local snapshot for the RUNNING event.
         execution.setStatus(WorkflowExecutionStatus.RUNNING);
         execution.setEndTime(null);
-        executionRepository.save(execution);
-
-        String definitionId = execution.getWorkflowDefinitionId();
-        WorkflowDefinition definition = definitionRepository.findById(definitionId)
-                .orElseThrow(() -> new com.app.common.exception.ResourceNotFoundException(
-                        "WorkflowDefinition", definitionId));
 
         publishEvent(execution);
 
-        CompletableFuture.runAsync(() -> executeWorkflow(definition, executionId), executor);
+        CompletableFuture.runAsync(() -> executeWorkflow(definition, executionId, organizationId), executor);
     }
 
-    private boolean shouldSkipProcessing(WorkflowExecution execution) {
-        WorkflowExecutionStatus status = execution.getStatus();
-        return WorkflowExecutionStatus.COMPLETED.equals(status)
-                || WorkflowExecutionStatus.FAILED.equals(status)
-                || WorkflowExecutionStatus.RUNNING.equals(status);
+    /** Unknown and nonlegacy roots intentionally share the same failure. */
+    public static final class LegacyExecutionUnavailable extends RuntimeException {
+        public LegacyExecutionUnavailable() {
+            super("Legacy execution unavailable");
+        }
+    }
+
+    private boolean isClaimable(WorkflowExecutionStatus status) {
+        return WorkflowExecutionStatus.PENDING.equals(status)
+                || WorkflowExecutionStatus.QUEUED.equals(status)
+                || WorkflowExecutionStatus.PAUSED.equals(status);
     }
 
     private void publishEvent(WorkflowExecution execution) {
@@ -123,13 +140,13 @@ public class WorkflowEngine {
      * Core execution loop — runs tasks sequentially, handles branching and pausing.
      * When a task returns PAUSED, persists state and exits naturally.
      */
-    private void executeWorkflow(WorkflowDefinition definition, @NonNull final String executionId) {
-        WorkflowExecution execution = executionRepository.findById(executionId)
-                .orElseThrow(() -> new IllegalStateException("Execution not found: " + executionId));
-
-        if (WorkflowExecutionStatus.COMPLETED.equals(execution.getStatus())
-                || WorkflowExecutionStatus.FAILED.equals(execution.getStatus())) {
-            log.warn("Skipping workflow loop for execution {} — status {}", executionId, execution.getStatus());
+    private void executeWorkflow(WorkflowDefinition definition, @NonNull final String executionId, String organizationId) {
+        WorkflowExecution execution = executionRepository.findLegacyByIdAndOrganizationId(executionId, organizationId)
+                .orElse(null);
+        if (execution == null || !ExecutionProtocol.LEGACY_V1.equals(execution.getExecutionProtocol())
+                || !organizationId.equals(execution.getOrganizationId())
+                || execution.getStatus() != WorkflowExecutionStatus.RUNNING) {
+            log.warn("Skipping workflow loop without a running legacy root");
             return;
         }
 
@@ -295,8 +312,14 @@ public class WorkflowEngine {
             log.error("Workflow execution failed: {}", e.getMessage(), e);
             execution.setStatus(WorkflowExecutionStatus.FAILED);
         } finally {
-            execution.setEndTime(Instant.now());
-            executionRepository.save(execution);
+            // Serialize the root against summary appends from this worker's
+            // shared execution object, including a branch still completing.
+            // Normal branch paths are drained before this final save. This
+            // monitor is local only; it is not a distributed persistence fence.
+            synchronized (execution) {
+                execution.setEndTime(Instant.now());
+                executionRepository.save(execution);
+            }
             publishEvent(execution);
         }
 
@@ -338,7 +361,10 @@ public class WorkflowEngine {
 
         WorkflowTaskExecution taskExecution = new WorkflowTaskExecution();
         taskExecution.setWorkflowExecutionId(execution.getId());
-        taskExecution.setWorkflowDefinitionId(execution.getWorkflowId());
+        String definitionId = execution.getWorkflowDefinitionId();
+        taskExecution.setWorkflowDefinitionId(definitionId != null && !definitionId.isBlank()
+                ? definitionId
+                : execution.getWorkflowId());
         taskExecution.setTaskDefinitionId(task.getTaskId());
         taskExecution.setTaskType(task.getType().name());
         taskExecution.setStatus(TaskExecutionStatus.valueOf(result.getStatus().name()));
@@ -357,7 +383,16 @@ public class WorkflowEngine {
         summary.setTaskExecutionId(taskExecution.getId());
         summary.setTaskDefinitionId(task.getTaskId());
         summary.setStatus(TaskExecutionStatus.valueOf(result.getStatus().name()));
-        execution.getTaskExecutionSummaries().add(summary);
+        // Branches and the spine append to this same root concurrently. A
+        // persisted/reloaded list need not retain the API's synchronized-list
+        // implementation. Guard both initialization and append, without
+        // locking independent task record persistence.
+        synchronized (execution) {
+            if (execution.getTaskExecutionSummaries() == null) {
+                execution.setTaskExecutionSummaries(new ArrayList<>());
+            }
+            execution.getTaskExecutionSummaries().add(summary);
+        }
     }
 
     private boolean hasTerminalTaskExecution(String executionId, String taskDefinitionId) {

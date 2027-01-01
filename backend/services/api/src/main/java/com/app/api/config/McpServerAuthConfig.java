@@ -1,7 +1,5 @@
 package com.app.api.config;
 
-import com.app.api.service.mcp.McpAuditService;
-import com.app.api.service.mcp.McpSettingsService;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -10,14 +8,14 @@ import org.springframework.core.Ordered;
 @Configuration
 public class McpServerAuthConfig {
 
+    public static final String MCP_ENDPOINT = "/mcp";
+
     @Bean
-    public FilterRegistrationBean<McpServerAuthFilter> mcpServerAuthFilter(
-            McpSettingsService mcpSettingsService,
-            McpAuditService mcpAuditService) {
+    public FilterRegistrationBean<McpServerAuthFilter> mcpServerAuthFilter() {
         FilterRegistrationBean<McpServerAuthFilter> registration = new FilterRegistrationBean<>();
-        registration.setFilter(new McpServerAuthFilter(mcpSettingsService, mcpAuditService));
-        registration.addUrlPatterns("/mcp", "/mcp/*");
-        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
+        registration.setFilter(new McpServerAuthFilter());
+        registration.addUrlPatterns(MCP_ENDPOINT, MCP_ENDPOINT + "/*");
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 9);
         return registration;
     }
 }

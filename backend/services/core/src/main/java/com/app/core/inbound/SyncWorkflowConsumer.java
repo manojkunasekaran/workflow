@@ -1,5 +1,6 @@
 package com.app.core.inbound;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
 import com.app.messaging.grpc.EmptyResponse;
@@ -13,7 +14,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.devh.boot.grpc.server.service.GrpcService;
 
-import java.util.Map;
 
 /**
  * Synchronous inbound adapter for the workflow engine.
@@ -30,15 +30,21 @@ public class SyncWorkflowConsumer extends WorkflowServiceGrpc.WorkflowServiceImp
 
     @Override
     public void processExecution(ProcessExecutionRequest request, StreamObserver<EmptyResponse> responseObserver) {
-        log.info("Received process execution request: executionId={}", request.getExecutionId());
+        if (!ExecutionProtocol.LEGACY_V1.equals(request.getExecutionProtocol()) || request.getExecutionId().isBlank()) {
+            responseObserver.onError(Status.INVALID_ARGUMENT.withDescription("Invalid legacy execution envelope")
+                    .asRuntimeException());
+            return;
+        }
         try {
             workflowEngine.processExecution(request.getExecutionId());
 
             responseObserver.onNext(EmptyResponse.getDefaultInstance());
             responseObserver.onCompleted();
 
+        } catch (WorkflowEngine.LegacyExecutionUnavailable unavailable) {
+            responseObserver.onError(Status.NOT_FOUND.withDescription("Legacy execution unavailable").asRuntimeException());
         } catch (Exception e) {
-            log.error("Failed to process execution: executionId={}", request.getExecutionId(), e);
+            log.error("Failed to process legacy execution");
             responseObserver.onError(mapToGrpcStatus(e).asRuntimeException());
         }
     }

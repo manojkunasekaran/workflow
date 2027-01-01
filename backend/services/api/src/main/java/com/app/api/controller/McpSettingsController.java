@@ -1,5 +1,6 @@
 package com.app.api.controller;
 
+import com.app.api.dto.McpAuditLogResponse;
 import com.app.api.dto.McpRegenerateTokenResponse;
 import com.app.api.dto.McpSettingsResponse;
 import com.app.api.dto.McpSettingsUpdateRequest;
@@ -7,7 +8,6 @@ import com.app.api.service.mcp.McpAuditService;
 import com.app.api.service.mcp.McpSettingsService;
 import com.app.api.service.mcp.McpStreamableServerService;
 import com.app.api.service.organization.OrganizationAdminAccess;
-import com.app.common.entity.TriggerMcpLog;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
@@ -57,7 +57,7 @@ public class McpSettingsController {
     }
 
     @GetMapping("/logs")
-    public Page<TriggerMcpLog> getLogs(
+    public Page<McpAuditLogResponse> getLogs(
             @PageableDefault(size = 20, sort = "timestamp", direction = Sort.Direction.DESC) Pageable pageable) {
         return mcpAuditService.getLogs(pageable);
     }

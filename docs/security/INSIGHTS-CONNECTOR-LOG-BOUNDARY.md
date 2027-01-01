@@ -1,0 +1,7 @@
+# Insights retry and connector test diagnostic boundary
+
+Operational logs for integration insights retries now contain fixed event messages per queued/failed retry and aggregate numeric/boolean batch counts. No integration, source/root/workflow identifier, original exception text, or throwable is emitted. Existing tenant authorization, retry pin/inputs, result identifiers, and per-item outcome semantics are unchanged.
+
+Connector test logs now contain fixed start and input-script-bypass event messages, without action/connector identifiers, resolved destination URL or path/query values, request inputs, credential fields or script. The actual connector request, status, and response semantics remain unchanged. Do not log URLs including query strings, request metadata or downstream diagnostic bodies; these may contain credentials or tenant data and CR/LF injection. The existing caller-visible error/response projection is a separate security boundary; this change does not claim that raw diagnostic values in those responses are sanitized or that downstream transport/framework logs are completely covered.
+
+Tests attach a real Logback appender to each service logger, execute the service with mocked repositories/transport and synthetic malicious identifiers/path/exception fields, verify fixed formatted events and no throwable attached, and verify the successful/mixed-operation result contract. CI and CodeQL must pass on the exact integrated commit; no suppression is used. Tenant-scoped canonical audit is separate from these operational logs.

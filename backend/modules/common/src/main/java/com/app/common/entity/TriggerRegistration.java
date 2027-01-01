@@ -10,6 +10,7 @@ import lombok.Data;
 import lombok.EqualsAndHashCode;
 import lombok.NoArgsConstructor;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
@@ -46,8 +47,24 @@ public class TriggerRegistration extends Auditable {
     @Builder.Default
     private int consecutiveFailures = 0;
 
+    /** Bounded aggregate of rejected inbound verification, never a lifecycle failure count. */
+    private Long verificationFailureCount;
+    private Instant lastVerificationFailureAt;
+    private String lastVerificationFailureReason;
+
     /** AES-GCM encrypted platform signing secret for inbound verification. */
     private String signingSecret;
+
+    /**
+     * SHA-256 (hex) of the unguessable callback token embedded in the public webhook URL.
+     * The token itself is never stored in plaintext; this hash is the lookup key.
+     * Null for legacy registrations created before tokenized URLs.
+     */
+    @Indexed(unique = true, sparse = true)
+    private String callbackTokenHash;
+
+    /** AES-GCM encrypted callback token, kept so the URL can be shown and sent to vendors. */
+    private String callbackTokenEncrypted;
 
     /** Vendor subscription id returned from subscribe HTTP (webhook subscribe mode only). */
     private String externalSubscriptionId;

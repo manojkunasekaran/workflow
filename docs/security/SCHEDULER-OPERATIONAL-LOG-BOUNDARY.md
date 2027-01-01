@@ -1,0 +1,5 @@
+# Scheduler operational log boundary
+
+Schedule and poll registration, cancellation, skipped and dispatched executions, and tick failures use fixed event messages. Startup retains only aggregate schedule/poll counts. Workflow/organization IDs, name, cron/timezone/interval configuration, registrar keys and exception messages/stack traces are excluded from these operational logs. They may be tenant-controlled, contain private business metadata, or supply attacker-controlled log delimiters. Do not pass an exception object to these sinks, even for debug logging. Fixed event outcomes are intentionally separate from future protected tenant-scoped canonical audit events.
+
+Scheduling inputs, registration behavior, cancellation, locks, dispatch, and published pin checks are unchanged. Capture both service and registrar loggers at DEBUG for valid/invalid registration, cancellation, repository and lock failure with synthetic canaries; assert expected fixed events, no canary/raw cron and no ThrowableProxy. Ordinary backend CI and fresh static analysis are required. This does not certify third-party scheduler/driver logging or all other application log paths.

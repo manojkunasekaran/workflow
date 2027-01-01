@@ -1,6 +1,8 @@
-import axios from 'axios';
-import type { ExecutionType, TriggerType } from '@/types/api';
+import axios, { type AxiosRequestConfig } from 'axios';
+import type { ExecutionType, PageResponse, TriggerType } from '@/types/api';
 import { API_BASE_URL } from '@/api/config';
+
+export type { PageResponse } from '@/types/api';
 
 export const executionStreamUrl = (executionId: string) =>
     `${API_BASE_URL}/executions/${executionId}/stream`;
@@ -9,6 +11,7 @@ export interface WorkflowExecution {
     id: string;
     workflowId: string;
     workflowDefinitionId?: string;
+    workflowVersion?: number | null;
     executionType?: ExecutionType;
     triggeredBy?: TriggerType | 'TEST';
     status: string;
@@ -26,6 +29,14 @@ export interface WorkflowExecution {
     triggerInputs?: Record<string, any>;
 }
 
+/** Closed root history DTO, independent of the detail and trigger entity contract. */
+export type ExecutionListSummary = Pick<WorkflowExecution,
+    'id' | 'workflowId' | 'workflowDefinitionId' | 'workflowVersion' |
+    'triggeredBy' | 'status' | 'startTime' | 'endTime' | 'currentTaskId' | 'nextTaskId'
+> & {
+    taskExecutionSummaries?: Array<{ taskDefinitionId: string; status: string }>;
+};
+
 export interface WorkflowTaskExecution {
     id: string;
     workflowExecutionId: string;
@@ -37,14 +48,6 @@ export interface WorkflowTaskExecution {
     endTime?: string;
     executionData?: any;
     errorMessage?: string;
-}
-
-export interface PageResponse<T> {
-    content: T[];
-    totalElements: number;
-    totalPages: number;
-    number: number;
-    size: number;
 }
 
 export interface ExecutionPageParams {
@@ -61,8 +64,15 @@ export interface ExecutionPageParams {
 
 export interface HumanTaskRespondRequest {
     actionId: string;
+}
+
+export interface HumanTaskResponseReceipt extends Pick<WorkflowTaskExecution,
+    'id' | 'workflowExecutionId' | 'workflowDefinitionId' | 'taskDefinitionId' | 'taskType' | 'status' | 'startTime' | 'endTime'
+> {
+    actionId: string;
+    outcome: 'APPROVED' | 'REJECTED' | 'PENDING';
     respondedBy: string;
-    formData?: Record<string, unknown>;
+    respondedAt: string;
 }
 
 export const executionApi = {
@@ -89,9 +99,13 @@ export const executionApi = {
     /**
      * Get all workflow executions (paginated API — returns content array)
      */
-    getPage: async (params: ExecutionPageParams = {}): Promise<PageResponse<WorkflowExecution>> => {
-        const response = await axios.get<PageResponse<WorkflowExecution>>(`${API_BASE_URL}/executions`, {
+    getPage: async (
+        params: ExecutionPageParams = {},
+        readOptions?: Pick<AxiosRequestConfig, 'signal' | 'timeout'>,
+    ): Promise<PageResponse<ExecutionListSummary>> => {
+        const response = await axios.get<PageResponse<ExecutionListSummary>>(`${API_BASE_URL}/executions`, {
             params,
+            ...readOptions,
         });
         return {
             content: response.data.content ?? [],
@@ -102,7 +116,7 @@ export const executionApi = {
         };
     },
 
-    getAll: async (): Promise<WorkflowExecution[]> => {
+    getAll: async (): Promise<ExecutionListSummary[]> => {
         const page = await executionApi.getPage();
         return page.content;
     },
@@ -127,8 +141,8 @@ export const executionApi = {
         executionId: string,
         taskExecutionId: string,
         body: HumanTaskRespondRequest,
-    ): Promise<WorkflowTaskExecution> => {
-        const response = await axios.post<WorkflowTaskExecution>(
+    ): Promise<HumanTaskResponseReceipt> => {
+        const response = await axios.post<HumanTaskResponseReceipt>(
             `${API_BASE_URL}/executions/${executionId}/tasks/${taskExecutionId}/respond`,
             body,
         );

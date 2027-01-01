@@ -38,7 +38,7 @@ public class TriggerScheduleRegistrar {
         ScheduledFuture<?> existing = activeSchedules.remove(key);
         if (existing != null) {
             existing.cancel(false);
-            log.debug("Cancelled scheduled task for key {}", key);
+            log.debug("Cancelled scheduled task");
             return true;
         }
         return false;

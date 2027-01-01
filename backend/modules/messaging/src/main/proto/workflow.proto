@@ -11,6 +11,7 @@ service WorkflowService {
 
 message ProcessExecutionRequest {
     string execution_id = 1;
+  string execution_protocol = 2;
 }
 
 message TestNodeRequest {

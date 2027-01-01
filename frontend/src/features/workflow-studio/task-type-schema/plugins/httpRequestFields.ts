@@ -5,10 +5,10 @@ import { HTTP_METHODS } from './shared';
 export const HTTP_REQUEST_FIELDS: TaskFieldSchema[] = [
     {
         key: 'credentialId',
-        label: 'Authentication',
-        type: 'credential',
-        filterTypes: ['BEARER_TOKEN', 'BASIC_AUTH'],
-        description: 'Select a saved credential to authenticate this request automatically.',
+        label: 'Legacy saved credential',
+        type: 'text',
+        hideIf: (parameters) => !parameters.credentialId,
+        description: 'This request will not run with a saved credential. Use a destination-bound connector, or clear this field if the request does not require one.',
     },
     {
         key: 'method',

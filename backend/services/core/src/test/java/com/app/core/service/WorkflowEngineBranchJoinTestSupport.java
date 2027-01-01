@@ -1,5 +1,6 @@
 package com.app.core.service;
 
+import com.app.common.constant.ExecutionProtocol;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowDefinition;
@@ -21,6 +22,8 @@ import com.app.execution.events.ExecutionEventPublisher;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
+import com.app.persistence.repository.WorkflowVersionRepository;
+import com.app.persistence.service.WorkflowVersionSnapshotMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
@@ -32,18 +35,24 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.lenient;
 
 @ExtendWith(MockitoExtension.class)
 abstract class WorkflowEngineBranchJoinTestSupport {
 
     @Mock
     protected WorkflowDefinitionRepository definitionRepository;
+
+    @Mock
+    protected WorkflowVersionRepository workflowVersionRepository;
 
     @Mock
     protected WorkflowExecutionRepository executionRepository;
@@ -55,6 +64,7 @@ abstract class WorkflowEngineBranchJoinTestSupport {
     protected ExecutionEventPublisher eventPublisher;
 
     protected RecordingHttpTaskExecutor httpExecutor;
+    protected PinnedWorkflowDefinitionResolver definitionResolver;
     protected WorkflowEngine engine;
     protected WorkflowExecution execution;
     protected List<WorkflowTaskExecution> recordedTaskExecutions;
@@ -62,21 +72,26 @@ abstract class WorkflowEngineBranchJoinTestSupport {
     @BeforeEach
     void baseSetUp() {
         httpExecutor = new RecordingHttpTaskExecutor();
+        definitionResolver = new PinnedWorkflowDefinitionResolver(
+                definitionRepository,
+                workflowVersionRepository,
+                new WorkflowVersionSnapshotMapper());
         engine = new WorkflowEngine(
                 List.of(new BranchTaskExecutor(), new JoinTaskExecutor(), httpExecutor),
                 executionRepository,
                 taskExecutionRepository,
-                definitionRepository,
+                definitionResolver,
                 eventPublisher,
                 4,
                 8,
                 50,
                 300_000L);
 
-        recordedTaskExecutions = new ArrayList<>();
+        recordedTaskExecutions = new CopyOnWriteArrayList<>();
+        AtomicInteger nextTaskExecutionId = new AtomicInteger();
         when(taskExecutionRepository.save(any(WorkflowTaskExecution.class))).thenAnswer(invocation -> {
             WorkflowTaskExecution saved = invocation.getArgument(0);
-            saved.setId("te-" + recordedTaskExecutions.size());
+            saved.setId("te-" + nextTaskExecutionId.getAndIncrement());
             recordedTaskExecutions.add(saved);
             return saved;
         });
@@ -84,17 +99,32 @@ abstract class WorkflowEngineBranchJoinTestSupport {
 
         execution = new WorkflowExecution();
         execution.setId("exec-1");
+        execution.setExecutionProtocol(ExecutionProtocol.LEGACY_V1);
+        execution.setOrganizationId("org-1");
         execution.setWorkflowId("wf-1");
         execution.setWorkflowDefinitionId("def-1");
         execution.setStatus(WorkflowExecutionStatus.QUEUED);
         execution.setTaskOutputs(new ConcurrentHashMap<>());
         execution.setTaskExecutionSummaries(new ArrayList<>());
 
-        when(executionRepository.findById("exec-1")).thenReturn(Optional.of(execution));
+        lenient().when(executionRepository.claimLegacyRunning(any(), any(), any())).thenAnswer(invocation -> {
+            WorkflowExecutionStatus expected = invocation.getArgument(2);
+            synchronized (execution) {
+                if (execution.getStatus() != expected) {
+                    return 0L;
+                }
+                execution.setStatus(WorkflowExecutionStatus.RUNNING);
+                execution.setEndTime(null);
+                return 1L;
+            }
+        });
+
+        when(executionRepository.findLegacyById("exec-1")).thenReturn(Optional.of(execution));
+        when(executionRepository.findLegacyByIdAndOrganizationId("exec-1", "org-1")).thenReturn(Optional.of(execution));
     }
 
     protected void runEngine(WorkflowDefinition definition) throws InterruptedException {
-        when(definitionRepository.findById("def-1")).thenReturn(Optional.of(definition));
+        when(definitionRepository.findByIdAndOrganizationId("def-1", "org-1")).thenReturn(Optional.of(definition));
         engine.processExecution("exec-1");
         awaitTerminalStatus(execution, 30_000);
     }

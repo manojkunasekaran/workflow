@@ -41,13 +41,16 @@ public class HumanTaskExecutionData implements TaskExecutionData {
     /** Which action the human selected (action ID) */
     private String actionTaken;
 
-    /** Who actually responded */
+    /** Explicit action-only response protection; null on historical/unclassified pauses. */
+    private Integer responsePolicyVersion;
+
+    /** Immutable authenticated account ID for new policy-v1 responses. Historical values are unverified. */
     private String respondedBy;
 
     /** When the response was submitted */
     private Instant respondedAt;
 
-    /** Data submitted with the response (future: form data) */
+    /** Historical form payload only. New action-only responses must not capture payload. */
     @Builder.Default
     private Map<String, Object> formData = new HashMap<>();
 

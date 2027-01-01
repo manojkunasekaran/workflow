@@ -1,5 +1,7 @@
 package com.app.api.service.organization;
 
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.exception.SourceWriterUnavailableException;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.OrgMemberResponse;
@@ -34,6 +36,12 @@ public class OrganizationMemberService {
 
     private final OrganizationMembershipRepository membershipRepository;
     private final UserAccountRepository userAccountRepository;
+    private final WorkflowApiProperties properties;
+
+    /** No guarded writer is installed; never fall back in required mode. */
+    private void requireLegacyMemberWritesAvailable() {
+        if (!properties.legacySourceWritesAvailable()) throw new SourceWriterUnavailableException();
+    }
 
     /**
      * Lists all members of the active organization.
@@ -60,6 +68,7 @@ public class OrganizationMemberService {
      * @throws ValidationException if the user is already a member
      */
     public OrgMemberResponse addMember(InviteMemberRequest request) {
+        requireLegacyMemberWritesAvailable();
         String organizationId = OrganizationContext.requireOrganizationId();
 
         ObjectId userId;
@@ -101,6 +110,7 @@ public class OrganizationMemberService {
      * @throws ValidationException if attempting to change own role (admins cannot self-demote)
      */
     public OrgMemberResponse updateMemberRole(String membershipId, OrganizationRole newRole) {
+        requireLegacyMemberWritesAvailable();
         String organizationId = OrganizationContext.requireOrganizationId();
         ObjectId membershipObjectId;
         try {
@@ -140,6 +150,7 @@ public class OrganizationMemberService {
      * @throws ValidationException if attempting to remove self (use account deletion instead)
      */
     public void removeMember(String membershipId) {
+        requireLegacyMemberWritesAvailable();
         String organizationId = OrganizationContext.requireOrganizationId();
         ObjectId membershipObjectId;
         try {

@@ -1,0 +1,12 @@
+# Isolated CI integration test only. This unique job bridge allows host loopback publication;
+# original fixture stays internal and unchanged.
+services:
+  qa-mongo-rs:
+    ports:
+      - target: 27017
+        published: "0"
+        host_ip: "127.0.0.1"
+        protocol: tcp
+networks:
+  qa-rs:
+    internal: false

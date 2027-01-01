@@ -1,6 +1,9 @@
 package com.app.api.validation;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.context.OrganizationContext;
+import com.app.api.service.auth.CredentialLookup;
+import com.app.common.entity.CredentialScope;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.exception.ValidationException;
 import com.app.common.graph.WorkflowGraph;
@@ -11,6 +14,9 @@ import com.app.common.entity.IntegrationCredential;
 import com.app.common.model.task.parameters.AgentsTaskParameters;
 import com.app.common.model.task.parameters.BranchTaskParameters;
 import com.app.common.model.task.parameters.ConnectorTaskParameters;
+import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.model.task.parameters.TransformOperation;
+import com.app.common.util.DataTransformUtils;
 import com.app.common.model.form.FormFieldDefinition;
 import com.app.common.model.form.FormPageDefinition;
 import com.app.common.model.form.FormSchema;
@@ -88,6 +94,8 @@ public class WorkflowDefinitionValidator {
             }
         }
 
+        String orgId = resolveOrganizationId(definition);
+
         for (WorkflowTask task : tasks) {
             if (task.getType() == TaskType.HUMAN_TASK
                     && task.getParameters() instanceof HumanTaskParameters params) {
@@ -100,13 +108,22 @@ public class WorkflowDefinitionValidator {
                 validateWaitTask(task.getTaskId(), params);
             } else if (task.getType() == TaskType.AGENTS_TASK
                     && task.getParameters() instanceof AgentsTaskParameters params) {
-                validateAgentsTask(task.getTaskId(), params);
+                validateAgentsTask(orgId, task.getTaskId(), params);
             } else if (task.getType() == TaskType.MCP_TOOL
                     && task.getParameters() instanceof McpToolTaskParameters params) {
-                validateMcpToolTask(task.getTaskId(), params);
+                validateMcpToolTask(orgId, task.getTaskId(), params);
             } else if (task.getType() == TaskType.ITERATOR_TASK
                     && task.getParameters() instanceof IteratorTaskParameters params) {
                 validateIteratorTask(task.getTaskId(), params);
+            } else if (task.getType() == TaskType.DATA_TRANSFORM
+                    && task.getParameters() instanceof DataTransformTaskParameters params) {
+                if (params.getOperation() == TransformOperation.CALCULATE_HASH) {
+                    try {
+                        DataTransformUtils.requireSupportedHashAlgorithm(params.getExpression());
+                    } catch (IllegalArgumentException rejected) {
+                        throw new ValidationException(DataTransformUtils.HASH_ALGORITHM_ERROR);
+                    }
+                }
             } else if (task.getType() == TaskType.FORM
                     && task.getParameters() instanceof FormTaskParameters params) {
                 validateFormTask(task.getTaskId(), params);
@@ -218,19 +235,22 @@ public class WorkflowDefinitionValidator {
             throw new ValidationException("MCP waitTimeoutSeconds must be positive");
         }
 
-        String definitionId = definition.getId();
-        for (WorkflowDefinition other : definitionRepository.findAll()) {
-            if (definitionId != null && definitionId.equals(other.getId())) {
-                continue;
-            }
-            if (other.getTrigger() == null
-                    || other.getTrigger().getType() != TriggerType.MCP
-                    || other.getTrigger().getMcp() == null
-                    || !other.getTrigger().getMcp().isActive()) {
-                continue;
-            }
-            if (toolName.equals(other.getTrigger().getMcp().getToolName())) {
-                throw new ValidationException("MCP toolName must be unique within the organization: " + toolName);
+        String orgId = resolveOrganizationId(definition);
+        if (orgId != null && !orgId.isBlank()) {
+            String definitionId = definition.getId();
+            for (WorkflowDefinition other : definitionRepository.findByOrganizationId(orgId)) {
+                if (definitionId != null && definitionId.equals(other.getId())) {
+                    continue;
+                }
+                if (other.getTrigger() == null
+                        || other.getTrigger().getType() != TriggerType.MCP
+                        || other.getTrigger().getMcp() == null
+                        || !other.getTrigger().getMcp().isActive()) {
+                    continue;
+                }
+                if (toolName.equals(other.getTrigger().getMcp().getToolName())) {
+                    throw new ValidationException("MCP toolName must be unique within the organization: " + toolName);
+                }
             }
         }
     }
@@ -334,14 +354,17 @@ public class WorkflowDefinitionValidator {
                     "Webhook inbound requires eventIdPath when ignoreDuplicates is enabled");
         }
 
-        WebhookVerificationMode mode = inbound.getVerificationMode() != null
-                ? inbound.getVerificationMode()
-                : WebhookVerificationMode.NONE;
+        WebhookVerificationMode mode = inbound.effectiveVerificationMode();
 
         if (mode == WebhookVerificationMode.HEADER_SECRET || mode == WebhookVerificationMode.HMAC_SHA256) {
             if (inbound.getHeaderName() == null || inbound.getHeaderName().isBlank()) {
                 throw new ValidationException("Webhook verification requires a header name");
             }
+        }
+
+        if (inbound.getTimestampHeaderName() != null && !inbound.getTimestampHeaderName().isBlank()
+                && mode != WebhookVerificationMode.HMAC_SHA256) {
+            throw new ValidationException("Webhook timestampHeaderName applies only to HMAC_SHA256 verification");
         }
 
         if (mode == WebhookVerificationMode.CHALLENGE) {
@@ -443,7 +466,7 @@ public class WorkflowDefinitionValidator {
         }
     }
 
-    private void validateMcpToolTask(String taskId, McpToolTaskParameters params) {
+    private void validateMcpToolTask(String organizationId, String taskId, McpToolTaskParameters params) {
         if (params.getCredentialId() == null || params.getCredentialId().isBlank()) {
             throw new ValidationException("MCP_TOOL task " + taskId + " requires credentialId");
         }
@@ -454,7 +477,7 @@ public class WorkflowDefinitionValidator {
             throw new ValidationException("MCP_TOOL task " + taskId + " timeoutSeconds must be positive");
         }
 
-        IntegrationCredential credential = integrationCredentialRepository.findById(params.getCredentialId())
+        IntegrationCredential credential = findUsableCredential(params.getCredentialId(), organizationId)
                 .orElseThrow(() -> new ValidationException(
                         "MCP_TOOL task " + taskId + " references unknown credential: " + params.getCredentialId()));
         if (!IntegrationCredentialTypes.MCP_SERVER.equals(credential.getType())) {
@@ -529,7 +552,7 @@ public class WorkflowDefinitionValidator {
                 "Iterator task " + taskId + " loopOver must be a list, map, number, or expression");
     }
 
-    private void validateAgentsTask(String taskId, AgentsTaskParameters params) {
+    private void validateAgentsTask(String organizationId, String taskId, AgentsTaskParameters params) {
         if (params.getModel() == null || params.getModel().isBlank()) {
             throw new ValidationException("Agents task " + taskId + " requires model");
         }
@@ -570,22 +593,51 @@ public class WorkflowDefinitionValidator {
                 }
             }
 
-            String llmName = resolveAgentsLlmToolName(tool);
+            String llmName = resolveAgentsLlmToolName(organizationId, tool);
             if (!llmToolNames.add(llmName)) {
                 throw new ValidationException(
                         "Agents task " + taskId + " has duplicate LLM tool name: " + llmName);
             }
+            if (AgentsTaskParameters.isMcpTool(tool)
+                    && findUsableCredential(tool.getCredentialId(), organizationId).isEmpty()) {
+                throw new ValidationException(
+                        "Agents task " + taskId + " MCP tool references unknown credential: " + tool.getCredentialId());
+            }
         }
     }
 
-    private String resolveAgentsLlmToolName(AgentsTaskParameters.AgentTool tool) {
+    private String resolveAgentsLlmToolName(String organizationId, AgentsTaskParameters.AgentTool tool) {
         if (AgentsTaskParameters.isMcpTool(tool)) {
-            String credentialName = integrationCredentialRepository.findById(tool.getCredentialId())
+            String credentialName = findUsableCredential(tool.getCredentialId(), organizationId)
                     .map(IntegrationCredential::getName)
                     .orElse("mcp");
             return AgentsTaskParameters.resolveLlmToolName(tool, credentialName);
         }
         return tool.getName();
+    }
+
+    private java.util.Optional<IntegrationCredential> findUsableCredential(String credentialId, String organizationId) {
+        if (credentialId == null || credentialId.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        if (organizationId != null && !organizationId.isBlank()) {
+            java.util.Optional<IntegrationCredential> owned = integrationCredentialRepository
+                    .findByIdAndOrganizationId(credentialId, organizationId)
+                    .filter(c -> c.getCredentialScope() == CredentialScope.ORG_SHARED
+                            || CredentialLookup.isCallerOwner(c));
+            if (owned.isPresent()) {
+                return owned;
+            }
+        }
+        return integrationCredentialRepository.findById(credentialId)
+                .filter(c -> c.getCredentialScope() == CredentialScope.PLATFORM);
+    }
+
+    private String resolveOrganizationId(WorkflowDefinition definition) {
+        if (definition.getOrganizationId() != null && !definition.getOrganizationId().isBlank()) {
+            return definition.getOrganizationId();
+        }
+        return OrganizationContext.getOrganizationId();
     }
 
     private void validateGraph(List<WorkflowTask> tasks, Set<String> taskIds) {

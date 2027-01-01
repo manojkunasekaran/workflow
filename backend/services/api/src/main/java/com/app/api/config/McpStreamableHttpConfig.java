@@ -1,46 +1,36 @@
 package com.app.api.config;
 
-import com.app.api.service.mcp.McpSettingsService;
-import io.modelcontextprotocol.json.McpJsonDefaults;
-import io.modelcontextprotocol.server.transport.HttpServletStreamableServerTransportProvider;
+import jakarta.servlet.http.HttpServlet;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.boot.web.servlet.ServletRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
+import java.io.IOException;
+
+/**
+ * Inbound SDK transport intentionally has no servlet/provider beans registered.
+ * Only a fixed inert maintenance servlet exists. It guarantees the same generic
+ * denial even in containers without a default/MVC servlet to invoke the filter.
+ * A tenant's persisted endpoint preference must never become a servlet mapping.
+ */
 @Configuration
 public class McpStreamableHttpConfig {
 
     @Bean
-    public HttpServletStreamableServerTransportProvider mcpStreamableTransportProvider(
-            McpSettingsService mcpSettingsService) {
-        String endpoint = resolveEndpointPath(mcpSettingsService);
-        return HttpServletStreamableServerTransportProvider.builder()
-                .jsonMapper(McpJsonDefaults.getMapper())
-                .mcpEndpoint(endpoint)
-                .build();
-    }
-
-    @Bean
-    public ServletRegistrationBean<HttpServletStreamableServerTransportProvider> mcpStreamableServlet(
-            HttpServletStreamableServerTransportProvider transportProvider,
-            McpSettingsService mcpSettingsService) {
-        ServletRegistrationBean<HttpServletStreamableServerTransportProvider> registration =
-                new ServletRegistrationBean<>(transportProvider);
-        registration.setName("mcpStreamableServlet");
-        registration.setLoadOnStartup(1);
-        registration.addUrlMappings(resolveEndpointPath(mcpSettingsService) + "/*");
-        return registration;
-    }
-
-    private String resolveEndpointPath(McpSettingsService mcpSettingsService) {
-        try {
-            String path = mcpSettingsService.getEffectiveSettings().getGlobalEndpointPath();
-            if (path == null || path.isBlank()) {
-                return "/mcp";
+    public ServletRegistrationBean<HttpServlet> mcpMaintenanceServlet() {
+        var servlet = new HttpServlet() {
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws IOException {
+                McpServerAuthFilter.writeUnavailable(response);
             }
-            return path.startsWith("/") ? path : "/" + path;
-        } catch (Exception ex) {
-            return "/mcp";
-        }
+        };
+        var registration = new ServletRegistrationBean<HttpServlet>(servlet,
+                McpServerAuthConfig.MCP_ENDPOINT, McpServerAuthConfig.MCP_ENDPOINT + "/*");
+        registration.setName("mcpMaintenanceServlet");
+        registration.setLoadOnStartup(1);
+        return registration;
     }
 }

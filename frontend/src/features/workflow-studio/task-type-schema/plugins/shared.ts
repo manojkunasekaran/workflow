@@ -15,7 +15,13 @@ export const TRANSFORM_OPERATIONS = [
     'XML_TO_JSON',
     'STRING_REPLACE',
     'CALCULATE_HASH',
-].map((op) => ({ label: op.replace(/_/g, ' '), value: op }));
+].map((op) => ({
+    label: op.replace(/_/g, ' '),
+    value: op,
+    ...(op === 'CALCULATE_HASH' ? {
+        description: 'Only SHA-256 is supported. This checksum is not a password hashing or signature API.',
+    } : {}),
+}));
 
 export const JOIN_FAILURE_STRATEGIES = [
     {
@@ -34,3 +40,17 @@ export const JOIN_FAILURE_STRATEGIES = [
         description: 'All branches must succeed for the workflow to continue.',
     },
 ] as const;
+
+export const CHECKSUM_ALGORITHM_ERROR = 'CALCULATE_HASH supports only SHA-256. Select SHA-256 in the task configuration.';
+
+/** Mirror the Java trim/case-insensitive SHA-256 contract without silently changing saved values. */
+export function isSupportedChecksumAlgorithm(value: unknown): boolean {
+    if (value == null) return true;
+    if (typeof value !== 'string') return false;
+    let start = 0;
+    let end = value.length;
+    while (start < end && value.charCodeAt(start) <= 32) start += 1;
+    while (end > start && value.charCodeAt(end - 1) <= 32) end -= 1;
+    const normalized = value.slice(start, end).toUpperCase();
+    return normalized === '' || normalized === 'SHA-256';
+}

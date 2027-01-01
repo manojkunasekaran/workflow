@@ -17,6 +17,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -74,6 +75,30 @@ class McpTriggerRegistrationServiceTest {
         ArgumentCaptor<TriggerRegistration> captor = ArgumentCaptor.forClass(TriggerRegistration.class);
         verify(registrationRepository).save(captor.capture());
         assertEquals(TriggerRegistrationStatus.DISABLED, captor.getValue().getStatus());
+    }
+
+    @Test
+    void sync_nonMcpTriggerDeactivatesExistingMcpRegistration() {
+        TriggerRegistration existing = TriggerRegistration.builder()
+                .id("reg-1")
+                .workflowDefinitionId("wf-1")
+                .triggerType(TriggerType.MCP)
+                .mcpToolName("run_report")
+                .status(TriggerRegistrationStatus.ACTIVE)
+                .build();
+        WorkflowDefinition manual = new WorkflowDefinition();
+        manual.setId("wf-1");
+        manual.setTrigger(TriggerConfig.builder().type(TriggerType.MANUAL).build());
+
+        when(registrationRepository.findByWorkflowDefinitionId("wf-1")).thenReturn(Optional.of(existing));
+        when(registrationRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        service.sync(manual);
+
+        assertEquals(TriggerRegistrationStatus.DISABLED, existing.getStatus());
+        assertNull(existing.getMcpToolName());
+        verify(registrationRepository).save(existing);
+        verify(mcpStreamableServerService).refreshTools();
     }
 
     private WorkflowDefinition mcpDefinition(String id, String toolName, boolean active) {

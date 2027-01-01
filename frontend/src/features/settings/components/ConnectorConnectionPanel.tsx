@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { isAxiosError } from 'axios';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -18,6 +19,7 @@ interface ConnectorConnectionPanelProps {
     onSave: (cred: IntegrationCredential) => Promise<void>;
     onOAuthSuccess?: (result: { credentialId?: string }) => void | Promise<void>;
     preselectedConnectorId?: string;
+    allowedConnectorIds?: readonly string[];
 }
 
 const CUSTOM_AUTH_OPTIONS = [
@@ -30,7 +32,7 @@ const CUSTOM_AUTH_OPTIONS = [
 type GenericAuthType = 'SMTP' | 'BEARER_TOKEN' | 'BASIC_AUTH' | 'MCP_SERVER';
 type McpAuthType = 'NONE' | 'BEARER' | 'BASIC' | 'CUSTOM_HEADER';
 
-export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSave, onOAuthSuccess, preselectedConnectorId }: ConnectorConnectionPanelProps) {
+export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSave, onOAuthSuccess, preselectedConnectorId, allowedConnectorIds }: ConnectorConnectionPanelProps) {
     const [connectors, setConnectors] = useState<ConnectorManifest[]>([]);
     
     // Auth selection state
@@ -49,6 +51,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
     const [mcpAuthType, setMcpAuthType] = useState<McpAuthType>('NONE');
     const [isSaving, setIsSaving] = useState(false);
     const [isVerifying, setIsVerifying] = useState(false);
+    const [saveIssue, setSaveIssue] = useState<string | null>(null);
     const [verifyMessage, setVerifyMessage] = useState<string | null>(null);
     const [credentialScope, setCredentialScope] = useState<'PERSONAL' | 'ORG_SHARED'>('PERSONAL');
 
@@ -67,6 +70,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
 
     useEffect(() => {
         if (open) {
+            setSaveIssue(null);
             loadConnectors();
             setSearchQuery('');
             setActiveTab('integrations');
@@ -86,7 +90,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                 setMcpEndpointPath(credential.mcpEndpointPath || '/mcp');
                 setMcpTransport(credential.mcpTransport || 'STREAMABLE_HTTP');
                 setMcpStdioCommand(credential.mcpStdioCommand || '');
-                setMcpStdioArgs(credential.mcpStdioArgs || '');
+                setMcpStdioArgs(credential.mcpStdioArgs?.join(', ') || '');
                 if (credential.type === 'MCP_SERVER') {
                     const credKeys = Object.keys(credential.credentials || {});
                     if (credKeys.includes('token')) {
@@ -133,7 +137,8 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
         }
     };
 
-    const selectedConnector = selectedConnectorId ? connectors.find(c => c.connectorId === selectedConnectorId) : null;
+    const selectedConnector = selectedConnectorId && (!allowedConnectorIds || allowedConnectorIds.includes(selectedConnectorId))
+        ? connectors.find(c => c.connectorId === selectedConnectorId) : null;
     
     useEffect(() => {
         if (selectedConnector?.authType === 'OAUTH2') {
@@ -151,9 +156,10 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
 
     const genericAuthOption = CUSTOM_AUTH_OPTIONS.find(o => o.id === selectedGenericAuth);
     
-    const isSelectorMode = !selectedConnectorId && !selectedGenericAuth && !credential && !preselectedConnectorId;
+    const allowedSelection = selectedConnectorId && (!allowedConnectorIds || allowedConnectorIds.includes(selectedConnectorId));
+    const isSelectorMode = !allowedSelection && (!selectedGenericAuth || !!allowedConnectorIds) && !credential && !preselectedConnectorId;
 
-    const filteredConnectors = connectors.filter(c => c.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
+    const filteredConnectors = connectors.filter(c => (!allowedConnectorIds || allowedConnectorIds.includes(c.connectorId)) && c.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
     const filteredCustom = CUSTOM_AUTH_OPTIONS.filter(c => c.name.toLowerCase().includes(searchQuery.toLowerCase()));
 
     const buildMcpCredentials = (): Record<string, string> => {
@@ -177,6 +183,8 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
     };
 
     const handleSave = async () => {
+        if (allowedConnectorIds && !selectedConnector) return;
+        setSaveIssue(null);
         setIsSaving(true);
         try {
             if (selectedConnector) {
@@ -200,7 +208,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                     mcpEndpointPath: mcpTransport === 'STDIO' ? undefined : (mcpEndpointPath || '/mcp'),
                     mcpTransport,
                     mcpStdioCommand: mcpTransport === 'STDIO' ? mcpStdioCommand : undefined,
-                    mcpStdioArgs: mcpTransport === 'STDIO' ? mcpStdioArgs : undefined,
+                    mcpStdioArgs: mcpTransport === 'STDIO' ? mcpStdioArgs.split(',').map((arg) => arg.trim()).filter(Boolean) : undefined,
                 });
             } else if (selectedGenericAuth) {
                 const genericName = genericAuthOption?.name || 'Custom';
@@ -214,6 +222,19 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                 });
             }
             onOpenChange(false);
+        } catch (error) {
+            const status = isAxiosError(error) ? error.response?.status : undefined;
+            if (status === 409) {
+                setSaveIssue('This credential changed. Close the dialog and reload before editing again.');
+            } else if (status === 403) {
+                setSaveIssue('You do not have permission to manage this credential.');
+            } else if (status === 503) {
+                setSaveIssue('Saving this credential is unavailable. If this is a shared connection, use a personal credential where supported.');
+            } else if (status === 400 && credential?.id) {
+                setSaveIssue('Check the fields. To change a destination, create a new credential.');
+            } else {
+                setSaveIssue('Could not save the credential. Check the fields and try again.');
+            }
         } finally {
             setIsSaving(false);
         }
@@ -231,8 +252,10 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                 setVerifyMessage('Verification failed. Check server URL, transport, and auth settings.');
             }
         } catch (error) {
-            console.error('Failed to verify MCP connection', error);
-            setVerifyMessage('Verification failed. Check server URL, transport, and auth settings.');
+            const status = isAxiosError(error) ? error.response?.status : undefined;
+            setVerifyMessage(status === 503
+                ? 'Verification is unavailable for this connection.'
+                : 'Verification failed. Check server URL, transport, and auth settings.');
         } finally {
             setIsVerifying(false);
         }
@@ -302,6 +325,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                         {getDialogDescription()}
                     </DialogDescription>
                 </DialogHeader>
+                {saveIssue && <p role="alert" className="mx-6 mt-3 rounded border border-destructive/40 p-3 text-sm text-destructive">{saveIssue}</p>}
 
                 {isSelectorMode ? (
                     <div className="flex flex-col h-[450px]">
@@ -323,18 +347,18 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                 >
                                     Apps
                                 </button>
-                                <button 
+                                {!allowedConnectorIds && <button
                                     className={`pb-3 border-b-2 transition-colors font-medium ${activeTab === 'custom' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'}`}
                                     onClick={() => setActiveTab('custom')}
                                 >
                                     Custom Auth
-                                </button>
+                                </button>}
                             </div>
                         </div>
                         
                         {/* Directory Grid */}
                         <div className="flex-1 overflow-y-auto p-6 bg-muted/10">
-                            {activeTab === 'integrations' ? (
+                            {(allowedConnectorIds || activeTab === 'integrations') ? (
                                 filteredConnectors.length === 0 ? (
                                     <div className="text-center py-16 flex flex-col items-center">
                                         <Blocks className="h-10 w-10 text-muted-foreground/30 mb-3" />
@@ -343,19 +367,19 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                 ) : (
                                     <div className="grid grid-cols-3 gap-4">
                                         {filteredConnectors.map(c => (
-                                            <div 
+                                            <button type="button"
                                                 key={c.connectorId}
-                                                className="flex flex-col items-center gap-3 p-5 border rounded-xl bg-card hover:border-primary/50 hover:shadow-md cursor-pointer transition-all group"
+                                                className="flex flex-col items-center gap-3 p-5 border rounded-xl bg-card hover:border-primary/50 hover:shadow-md cursor-pointer transition-all group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                                                 onClick={() => setSelectedConnectorId(c.connectorId)}
                                             >
-                                                <div className="flex h-12 w-12 items-center justify-center rounded-xl border bg-background group-hover:scale-110 transition-transform overflow-hidden shadow-sm p-1">
+                                                <span className="flex h-12 w-12 items-center justify-center rounded-xl border bg-background group-hover:scale-110 transition-transform overflow-hidden shadow-sm p-1">
                                                     <img src={c.icon} className="h-7 w-7 object-contain" alt="" />
-                                                </div>
-                                                <div className="text-center w-full">
-                                                    <div className="text-sm font-medium truncate w-full" title={c.displayName}>{c.displayName}</div>
-                                                    <div className="text-[10px] text-muted-foreground mt-1 truncate">{c.category || 'App'}</div>
-                                                </div>
-                                            </div>
+                                                </span>
+                                                <span className="block text-center w-full">
+                                                    <span className="block text-sm font-medium truncate w-full" title={c.displayName}>{c.displayName}</span>
+                                                    <span className="block text-[10px] text-muted-foreground mt-1 truncate">{c.category || 'App'}</span>
+                                                </span>
+                                            </button>
                                         ))}
                                     </div>
                                 )
@@ -688,7 +712,7 @@ export function ConnectorConnectionPanel({ open, onOpenChange, credential, onSav
                                     </Button>
                                 ) : (
                                     <Button onClick={handleSave} disabled={isSaving}>
-                                        {isSaving ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Verifying...</> : 'Save Credential'}
+                                        {isSaving ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Saving...</> : 'Save Credential'}
                                     </Button>
                                 )}
                             </div>
