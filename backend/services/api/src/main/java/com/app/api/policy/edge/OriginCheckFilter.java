@@ -29,6 +29,7 @@ import java.util.Set;
  *
  * <p>Requests without the session cookie are not cookie-authenticated, so there is no ambient authority to forge.
  * Routes with their own authentication (webhook callbacks, MCP, public forms, actuator) are exempt.
+ * The signed-in TEST form operation checks the same trusted-origin policy after MVC resolves its route.
  *
  * <p>Behind Nginx the scheme comes from {@code X-Forwarded-Proto} (Nginx sets it from {@code $scheme}) and the
  * authority from {@code Host}. Both headers are only trustworthy because the API port is not published.
@@ -42,7 +43,7 @@ public class OriginCheckFilter extends OncePerRequestFilter {
 
     private final boolean enabled;
     private final String sessionCookieName;
-    private final Set<Origin> allowedOrigins;
+    private final TrustedOrigins trustedOrigins;
     private final ObjectMapper objectMapper;
 
     public OriginCheckFilter(boolean enabled, String sessionCookieName, Collection<String> allowedOrigins,
@@ -50,10 +51,7 @@ public class OriginCheckFilter extends OncePerRequestFilter {
         this.enabled = enabled;
         this.sessionCookieName = sessionCookieName;
         this.objectMapper = objectMapper;
-        this.allowedOrigins = new HashSet<>();
-        for (String configured : allowedOrigins) {
-            this.allowedOrigins.add(parseConfiguredOrigin(configured));
-        }
+        this.trustedOrigins = new TrustedOrigins(allowedOrigins);
     }
 
     @Override
@@ -73,20 +71,37 @@ public class OriginCheckFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
-        if (isSourceAllowed(request)) {
+        if (trustedOrigins.allows(request)) {
             chain.doFilter(request, response);
             return;
         }
         writeForbidden(response);
     }
 
-    private boolean isSourceAllowed(HttpServletRequest request) {
-        Origin source = sourceOrigin(request);
-        if (source == null) {
-            return false;
+    /**
+     * Immutable shared source-origin authority. Cookie-authenticated endpoints
+     * that are exempt from this raw-path filter must apply this policy at their
+     * actual resolved ingress boundary.
+     */
+    public static final class TrustedOrigins {
+        private final Set<Origin> allowedOrigins;
+
+        public TrustedOrigins(Collection<String> configuredOrigins) {
+            Set<Origin> parsed = new HashSet<>();
+            for (String configured : configuredOrigins) {
+                parsed.add(parseConfiguredOrigin(configured));
+            }
+            this.allowedOrigins = Set.copyOf(parsed);
         }
-        Origin self = requestOrigin(request);
-        return source.equals(self) || allowedOrigins.contains(source);
+
+        public boolean allows(HttpServletRequest request) {
+            Origin source = sourceOrigin(request);
+            if (source == null) {
+                return false;
+            }
+            Origin self = requestOrigin(request);
+            return source.equals(self) || allowedOrigins.contains(source);
+        }
     }
 
     /** The Origin header, or the Referer when Origin is absent. An opaque origin ("null") is not allowed. */

@@ -9,6 +9,7 @@ import com.app.api.dto.form.FormSubmitResponse;
 import com.app.api.exception.PublicFormPayloadTooLargeException;
 import com.app.api.service.form.FormPublicOrchestrationService;
 import com.app.common.model.trigger.FormEnvironment;
+import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.MethodParameter;
@@ -71,6 +72,8 @@ class PublicFormBodyLimitTest {
                 .next(FormPublicViewDto.builder().phase(FormPublicViewDto.Phase.COMPLETE).build()).build();
         when(forms.submitLanding(eq("sample"), any(FormEnvironment.class), any(FormSubmitRequest.class)))
                 .thenReturn(response);
+        when(forms.submitLanding(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class),
+                any(HttpServletRequest.class))).thenReturn(response);
         when(forms.submitStep(eq("sample"), eq(FormEnvironment.PROD), any(FormSubmitRequest.class)))
                 .thenReturn(response);
         String minimal = "{\"answers\":{\"field\":\"é\"}}";
@@ -89,7 +92,8 @@ class PublicFormBodyLimitTest {
                         .accept(MediaType.APPLICATION_JSON).content("{\"sessionToken\":\"token\",\"answers\":{}}"))
                 .andExpect(status().isOk());
         verify(forms).submitLanding(eq("sample"), eq(FormEnvironment.PROD), any(FormSubmitRequest.class));
-        verify(forms).submitLanding(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class));
+        verify(forms).submitLanding(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class),
+                any(HttpServletRequest.class));
         verify(forms).submitStep(eq("sample"), eq(FormEnvironment.PROD), any(FormSubmitRequest.class));
         verifyNoMoreInteractions(forms);
     }

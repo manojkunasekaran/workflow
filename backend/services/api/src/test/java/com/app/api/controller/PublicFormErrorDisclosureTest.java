@@ -11,6 +11,7 @@ import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.UnauthorizedException;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.trigger.FormEnvironment;
+import jakarta.servlet.http.HttpServletRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -49,6 +50,8 @@ class PublicFormErrorDisclosureTest {
     void missingProductionAndTestFormNeverDiscloseIdentifiers(CapturedOutput output) throws Exception {
         when(forms.getPublicForm(eq(PRIVATE), any(FormEnvironment.class)))
                 .thenThrow(new ResourceNotFoundException("WorkflowVersion", PRIVATE));
+        when(forms.getPublicForm(eq(PRIVATE), eq(FormEnvironment.TEST), any(HttpServletRequest.class)))
+                .thenThrow(new ResourceNotFoundException("WorkflowVersion", PRIVATE));
         for (String path : new String[]{"/forms/public/", "/forms/public/test/"}) {
             mvc.perform(get(path + PRIVATE))
                     .andExpect(status().isNotFound())
@@ -58,7 +61,7 @@ class PublicFormErrorDisclosureTest {
                     .andExpect(content().string(not(containsString(PRIVATE))));
         }
         verify(forms).getPublicForm(PRIVATE, FormEnvironment.PROD);
-        verify(forms).getPublicForm(PRIVATE, FormEnvironment.TEST);
+        verify(forms).getPublicForm(eq(PRIVATE), eq(FormEnvironment.TEST), any(HttpServletRequest.class));
         assertFalse(output.getAll().contains(PRIVATE));
     }
 
@@ -68,6 +71,11 @@ class PublicFormErrorDisclosureTest {
                 .thenThrow(new ValidationException("Form is processing, retry shortly " + PRIVATE, Map.of("answer", PRIVATE)));
         when(forms.submitStep(eq("sample"), any(FormEnvironment.class), any(FormSubmitRequest.class)))
                 .thenThrow(new ValidationException("Invalid session " + PRIVATE));
+        when(forms.submitLanding(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class),
+                any(HttpServletRequest.class)))
+                .thenThrow(new ValidationException("Form is processing, retry shortly " + PRIVATE, Map.of("answer", PRIVATE)));
+        when(forms.submitStep(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class),
+                any(HttpServletRequest.class))).thenThrow(new ValidationException("Invalid session " + PRIVATE));
         for (String path : new String[]{"/forms/public/sample/submit", "/forms/public/test/sample/submit"}) {
             for (String body : new String[]{"{\"answers\":{\"field\":\"" + PRIVATE + "\"}}",
                     "{\"sessionToken\":\"" + PRIVATE + "\",\"answers\":{}}"}) {
@@ -80,8 +88,12 @@ class PublicFormErrorDisclosureTest {
                         .andExpect(content().string(not(containsString(PRIVATE))));
             }
         }
-        verify(forms, times(2)).submitLanding(eq("sample"), any(FormEnvironment.class), any(FormSubmitRequest.class));
-        verify(forms, times(2)).submitStep(eq("sample"), any(FormEnvironment.class), any(FormSubmitRequest.class));
+        verify(forms).submitLanding(eq("sample"), eq(FormEnvironment.PROD), any(FormSubmitRequest.class));
+        verify(forms).submitLanding(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class),
+                any(HttpServletRequest.class));
+        verify(forms).submitStep(eq("sample"), eq(FormEnvironment.PROD), any(FormSubmitRequest.class));
+        verify(forms).submitStep(eq("sample"), eq(FormEnvironment.TEST), any(FormSubmitRequest.class),
+                any(HttpServletRequest.class));
         assertFalse(output.getAll().contains(PRIVATE));
     }
 

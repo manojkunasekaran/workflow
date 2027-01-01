@@ -157,6 +157,19 @@ class OriginCheckFilterTest {
     }
 
     @Test
+    void sharedSourcePolicyChecksOriginOrRefererAtResolvedIngress() {
+        OriginCheckFilter.TrustedOrigins policy = new OriginCheckFilter.TrustedOrigins(List.of("https://partner.example"));
+        MockHttpServletRequest request = cookiePost("/forms/public/test/slug/submit");
+        request.addHeader("Referer", "https://" + SITE + "/forms");
+        assertTrue(policy.allows(request));
+        request.addHeader("Origin", "null");
+        assertTrue(!policy.allows(request));
+        MockHttpServletRequest configured = cookiePost("/forms/public/test/slug/submit");
+        configured.addHeader("Origin", "https://partner.example");
+        assertTrue(policy.allows(configured));
+    }
+
+    @Test
     void allowedOriginsMustBeBareOrigins() {
         assertThrows(IllegalArgumentException.class,
                 () -> filter(List.of("https://partner.example/path")));

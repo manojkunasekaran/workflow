@@ -34,6 +34,8 @@ import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 import com.app.persistence.repository.WorkflowVersionRepository;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import jakarta.servlet.http.HttpServletRequest;
+import com.app.common.exception.UnauthorizedException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -50,6 +52,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -65,6 +69,8 @@ class FormPublicOrchestrationServiceTest {
     @Mock private FormStepResponseService formStepResponseService;
     @Mock private FormSubmissionStoreService submissionStoreService;
 
+    @Mock private TestFormAccessGuard testFormAccessGuard;
+
     private FormPublicOrchestrationService service;
 
     @BeforeEach
@@ -79,7 +85,8 @@ class FormPublicOrchestrationServiceTest {
                 executionService,
                 sessionTokenService,
                 formStepResponseService,
-                submissionStoreService);
+                submissionStoreService,
+                testFormAccessGuard);
     }
 
     @Test
@@ -166,7 +173,9 @@ class FormPublicOrchestrationServiceTest {
 
         FormSubmitRequest req = new FormSubmitRequest();
         req.setAnswers(Map.of("email", "bob@example.com"));
-        service.submitLanding("intake", FormEnvironment.TEST, req);
+        HttpServletRequest servletRequest = mock(HttpServletRequest.class);
+        when(testFormAccessGuard.requireOrganization(servletRequest, true)).thenReturn("org-1");
+        service.submitLanding("intake", FormEnvironment.TEST, req, servletRequest);
 
         verify(executionService).triggerExecutionForOrganization(
                 eq("wf-1"), eq("org-1"), any(), eq(ExecutionType.ASYNC), eq(TriggerType.FORM), isNull());
@@ -229,6 +238,39 @@ class FormPublicOrchestrationServiceTest {
 
         assertThat(stepResp.getNext().getWorkflowName()).isEqualTo("V1");
         verify(versionRepository).findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "wf-1", 1);
+    }
+
+    @Test
+    void testRoutesDeniedBeforeLookupOrDispatchWithNoSignedInAuthority() {
+        when(testFormAccessGuard.requireOrganization(null, false)).thenThrow(new UnauthorizedException("Sign in required."));
+        when(testFormAccessGuard.requireOrganization(null, true)).thenThrow(new UnauthorizedException("Sign in required."));
+        FormSubmitRequest request = new FormSubmitRequest();
+        assertThrows(UnauthorizedException.class, () -> service.getPublicForm("intake", FormEnvironment.TEST));
+        assertThrows(UnauthorizedException.class, () -> service.submitLanding("intake", FormEnvironment.TEST, request));
+        assertThrows(UnauthorizedException.class, () -> service.submitStep("intake", FormEnvironment.TEST, request));
+        verifyNoInteractions(registrationRepository, definitionRepository, executionService, executionRepository,
+                sessionTokenService, submissionStoreService, formStepResponseService);
+    }
+
+    @Test
+    void signedInMemberCannotReadOrSubmitForeignTestRegistration() {
+        HttpServletRequest servletRequest = mock(HttpServletRequest.class);
+        when(testFormAccessGuard.requireOrganization(servletRequest, false)).thenReturn("org-1");
+        when(testFormAccessGuard.requireOrganization(servletRequest, true)).thenReturn("org-1");
+        FormRegistrationEntity reg = new FormRegistrationEntity();
+        reg.setOrganizationId("org-2");
+        reg.setWorkflowDefinitionId("wf-2");
+        reg.setEnvironment(FormEnvironment.TEST);
+        reg.setActive(true);
+        reg.setSlug(FormSlugUtils.registrationSlug("intake", FormEnvironment.TEST));
+        when(registrationRepository.findByEnvironmentAndSlugAndActiveTrue(FormEnvironment.TEST, reg.getSlug()))
+                .thenReturn(Optional.of(reg));
+        FormSubmitRequest request = new FormSubmitRequest();
+        assertThrows(ResourceNotFoundException.class, () -> service.getPublicForm("intake", FormEnvironment.TEST, servletRequest));
+        assertThrows(ResourceNotFoundException.class, () -> service.submitLanding("intake", FormEnvironment.TEST, request, servletRequest));
+        assertThrows(ResourceNotFoundException.class, () -> service.submitStep("intake", FormEnvironment.TEST, request, servletRequest));
+        verifyNoInteractions(definitionRepository, executionService, executionRepository, sessionTokenService,
+                submissionStoreService, formStepResponseService);
     }
 
     private WorkflowDefinition formWorkflow(

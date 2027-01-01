@@ -34,6 +34,7 @@ import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 import com.app.persistence.repository.WorkflowVersionRepository;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -57,9 +58,14 @@ public class FormPublicOrchestrationService {
     private final FormSessionTokenService sessionTokenService;
     private final FormStepResponseService formStepResponseService;
     private final FormSubmissionStoreService submissionStoreService;
+    private final TestFormAccessGuard testFormAccessGuard;
 
     public FormPublicViewDto getPublicForm(String slug, FormEnvironment environment) {
-        ResolvedForm resolved = resolveActiveRegistration(slug, environment);
+        return getPublicForm(slug, environment, null);
+    }
+
+    public FormPublicViewDto getPublicForm(String slug, FormEnvironment environment, HttpServletRequest request) {
+        ResolvedForm resolved = resolveActiveRegistration(slug, environment, request, false);
         WorkflowDefinition definition = loadDefinition(resolved.registration(), environment);
         FormTriggerConfig form = requireFormTrigger(definition).getForm();
 
@@ -76,8 +82,19 @@ public class FormPublicOrchestrationService {
     }
 
     public FormSubmitResponse submitLanding(String slug, FormEnvironment environment, FormSubmitRequest request) {
-        executionService.requireLegacyRootIngressAvailable();
-        ResolvedForm resolved = resolveActiveRegistration(slug, environment);
+        return submitLanding(slug, environment, request, null);
+    }
+
+    public FormSubmitResponse submitLanding(String slug, FormEnvironment environment, FormSubmitRequest request,
+                                            HttpServletRequest servletRequest) {
+        // Preserve existing PROD admission ordering; authorize TEST before checking runtime state.
+        if (environment != FormEnvironment.TEST) {
+            executionService.requireLegacyRootIngressAvailable();
+        }
+        ResolvedForm resolved = resolveActiveRegistration(slug, environment, servletRequest, true);
+        if (environment == FormEnvironment.TEST) {
+            executionService.requireLegacyRootIngressAvailable();
+        }
         WorkflowDefinition definition = loadDefinition(resolved.registration(), environment);
         FormTriggerConfig form = requireFormTrigger(definition).getForm();
         FormPageDefinition landing = form.getLandingPage().firstPage();
@@ -115,13 +132,22 @@ public class FormPublicOrchestrationService {
     }
 
     public FormSubmitResponse submitStep(String slug, FormEnvironment environment, FormSubmitRequest request) {
-        ResolvedForm resolved = resolveActiveRegistration(slug, environment);
+        return submitStep(slug, environment, request, null);
+    }
+
+    public FormSubmitResponse submitStep(String slug, FormEnvironment environment, FormSubmitRequest request,
+                                         HttpServletRequest servletRequest) {
+        ResolvedForm resolved = resolveActiveRegistration(slug, environment, servletRequest, true);
         FormSessionTokenService.ParsedFormSession session =
                 sessionTokenService.parseAndValidate(resolved.registration().getSessionSigningSecret(), request.getSessionToken());
 
         WorkflowExecution execution = executionRepository.findById(session.executionId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", session.executionId()));
         if (!resolved.registration().getOrganizationId().equals(execution.getOrganizationId())) {
+            throw new ValidationException("Invalid form session");
+        }
+        if (environment == FormEnvironment.TEST
+                && !resolved.registration().getWorkflowDefinitionId().equals(execution.getWorkflowDefinitionId())) {
             throw new ValidationException("Invalid form session");
         }
         if (!WorkflowExecutionStatus.PAUSED.equals(execution.getStatus())) {
@@ -326,6 +352,10 @@ public class FormPublicOrchestrationService {
     private WorkflowDefinition loadDefinition(FormRegistrationEntity registration, FormEnvironment environment) {
         WorkflowDefinition draft = definitionRepository.findById(registration.getWorkflowDefinitionId())
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowDefinition", registration.getWorkflowDefinitionId()));
+        if (environment == FormEnvironment.TEST
+                && !registration.getOrganizationId().equals(draft.getOrganizationId())) {
+            throw new ResourceNotFoundException("FormRegistration", registration.getSlug());
+        }
         if (environment == FormEnvironment.TEST || draft.getStatus() == null) {
             return draft;
         }
@@ -340,11 +370,23 @@ public class FormPublicOrchestrationService {
                         "WorkflowVersion", draft.getId() + "@v" + draft.getPublishedVersion()));
     }
 
-    private ResolvedForm resolveActiveRegistration(String slug, FormEnvironment environment) {
+    private ResolvedForm resolveActiveRegistration(String slug, FormEnvironment environment,
+                                                   HttpServletRequest request, boolean submission) {
+        String testOrganization = environment == FormEnvironment.TEST
+                ? testFormAccessGuard.requireOrganization(request, submission) : null;
         String registrationSlug = FormSlugUtils.registrationSlug(slug, environment);
         FormRegistrationEntity registration = registrationRepository
                 .findByEnvironmentAndSlugAndActiveTrue(environment, registrationSlug)
                 .orElseThrow(() -> new ResourceNotFoundException("FormRegistration", slug));
+        if (environment == FormEnvironment.TEST
+                && (!testOrganization.equals(registration.getOrganizationId())
+                    || registration.getEnvironment() != FormEnvironment.TEST
+                    || !registration.isActive() || !registrationSlug.equals(registration.getSlug())
+                    || registration.getWorkflowDefinitionId() == null
+                    || registration.getWorkflowDefinitionId().isBlank())) {
+            // A valid member cannot distinguish a foreign registration from a missing form.
+            throw new ResourceNotFoundException("FormRegistration", slug);
+        }
         return new ResolvedForm(registration);
     }
 
