@@ -53,6 +53,9 @@ public class RateLimitProperties {
         rules.add(new RateLimitRule("webhook",
                 List.of("/webhook-events/**"),
                 RateLimitKeyType.CLIENT_IP_AND_RESOURCE, 240, 120, Duration.ofMinutes(1)));
+        // Anonymous external TEST link reads must be keyed only by client IP, never raw bearer or slug.
+        rules.add(new RateLimitRule("test-share-landing", List.of("/forms/public/test-share/landing/**"),
+                RateLimitKeyType.CLIENT_IP, 60, 60, Duration.ofMinutes(1)));
         rules.add(new RateLimitRule("api",
                 List.of("/**"),
                 RateLimitKeyType.SESSION_OR_CLIENT_IP, 600, 600, Duration.ofMinutes(1)));

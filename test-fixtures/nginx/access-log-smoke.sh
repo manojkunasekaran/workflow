@@ -61,7 +61,7 @@ def request(method, path, body=None):
     try:
         conn.request(method, path, body=body, headers=headers)
         response = conn.getresponse()
-        result = (response.status, response.getheader("X-Synthetic-Request-ID"))
+        result = (response.status, response.getheader("X-Synthetic-Request-ID"), response.getheader("Referrer-Policy"))
         response.read()
         return result
     finally:
@@ -81,6 +81,8 @@ query = "?code=" + secrets[1]
 tests = [
     ("GET", "/rest/forms/public/" + secrets[0] + query, "form_public_api", 204),
     ("POST", "/rest/forms/public/test/" + secrets[0] + "/submit" + query, "form_test_api", 204),
+    ("GET", "/rest/forms/public/test-share/landing/" + secrets[0] + query, "form_test_share_api", 204),
+    ("POST", "/rest/forms/public/test-share/submit" + query, "form_public_api", 204),
     ("POST", "/rest/webhook-events/" + secrets[0] + query, "webhook_api", 204),
     ("GET", "/rest/auth/callback" + query, "auth_api", 204),
     ("GET", "/rest/oauth/callback" + query, "oauth_api", 204),
@@ -91,14 +93,15 @@ tests = [
 ]
 correlations = {}
 for method, path, route, expected_status in tests:
-    status, request_id = request(method, path, secrets[7] if method == "POST" else None)
+    status, request_id, referrer_policy = request(method, path, secrets[7] if method == "POST" else None)
+    assert referrer_policy == ("no-referrer" if route == "form_test_share_api" else "strict-origin-when-cross-origin"), route
     assert status == expected_status, (route, status)
     if expected_status == 204:
         assert request_id and re.fullmatch("[a-f0-9]{32}", request_id)
         assert request_id not in correlations, "Generated request ID reused"
         correlations[request_id] = route
 
-extension_status, _ = request(secrets[8], "/rest/unrecognized/" + secrets[0] + query)
+extension_status, _, _ = request(secrets[8], "/rest/unrecognized/" + secrets[0] + query)
 assert extension_status in (204, 400, 405, 501), "Unexpected extension-method handling"
 
 # Official Nginx image routes access logs to stdout, diagnostics to stderr.

@@ -17,6 +17,7 @@ import ConnectorBuilderPage from '@/features/settings/connectors/ConnectorBuilde
 import CredentialsPage from '@/features/credentials/CredentialsPage';
 import OAuthCallbackPage from '@/features/oauth/OAuthCallbackPage';
 import PublicFormPage from '@/features/forms/PublicFormPage';
+import ExternalTestLandingPage from '@/features/forms/ExternalTestLandingPage';
 import IntegrationDetailPage from '@/features/integrations/IntegrationDetailPage';
 import McpServerPage from '@/features/mcp/McpServerPage';
 import LoginPage from '@/features/auth/LoginPage';
@@ -27,6 +28,10 @@ const router = createBrowserRouter([
     {
         path: '/oauth-callback',
         element: <OAuthCallbackPage />,
+    },
+    {
+        path: '/f/test-share/:slug',
+        element: <ExternalTestLandingPage />,
     },
     {
         path: '/f/:slug',

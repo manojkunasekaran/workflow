@@ -194,6 +194,9 @@ jobs:
       - name: Strict lint for Studio task catalog and node UX
         run: yarn eslint src/features/workflow-studio/StudioTaskCatalog.tsx src/features/workflow-studio/nodes/TaskNode.tsx src/features/workflow-studio/__tests__/StudioTaskCatalog.test.tsx --max-warnings 0
 
+      - name: Strict lint for external TEST landing
+        run: yarn eslint src/App.tsx src/main.tsx src/api/externalTestLandingApi.ts src/features/forms/ExternalTestLandingPage.tsx src/features/forms/lib/externalTestShareEntry.ts src/features/forms/__tests__/ExternalTestLandingPage.test.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

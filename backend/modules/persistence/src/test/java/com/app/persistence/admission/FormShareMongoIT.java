@@ -416,6 +416,26 @@ class FormShareMongoIT {
                 var editedLanding = store.readLanding("example", edited.bearer(), newLandingOperation());
                 assertEquals(Decision.ACCESS_AUTHORIZED, editedLanding.decision());
                 assertEquals("Edited draft", editedLanding.landing().workflowName());
+                // Exercise the public server adapter against the same real Mongo store,
+                // not a mocked DTO or a post-commit read of the graph.
+                var externalReader = new ExternalTestFormLandingReader(client, name, key,
+                        Clock.fixed(now, ZoneOffset.UTC));
+                long facadeEvents = journal.countDocuments(), facadeDelivery = delivery.countDocuments();
+                var external = externalReader.read("example", edited.bearer());
+                assertEquals(ExternalTestFormLandingReader.Status.AVAILABLE, external.status());
+                assertEquals("Edited draft", external.view().workflowName());
+                String publicJson = new ObjectMapper().writeValueAsString(external.view());
+                assertFalse(publicJson.contains(editedSnapshot));
+                assertFalse(publicJson.contains(edited.metadata().shareId()));
+                assertFalse(publicJson.contains(edited.bearer()));
+                assertFalse(publicJson.contains("fixture-graph-secret"));
+                assertFalse(publicJson.contains("fixture-variable-secret"));
+                assertFalse(publicJson.contains("tokenHash"));
+                assertEquals(facadeEvents + 1, journal.countDocuments());
+                assertEquals(facadeDelivery + 1, delivery.countDocuments());
+                var wrongSlug = externalReader.read("other", edited.bearer());
+                assertEquals(ExternalTestFormLandingReader.Status.DENIED, wrongSlug.status());
+                assertNull(wrongSlug.view());
                 assertEquals(Decision.DENIED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
                 assertEquals(journal.countDocuments(), delivery.countDocuments());
             } finally {

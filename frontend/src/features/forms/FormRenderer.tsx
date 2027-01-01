@@ -213,6 +213,7 @@ export function FormRenderer({
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (disabled) return;
         setError(null);
         const validationError = validateFormPage(page, answers);
         if (validationError) {
