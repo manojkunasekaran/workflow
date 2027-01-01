@@ -22,6 +22,8 @@ import com.app.common.model.quota.ExecutionQuotaPolicy.Pool;
 import com.mongodb.ConnectionString;
 import com.app.common.model.dispatch.DispatchPublishPort;
 import com.app.messaging.dispatch.RabbitDispatchPublishPort;
+import com.app.messaging.dispatch.RabbitNativeDispatchDelivery;
+import com.app.common.model.dispatch.NativeDispatchDeliveryPort;
 import com.rabbitmq.client.ConnectionFactory;
 import java.util.concurrent.atomic.AtomicLong;
 import com.mongodb.client.ClientSession;
@@ -216,7 +218,7 @@ class DispatchPublisherMongoRabbitIT {
             String org=orgId.toHexString(),wf=workflow.toHexString(),hash="a".repeat(64);
             byte[] key=new byte[32];
             var hmac=new AdmissionHmac(key);
-            var policy=new ExecutionQuotaPolicy(1,ZoneId.of("UTC"),new ExecutionQuotaPolicy.Limits(2,2),
+            var policy=new ExecutionQuotaPolicy(1,ZoneId.of("UTC"),new ExecutionQuotaPolicy.Limits(3,3),
                     new ExecutionQuotaPolicy.Limits(0,0));
             var windows=CalendarQuotaWindows.at(policy,now);
             var daily=UsageBucketIdentity.document(hmac,org,Pool.PRODUCTION,"UTC",UsageBucketIdentity.Metric.DAILY,windows.daily());
@@ -262,7 +264,7 @@ class DispatchPublisherMongoRabbitIT {
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
                         .append("revision",1L).append("admissionSequence",0L).append("zone","UTC")
                         .append("concurrencyState","READY").append("concurrencyEpoch",1L).append("concurrencyCap",1L)
-                        .append("concurrencyInUse",0L).append("daily",2L).append("monthly",2L).append("testDaily",0L).append("testMonthly",0L));
+                        .append("concurrencyInUse",0L).append("daily",3L).append("monthly",3L).append("testDaily",0L).append("testMonthly",0L));
                 var guards=db.getCollection(ScopedSourceWriteFence.COLLECTION);
                 guards.insertMany(List.of(guard("actor:"+actor.toHexString()).append("state","PREPARED"),guard("org:"+org).append("state","PREPARED")));
                 for(var bucket:List.of(daily,monthly))
@@ -297,6 +299,8 @@ class DispatchPublisherMongoRabbitIT {
                 definitions.updateOne(eq("_id",workflow),set("publishedVersion",2));
                 var fresh=store.admit(new ManualRootAdmission.Command(context,wf,null,"second-request"));
                 assertEquals(ManualRootAdmission.Decision.ACCEPTED,fresh.decision());
+                var unknown=store.admit(new ManualRootAdmission.Command(context,wf,null,"third-request"));
+                assertEquals(ManualRootAdmission.Decision.ACCEPTED,unknown.decision());
                 db.getCollection(SCHEMA).insertOne(DispatchOutboxStore.preparationMarker());
                 db.getCollection(SCHEMA).insertOne(NativeExecutionClaimStore.preparationMarker());
                 db.getCollection(SCHEMA).insertOne(NativeExecutionClaimStore.terminalPreparationMarker());
@@ -318,13 +322,14 @@ class DispatchPublisherMongoRabbitIT {
                 factory.setUsername("wap_qa"); factory.setPassword("synthetic_fixture_only"); factory.setVirtualHost("wap_qa");
                 factory.setAutomaticRecoveryEnabled(false); factory.setTopologyRecoveryEnabled(false);
                 factory.setConnectionTimeout(5000); factory.setHandshakeTimeout(5000); factory.setChannelRpcTimeout(5000);
-                try(var connection=factory.newConnection("wap-native-claim");var channel=connection.createChannel()) {
-                    String exchange="qa.native.claim",queue="qa.native.claim.queue";
+                try(var connection=factory.newConnection("wap-native-claim")) {
+                    String exchange=RabbitNativeDispatchDelivery.EXCHANGE,queue=RabbitNativeDispatchDelivery.QUEUE;
+                    try(var channel=connection.createChannel()) {
                     channel.exchangeDeclare(exchange,"direct",true);
                     channel.queueDeclare(queue,true,false,false,null);
-                    channel.queueBind(queue,exchange,"routed");
-                    var publisher=new DispatchLeasePublisher(dispatchStore,new RabbitDispatchPublishPort(connection,exchange,"routed"),clock);
-                    for(var acceptedRoot:List.of(accepted,fresh)) {
+                    channel.queueBind(queue,exchange,RabbitNativeDispatchDelivery.ROUTING_KEY);
+                    var publisher=new DispatchLeasePublisher(dispatchStore,new RabbitDispatchPublishPort(connection,exchange,RabbitNativeDispatchDelivery.ROUTING_KEY),clock);
+                    for(var acceptedRoot:List.of(accepted,fresh,unknown)) {
                         var intent=new DispatchOutboxStore.Intent(org,acceptedRoot.executionId(),0);
                         assertEquals(DispatchLeasePublisher.Outcome.SENT,publisher.publish(
                                 dispatchStore.claim(intent,"publish").orElseThrow(),Duration.ofSeconds(10)));
@@ -396,32 +401,59 @@ class DispatchPublisherMongoRabbitIT {
                         try {assertEquals(expected,new String(opened,java.nio.charset.StandardCharsets.US_ASCII));}
                         finally {java.util.Arrays.fill(opened,(byte)0);}
                     }
-                    var nextLease=claims.claim(second,"worker-two").orElseThrow();
-                    // Actual policy-denied seal after durable prepare: freeze, no result, no release, no retry.
+                    var handler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(protection),Duration.ofHours(1),"real-handler");
+                    var adapter=new RabbitNativeDispatchDelivery(handler);
+                    // Same-length ciphertext modification must deny duplicate terminal ACK evidence, without opening secrets.
+                    var resultRow=results.getFirst();
+                    byte[] flipped=resultRow.get("ciphertext",Binary.class).getData().clone();
+                    flipped[0]^=1;
+                    db.getCollection(NativeExecutionClaimStore.RESULTS).updateOne(eq("_id",resultRow.get("_id")),set("ciphertext",new Binary(flipped)));
+                    assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
+                    db.getCollection(NativeExecutionClaimStore.RESULTS).replaceOne(eq("_id",resultRow.get("_id")),resultRow);
+                    assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,first));
+                    // No managed protection configured: stop before claim, with no slot or effect.
+                    var disabled=new NativeExecutionDeliveryHandler(claims,java.util.Optional.empty(),Duration.ofHours(1),"disabled-handler");
+                    assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,disabled.onDelivery(second));
+                    assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                    // Actual product handler claims, runs and seals the second broker delivery, then adapter ACKs.
+                    assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,next));
+                    assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                    assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                    // Actual policy-denied seal after durable prepare: no result, no release, no ACK.
+                    var third=channel.basicGet(queue,false);
+                    assertMessage(third,unknown.executionId());
+                    var thirdEnvelope=new com.fasterxml.jackson.databind.ObjectMapper().readValue(third.getBody(),DispatchPublishPort.Envelope.class);
                     var denied=new ClassifiedPayloadProtection(keys);
-                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.RECONCILIATION_REQUIRED,
-                            claims.complete(nextLease,denied,Duration.ofHours(1)));
-                    assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
-                            claims.complete(nextLease,protection,Duration.ofHours(1)));
+                    var deniedHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(denied),Duration.ofHours(1),"denied");
+                    var deniedAdapter=new RabbitNativeDispatchDelivery(deniedHandler);
+                    assertEquals(RabbitNativeDispatchDelivery.Outcome.STOP_ACK_UNCONFIRMED,deniedAdapter.handle(channel,third));
+                    // Handler does not republish; explicit read-only duplicate classification remains denied after expiry.
+                    assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
                     clock.advance(Duration.ofMinutes(2));
-                    assertTrue(claims.claim(actual,"expired-no-recovery").isEmpty());
-                    assertTrue(claims.claim(second,"held-slot-no-recovery").isEmpty());
-                    assertNotEquals(NativeExecutionClaimStore.CompletionOutcome.COMPLETED,
-                            claims.complete(nextLease,protection,Duration.ofHours(1)));
-                    // Fixture deliberately never ACKs; this isn't the production consumer boundary.
+                    assertFalse(claims.verifiesCompletedDuplicate(thirdEnvelope));
+                    // Stop channel after the unconfirmed delivery. It requeues under Rabbit semantics;
+                    // this fixture does not run an automatic resubscribe or retry loop.
+                    }
+                    try(var inspect=connection.createChannel()) {
+                        var requeued=inspect.basicGet(queue,false);
+                        assertMessage(requeued,unknown.executionId());
+                        assertTrue(requeued.getEnvelope().isRedeliver());
+                        assertNull(inspect.basicGet(queue,false));
+                    }
                 }
                 assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
-                assertEquals("RUNNING",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
-                assertEquals("EFFECT_PREPARED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("nativeAttemptState"));
-                assertEquals(2L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                assertEquals("RUNNING",db.getCollection(ROOTS).find(eq("_id",unknown.executionId())).first().getString("status"));
+                assertEquals("EFFECT_PREPARED",db.getCollection(ROOTS).find(eq("_id",unknown.executionId())).first().getString("nativeAttemptState"));
+                assertEquals(3L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
                 assertEquals("RELEASED",db.getCollection(NativeExecutionClaimStore.SLOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
-                assertEquals("HELD",db.getCollection(NativeExecutionClaimStore.SLOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                assertEquals("HELD",db.getCollection(NativeExecutionClaimStore.SLOTS).find(eq("_id",unknown.executionId())).first().getString("status"));
                 assertEquals(1L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
-                assertEquals(7L,db.getCollection(JOURNAL).countDocuments());
-                assertEquals(7L,db.getCollection(DELIVERY).countDocuments());
-                assertEquals(2L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
-                assertEquals(2L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE).find(eq("_id",daily.get("_id"))).first()));
-                System.out.println("PASS: actual manual root, Rabbit delivery, historical deterministic graph, fenced claim, encrypted native results and terminal slot release, denied seal freezes; no ACK");
+                assertEquals(11L,db.getCollection(JOURNAL).countDocuments());
+                assertEquals(11L,db.getCollection(DELIVERY).countDocuments());
+                assertEquals(4L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
+                assertEquals(3L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE).find(eq("_id",daily.get("_id"))).first()));
+                System.out.println("PASS: actual manual roots, exact native Rabbit delivery, ciphertext-authenticated duplicate and fresh terminal ACK, denied seal requeues unacknowledged; no production consumer");
             } finally { db.drop(); }
         }
     }

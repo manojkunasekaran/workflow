@@ -18,6 +18,8 @@ import org.bson.types.ObjectId;
 import org.bson.types.Binary;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.Set;
 import org.springframework.data.mongodb.core.MongoTemplate;
 
 import java.time.Clock;
@@ -104,7 +106,8 @@ final class NativeExecutionClaimStore {
                     || root.containsKey("workerOwner") || root.containsKey("workerLeaseUntil")
                     || root.containsKey("workerAttempt") || root.containsKey("nativeTaskIds")
                     || root.containsKey("nativeSnapshotId") || root.containsKey("nativeSourceDigest")
-                    || root.containsKey("nativeAttemptState")
+                    || root.containsKey("nativeAttemptState") || root.containsKey("nativeTerminalEvidenceDigest")
+                    || root.containsKey("nativeTerminalOwner") || root.containsKey("nativeTerminalPolicyRevision")
                     || root.containsKey("concurrencySlotHeld") || root.containsKey("concurrencySlotEpoch")
                     || root.get("targetTaskId")!=null || !(root.get("organizationId") instanceof String org) || !opaque(org)
                     || !(root.get("workflowId") instanceof String workflow) || !opaque(workflow)
@@ -221,7 +224,7 @@ final class NativeExecutionClaimStore {
         return hmac.digest(parts.toArray(String[]::new));
     }
 
-    private record Prepared(WorkflowVersion snapshot,String digest,String admittedActor,long slotEpoch,long policyRevision) {
+    private record Prepared(WorkflowVersion snapshot,String digest,String admittedActor,String admissionId,long slotEpoch,long policyRevision) {
         @Override public String toString(){return "NativePrepared[redacted]";}
     }
 
@@ -253,7 +256,7 @@ final class NativeExecutionClaimStore {
                         combine(set("nativeAttemptState","EFFECT_PREPARED"),set("nativeInvocation",invocation),
                                 set("nativePreparedAt",written),set("updatedAt",written))).getModifiedCount()==1L);
                 terminalAudit(session,lease,"NATIVE_EFFECT_PREPARED","native-effect-prepared-event-v1",state.policyRevision(),
-                        written,0);
+                        written,0,null);
                 return Optional.of(state);
             });
             if(!(prepared instanceof AdmissionTransactionRunner.Committed<Optional<Prepared>> committed))
@@ -293,7 +296,7 @@ final class NativeExecutionClaimStore {
                 if(exact.isEmpty())return false;
                 var latest=exact.orElseThrow();
                 if(!state.digest().equals(latest.digest()) || state.slotEpoch()!=latest.slotEpoch()
-                        || !state.admittedActor().equals(latest.admittedActor())
+                        || !state.admittedActor().equals(latest.admittedActor()) || !state.admissionId().equals(latest.admissionId())
                         || results.size()!=lease.taskIds().size())return false;
                 Date written=Date.from(clock.instant());
                 if(!lease.expiresAt().isAfter(written.toInstant()) || !expiry.after(written))return false;
@@ -315,14 +318,21 @@ final class NativeExecutionClaimStore {
                         combine(set("status","RELEASED"),set("releasedAt",written),
                                 set("releasePolicyRevision",latest.policyRevision()),set("releaseEvidenceKind","NATIVE_CLASSIFIED_TERMINAL_V1")))
                         .getModifiedCount()==1L);
-                // The ciphertext and terminal state belong to the same all-or-nothing transaction.
-                for(var row:results)resultRows.insertOne(session,new Document(row).append("completedAt",written));
+                // Authenticate exact encrypted evidence separately from encryption. This supports
+                // read-only duplicate delivery verification without opening classified payloads.
+                var completedRows=results.stream().map(row->new Document(row).append("completedAt",written)).toList();
+                String terminalDigest=terminalDigest(lease,state.digest(),latest.admissionId(),latest.admittedActor(),invocation,latest.slotEpoch(),
+                        latest.policyRevision(),written,completedRows,now);
+                require(terminalDigest!=null);
+                for(var row:completedRows)resultRows.insertOne(session,row);
                 require(db.getCollection(ROOTS).updateOne(session,active(lease,"EFFECT_PREPARED",invocation,written),
                         combine(set("status","COMPLETED"),set("nativeAttemptState","COMPLETED"),set("nativeResultCount",results.size()),
                                 set("concurrencySlotHeld",false),set("endTime",written),set("updatedAt",written),
+                                set("nativeTerminalOwner",lease.owner()),set("nativeTerminalPolicyRevision",latest.policyRevision()),
+                                set("nativeTerminalEvidenceDigest",terminalDigest),
                                 unset("workerOwner"),unset("workerLeaseUntil"))).getModifiedCount()==1L);
                 terminalAudit(session,lease,"NATIVE_EXECUTION_COMPLETED","native-execution-completed-event-v1",latest.policyRevision(),
-                        written,results.size());
+                        written,results.size(),terminalDigest);
                 return true;
             });
             return terminal instanceof AdmissionTransactionRunner.Committed<Boolean> finished && Boolean.TRUE.equals(finished.value())
@@ -392,7 +402,7 @@ final class NativeExecutionClaimStore {
                 || !snapshot.getId().equals(root.get("nativeSnapshotId")))return Optional.empty();
         String digest=sourceDigest(lease.pin(),snapshot);
         if(!digest.equals(root.get("nativeSourceDigest")))return Optional.empty();
-        return Optional.of(new Prepared(snapshot,digest,actor,epoch,revision));
+        return Optional.of(new Prepared(snapshot,digest,actor,admission,epoch,revision));
     }
 
     private boolean hasAuditEvidence(ClientSession session,Lease lease,String action,String eventKey) {
@@ -433,9 +443,9 @@ final class NativeExecutionClaimStore {
                 ClassifiedPayloadProtection.Classification.CLASSIFIED_WORKFLOW_DATA,ClassifiedPayloadProtection.Purpose.WORKFLOW_RECOVERY);
     }
 
-    private void terminalAudit(ClientSession session,Lease lease,String action,String domain,long revision,Date written,int resultCount) {
+    private void terminalAudit(ClientSession session,Lease lease,String action,String domain,long revision,Date written,int resultCount,String terminalDigest) {
         String eventId=UUID.randomUUID().toString();
-        db.getCollection(JOURNAL).insertOne(session,new Document("_id",eventId).append("eventId",eventId)
+        var auditEvent=new Document("_id",eventId).append("eventId",eventId)
                 .append("schemaVersion",1).append("partitionType","VERIFIED_ORG").append("partitionScopeId",lease.organizationId())
                 .append("organizationId",lease.organizationId()).append("operationEventKey",hmac.digest(domain,lease.organizationId(),
                         lease.executionId(),"0",Long.toString(lease.fence()),Long.toString(lease.attempt())))
@@ -445,12 +455,165 @@ final class NativeExecutionClaimStore {
                 .append("rootRunId",lease.executionId()).append("workflowId",lease.pin().definitionId()).append("workflowVersion",lease.pin().version())
                 .append("wakeGeneration",0L).append("workerFence",lease.fence()).append("workerAttempt",lease.attempt())
                 .append("outcome","ACCEPTED").append("effectClassification","DETERMINISTIC_LOCAL_SHA256").append("resultCount",resultCount)
-                .append("policyVersion",revision).append("occurredAt",written).append("recordedAt",written));
+                .append("policyVersion",revision).append("occurredAt",written).append("recordedAt",written);
+        if(terminalDigest!=null)auditEvent.append("terminalEvidenceDigest",terminalDigest);
+        db.getCollection(JOURNAL).insertOne(session,auditEvent);
         db.getCollection(DELIVERY).insertOne(session,new Document("_id",eventId).append("schemaVersion",1)
                 .append("partitionType","VERIFIED_ORG").append("partitionScopeId",lease.organizationId()).append("eventId",eventId)
                 .append("sinkId","CANONICAL_PROJECTION").append("status","PENDING").append("dueAt",written)
                 .append("attempts",0L).append("publisherFence",0L));
     }
+
+    /** Verify terminal prerequisites before any new claim. No automatic schema/key provisioning. */
+    boolean deliveryPrepared(){
+        try {
+            requireIndexes(); requireResultCollection();
+            var result=runner.run((session,now)->{
+                var markers=db.getCollection(SCHEMA);
+                return preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
+                        && terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
+                        && AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
+                        && DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first());
+            });
+            return result instanceof AdmissionTransactionRunner.Committed<Boolean> committed && Boolean.TRUE.equals(committed.value());
+        } catch(RuntimeException unavailable){return false;}
+    }
+
+    /** A duplicate is acknowledged only with verified durable terminal evidence, never merely COMPLETED status. */
+    boolean verifiesCompletedDuplicate(Envelope envelope) {
+        if(envelope==null || envelope.wakeGeneration()!=0 || !uuid(envelope.executionId()))return false;
+        try {
+            requireIndexes(); requireResultCollection();
+            var result=runner.run((session,now)->{
+                var markers=db.getCollection(SCHEMA);
+                if(!preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
+                        || !terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
+                        || !AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
+                        || !DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first()))return false;
+                String id=envelope.executionId();
+                var root=db.getCollection(ROOTS).find(session,eq("_id",id)).first();
+                if(root==null || !"COMPLETED".equals(root.get("status")) || !"COMPLETED".equals(root.get("nativeAttemptState"))
+                        || !"ASYNC".equals(root.get("executionType")) || !"MANUAL".equals(root.get("triggeredBy"))
+                        || !"PRODUCTION".equals(root.get("pool")) || !Boolean.FALSE.equals(root.get("concurrencySlotHeld"))
+                        || root.containsKey("workerOwner") || root.containsKey("workerLeaseUntil")
+                        || !Long.valueOf(0).equals(root.get("wakeGeneration")) || !Long.valueOf(1).equals(root.get("workerFence"))
+                        || !Long.valueOf(1).equals(root.get("workerAttempt"))
+                        || !(root.get("organizationId") instanceof String org) || !opaque(org)
+                        || !(root.get("workflowDefinitionId") instanceof String definition) || !opaque(definition)
+                        || !definition.equals(root.get("workflowId"))
+                        || !(root.get("workflowVersion") instanceof Integer version) || version<1
+                        || !(root.get("admissionId") instanceof String admission) || !hexDigest(admission)
+                        || !(root.get("createdBy") instanceof String actor) || !actor.matches("[0-9a-f]{24}")
+                        || !(root.get("nativeTerminalOwner") instanceof String owner) || !opaque(owner)
+                        || !(root.get("nativeTerminalPolicyRevision") instanceof Long revision) || revision<1
+                        || !(root.get("nativeInvocation") instanceof String invocation) || !uuid(invocation)
+                        || !(root.get("nativeSourceDigest") instanceof String source) || !hexDigest(source)
+                        || !(root.get("nativeTerminalEvidenceDigest") instanceof String storedDigest) || !hexDigest(storedDigest)
+                        || !(root.get("concurrencySlotEpoch") instanceof Long epoch) || epoch<1
+                        || !(root.get("endTime") instanceof Date end) || end.toInstant().isAfter(now)
+                        || !(root.get("nativePreparedAt") instanceof Date prepared) || prepared.after(end)
+                        || !(root.get("nativeResultCount") instanceof Integer count) || count<1
+                        || count>DurableLinearGraphValidator.MAX_STEPS)return false;
+                var ledger=db.getCollection(ADMISSIONS).find(session,eq("_id",admission)).first();
+                if(ledger==null || !org.equals(ledger.get("organizationId")) || !id.equals(ledger.get("rootExecutionId"))
+                        || !actor.equals(ledger.get("actorRef")) || !definition.equals(ledger.get("workflowDefinitionId"))
+                        || !definition.equals(ledger.get("workflowId")) || !Integer.valueOf(version).equals(ledger.get("workflowVersion"))
+                        || !"CHARGED".equals(ledger.get("quotaState")) || !"PRODUCTION".equals(ledger.get("pool"))
+                        || !"MANUAL_V1".equals(ledger.get("originNamespace"))
+                        || !(ledger.get("eventId") instanceof String admissionEvent) || !uuid(admissionEvent))return false;
+                var admissionAudit=db.getCollection(JOURNAL).find(session,eq("_id",admissionEvent)).first();
+                if(admissionAudit==null || !hmac.digest("accepted-event-v1",admission).equals(admissionAudit.get("operationEventKey"))
+                        || !org.equals(admissionAudit.get("organizationId")) || !id.equals(admissionAudit.get("rootRunId"))
+                        || !"ROOT_ADMISSION".equals(admissionAudit.get("action")) || !"ACCEPTED".equals(admissionAudit.get("outcome")))return false;
+                var dispatch=db.getCollection(DISPATCH).find(session,eq("_id",envelope.intentId())).first();
+                if(dispatch==null || !org.equals(dispatch.get("organizationId")) || !id.equals(dispatch.get("executionId"))
+                        || !Integer.valueOf(1).equals(dispatch.get("schemaVersion")) || !Long.valueOf(0).equals(dispatch.get("wakeGeneration"))
+                        || !"SENT".equals(dispatch.get("status")) || !(dispatch.get("sentAt") instanceof Date sent) || sent.after(prepared)
+                        || !(dispatch.get("publisherFence") instanceof Long publisherFence) || publisherFence<1
+                        || !(dispatch.get("attempts") instanceof Long dispatchAttempts) || dispatchAttempts<1
+                        || dispatch.containsKey("publisherOwner") || dispatch.containsKey("leaseUntil"))return false;
+                var slot=db.getCollection(SLOTS).find(session,eq("_id",id)).first();
+                if(slot==null || !"RELEASED".equals(slot.get("status")) || !org.equals(slot.get("organizationId"))
+                        || !id.equals(slot.get("rootExecutionId")) || !Long.valueOf(0).equals(slot.get("wakeGeneration"))
+                        || !Long.valueOf(1).equals(slot.get("workerFence")) || !Long.valueOf(1).equals(slot.get("workerAttempt"))
+                        || !Long.valueOf(epoch).equals(slot.get("inventoryEpoch")) || !Long.valueOf(revision).equals(slot.get("releasePolicyRevision"))
+                        || !end.equals(slot.get("releasedAt")) || !"NATIVE_CLASSIFIED_TERMINAL_V1".equals(slot.get("releaseEvidenceKind")))return false;
+                var pin=new Pin(org,definition,version);
+                var snapshot=resolver.resolveSnapshot(session,pin).orElse(null);
+                var plan=DurableLinearGraphValidator.validate(pin,snapshot);
+                if(plan.isEmpty() || !snapshot.getId().equals(root.get("nativeSnapshotId"))
+                        || !sourceDigest(pin,snapshot).equals(source) || !plan.orElseThrow().orderedTaskIds().equals(root.get("nativeTaskIds"))
+                        || plan.orElseThrow().orderedTaskIds().size()!=count)return false;
+                // Lease is reconstructed only as immutable identity for audit/result verification;
+                // it cannot be passed to a claim/effect function and grants no worker authority.
+                var terminalIdentity=new Lease(org,id,pin,plan.orElseThrow().orderedTaskIds(),owner,1L,1L,end.toInstant());
+                if(!hasAuditEvidence(session,terminalIdentity,"WORKER_CLAIM",hmac.digest("native-worker-claim-event-v1",org,id,"0","1"))
+                        || !hasAuditEvidence(session,terminalIdentity,"NATIVE_EFFECT_PREPARED",
+                            hmac.digest("native-effect-prepared-event-v1",org,id,"0","1","1"))
+                        || !hasAuditEvidence(session,terminalIdentity,"NATIVE_EXECUTION_COMPLETED",
+                            hmac.digest("native-execution-completed-event-v1",org,id,"0","1","1")))return false;
+                var terminalAudit=db.getCollection(JOURNAL).find(session,and(eq("partitionType","VERIFIED_ORG"),
+                        eq("partitionScopeId",org),eq("operationEventKey",hmac.digest("native-execution-completed-event-v1",org,id,"0","1","1"))))
+                        .hintString(EVENT_INDEX).first();
+                if(terminalAudit==null || !storedDigest.equals(terminalAudit.get("terminalEvidenceDigest"))
+                        || !Integer.valueOf(count).equals(terminalAudit.get("resultCount")) || !Long.valueOf(revision).equals(terminalAudit.get("policyVersion"))
+                        || !end.equals(terminalAudit.get("occurredAt")))return false;
+                var rows=db.getCollection(RESULTS).find(session,eq("rootExecutionId",id)).hintString(RESULT_INDEX)
+                        .sort(new Document("wakeGeneration",1).append("workerFence",1).append("workerAttempt",1).append("ordinal",1))
+                        .limit(DurableLinearGraphValidator.MAX_STEPS+1).maxTime(5,TimeUnit.SECONDS).into(new ArrayList<>());
+                if(rows.size()!=count)return false;
+                String expected=terminalDigest(terminalIdentity,source,admission,actor,invocation,epoch,revision,end,rows,now);
+                return expected!=null && java.security.MessageDigest.isEqual(storedDigest.getBytes(StandardCharsets.US_ASCII),
+                        expected.getBytes(StandardCharsets.US_ASCII));
+            });
+            return result instanceof AdmissionTransactionRunner.Committed<Boolean> committed && Boolean.TRUE.equals(committed.value());
+        } catch(RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private static final Set<String> RESULT_KEYS=Set.of("_id","schemaVersion","organizationId","rootExecutionId",
+            "workflowDefinitionId","workflowVersion","snapshotId","wakeGeneration","workerFence","workerAttempt","ordinal","taskRef",
+            "effectClassification","classification","purpose","formatVersion","keyVersion","wrappedDataKey","nonce","ciphertext","expiresAt","completedAt");
+
+    /** Authenticate exact ordinal ciphertext and terminal identity with the existing managed admission HMAC key. */
+    private String terminalDigest(Lease identity,String source,String admissionId,String admittedActor,String invocation,long epoch,long revision,
+                                  Date end,List<Document> rows,Instant now) {
+        var parts=new ArrayList<String>();
+        parts.addAll(List.of("native-terminal-evidence-v1",identity.organizationId(),identity.executionId(),
+                identity.pin().definitionId(),Integer.toString(identity.pin().version()),identity.owner(),source,admissionId,admittedActor,invocation,
+                "0",Long.toString(identity.fence()),Long.toString(identity.attempt()),Long.toString(epoch),Long.toString(revision),
+                Long.toString(end.getTime()),Integer.toString(rows.size())));
+        if(rows.size()!=identity.taskIds().size() || rows.isEmpty() || rows.size()>DurableLinearGraphValidator.MAX_STEPS)return null;
+        for(int ordinal=0;ordinal<rows.size();ordinal++){
+            var row=rows.get(ordinal); String task=identity.taskIds().get(ordinal);
+            String resultId=resultIdentity(identity,ordinal,task,source);
+            if(!RESULT_KEYS.equals(row.keySet()) || !resultId.equals(row.get("_id")) || !Integer.valueOf(1).equals(row.get("schemaVersion"))
+                    || !identity.organizationId().equals(row.get("organizationId")) || !identity.executionId().equals(row.get("rootExecutionId"))
+                    || !identity.pin().definitionId().equals(row.get("workflowDefinitionId")) || !Integer.valueOf(identity.pin().version()).equals(row.get("workflowVersion"))
+                    || !(row.get("snapshotId") instanceof String snapshotId) || !opaque(snapshotId)
+                    || !Long.valueOf(0).equals(row.get("wakeGeneration")) || !Long.valueOf(identity.fence()).equals(row.get("workerFence"))
+                    || !Long.valueOf(identity.attempt()).equals(row.get("workerAttempt")) || !Long.valueOf(ordinal).equals(row.get("ordinal"))
+                    || !task.equals(row.get("taskRef")) || !"DETERMINISTIC_LOCAL_SHA256".equals(row.get("effectClassification"))
+                    || !"CLASSIFIED_WORKFLOW_DATA".equals(row.get("classification")) || !"WORKFLOW_RECOVERY".equals(row.get("purpose"))
+                    || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("keyVersion") instanceof String key) || !opaque(key)
+                    || !(row.get("expiresAt") instanceof Date expiry) || !expiry.toInstant().isAfter(now) || !expiry.after(end)
+                    || Duration.between(end.toInstant(),expiry.toInstant()).compareTo(Duration.ofHours(24))>0 || !end.equals(row.get("completedAt")))
+                return null;
+            String wrapped=binaryEvidence(row.get("wrappedDataKey"),40,4096),nonce=binaryEvidence(row.get("nonce"),12,12),
+                    ciphertext=binaryEvidence(row.get("ciphertext"),80,80);
+            if(wrapped==null || nonce==null || ciphertext==null)return null;
+            parts.addAll(List.of(resultId,task,snapshotId,Integer.toString(ordinal),key,wrapped,nonce,ciphertext,Long.toString(expiry.getTime())));
+        }
+        return hmac.digest(parts.toArray(String[]::new));
+    }
+
+    private static String binaryEvidence(Object value,int minimum,int maximum){
+        if(!(value instanceof Binary bytes) || bytes.getType()!=0)return null;
+        byte[] data=bytes.getData();
+        return data.length>=minimum && data.length<=maximum?Base64.getEncoder().encodeToString(data):null;
+    }
+    private static boolean hexDigest(String value){return value!=null && value.matches("[0-9a-f]{64}");}
 
     private void requireResultCollection() {
         // No implicit collection/index provisioning on execution.
