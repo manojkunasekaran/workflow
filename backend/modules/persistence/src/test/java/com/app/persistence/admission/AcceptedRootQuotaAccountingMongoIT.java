@@ -74,7 +74,9 @@ class AcceptedRootQuotaAccountingMongoIT {
                         new com.mongodb.client.model.IndexOptions().unique(true));
                 db.getCollection(GUARDS).insertOne(new Document("_id", org).append("organizationId", org)
                         .append("state", "ACTIVE").append("quotaAccountingProtocol", 1)
-                        .append("continuityReady", false).append("revision", 1L).append("admissionSequence", 0L)
+                        .append("continuityReady", false).append("revision", 1L).append("admissionSequence", 0L).append("quotaReadSequence", 0L)
+                        .append("entitlementRevision", 1L).append("entitlementDaily", 1L).append("entitlementMonthly", 2L)
+                        .append("entitlementTestDaily", 2L).append("entitlementTestMonthly", 1L)
                         .append("zone", "UTC").append("daily", 1L).append("monthly", 2L)
                         .append("testDaily", 2L).append("testMonthly", 1L));
                 db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(
@@ -204,7 +206,9 @@ class AcceptedRootQuotaAccountingMongoIT {
                         new com.mongodb.client.model.IndexOptions().unique(true));
                 db.getCollection(GUARDS).insertOne(new Document("_id", org).append("organizationId", org)
                         .append("state", "ACTIVE").append("quotaAccountingProtocol", 1)
-                        .append("continuityReady", true).append("revision", 1L).append("admissionSequence", 0L)
+                        .append("continuityReady", true).append("revision", 1L).append("admissionSequence", 0L).append("quotaReadSequence", 0L)
+                        .append("entitlementRevision", 1L).append("entitlementDaily", 1L).append("entitlementMonthly", 1L)
+                        .append("entitlementTestDaily", 0L).append("entitlementTestMonthly", 0L)
                         .append("zone", "UTC").append("daily", 1L).append("monthly", 1L)
                         .append("testDaily", 0L).append("testMonthly", 0L));
                 db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(

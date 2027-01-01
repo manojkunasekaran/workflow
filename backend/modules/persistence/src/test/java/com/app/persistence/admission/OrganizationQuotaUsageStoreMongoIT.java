@@ -96,6 +96,8 @@ class OrganizationQuotaUsageStoreMongoIT {
                 db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
                         .append("revision",1L).append("admissionSequence",0L).append("quotaReadSequence",0L)
+                        .append("entitlementRevision",1L).append("entitlementDaily",3L).append("entitlementMonthly",4L)
+                        .append("entitlementTestDaily",Long.MAX_VALUE).append("entitlementTestMonthly",Long.MAX_VALUE)
                         .append("zone",policy.zone().getId()).append("daily",3L).append("monthly",4L)
                         .append("testDaily",Long.MAX_VALUE).append("testMonthly",Long.MAX_VALUE));
                 db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(

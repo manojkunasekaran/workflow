@@ -90,7 +90,8 @@ final class AcceptedRootPublication {
                     && "ASYNC".equals(root.get("executionType")) && "MANUAL".equals(root.get("triggeredBy"))
                     && Long.valueOf(0).equals(root.get("wakeGeneration")) && Long.valueOf(0).equals(root.get("workerFence"))
                     && root.get("targetTaskId")==null && ledger.get("quotaChargedAt") instanceof Date
-                    && ledger.get("policyRevision") instanceof Long && ledger.get("workflowVersion") instanceof Integer
+                    && ledger.get("policyRevision") instanceof Long && ledger.get("entitlementRevision") instanceof Long
+                    && ledger.get("workflowVersion") instanceof Integer
                     && ledger.get("workflowId") instanceof String && opaque(ledger.getString("workflowId")));
             Date time=ledger.getDate("quotaChargedAt");
             if (decision==AcceptedRootQuotaAccounting.Decision.CHARGED)
@@ -112,7 +113,8 @@ final class AcceptedRootPublication {
                     .append("resourceType","WORKFLOW_EXECUTION").append("resourceId",rootId)
                     .append("workflowId",ledger.getString("workflowId")).append("workflowVersion",ledger.getInteger("workflowVersion"))
                     .append("rootRunId",rootId).append("wakeGeneration",0L).append("outcome","ACCEPTED")
-                    .append("policyVersion",ledger.getLong("policyRevision")).append("occurredAt",time).append("recordedAt",time);
+                    .append("policyVersion",ledger.getLong("policyRevision")).append("entitlementVersion",ledger.getLong("entitlementRevision"))
+                    .append("occurredAt",time).append("recordedAt",time);
             Document delivery=new Document("_id",event).append("schemaVersion",1)
                     .append("partitionType","VERIFIED_ORG").append("partitionScopeId",org)
                     .append("eventId",event).append("sinkId","CANONICAL_PROJECTION")

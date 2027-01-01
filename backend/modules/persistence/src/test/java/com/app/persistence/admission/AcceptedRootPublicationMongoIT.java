@@ -79,7 +79,9 @@ class AcceptedRootPublicationMongoIT {
                         new IndexOptions().name(DISPATCH_INDEX).unique(true));
                 db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
-                        .append("revision",1L).append("admissionSequence",0L).append("zone","UTC")
+                        .append("revision",1L).append("admissionSequence",0L).append("quotaReadSequence",0L).append("zone","UTC")
+                        .append("entitlementRevision",1L).append("entitlementDaily",3L).append("entitlementMonthly",3L)
+                        .append("entitlementTestDaily",0L).append("entitlementTestMonthly",0L)
                         .append("daily",3L).append("monthly",3L).append("testDaily",0L).append("testMonthly",0L));
                 db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(
                         guard("actor:"+actor.toHexString()),guard("org:"+org)));

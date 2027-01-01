@@ -125,6 +125,7 @@ final class NativeExecutionClaimStore {
                     || !Integer.valueOf(1).equals(ledger.get("quotaAccountingProtocol"))
                     || !(ledger.get("quotaChargedAt") instanceof Date) || !(ledger.get("eventId") instanceof String acceptedEvent)
                     || !uuid(acceptedEvent) || !(ledger.get("policyRevision") instanceof Long policyRevision) || policyRevision<1
+                    || !(ledger.get("entitlementRevision") instanceof Long entitlementRevision) || entitlementRevision<1
                     || !(ledger.get("actorRef") instanceof String actor) || !actor.matches("[0-9a-f]{24}")
                     || !actor.equals(root.get("createdBy"))) return Optional.<Lease>empty();
             var event=db.getCollection(JOURNAL).find(session,eq("_id",acceptedEvent)).first();
@@ -135,7 +136,8 @@ final class NativeExecutionClaimStore {
                     || !"ACCEPTED".equals(event.get("outcome")) || !actor.equals(event.get("actorRef"))
                     || !executionId.equals(event.get("rootRunId")) || !workflow.equals(event.get("workflowId"))
                     || !Integer.valueOf(version).equals(event.get("workflowVersion"))
-                    || !Long.valueOf(0).equals(event.get("wakeGeneration")) || !policyRevision.equals(event.get("policyVersion")))
+                    || !Long.valueOf(0).equals(event.get("wakeGeneration")) || !policyRevision.equals(event.get("policyVersion"))
+                    || !entitlementRevision.equals(event.get("entitlementVersion")))
                 return Optional.<Lease>empty();
             var initialDelivery=db.getCollection(DELIVERY).find(session,eq("_id",acceptedEvent)).first();
             if(initialDelivery==null || !acceptedEvent.equals(initialDelivery.get("eventId"))
@@ -162,6 +164,7 @@ final class NativeExecutionClaimStore {
                     || !Integer.valueOf(1).equals(guard.get("quotaAccountingProtocol")) || !Boolean.TRUE.equals(guard.get("continuityReady"))
                     || !"READY".equals(guard.get("concurrencyState")) || guard.containsKey("stagedTransition")
                     || guard.containsKey("pendingEntitlement") || !(guard.get("revision") instanceof Long revision) || revision<1 || revision<policyRevision || revision==Long.MAX_VALUE
+                    || !(guard.get("entitlementRevision") instanceof Long currentEntitlement) || currentEntitlement<entitlementRevision
                     || !(guard.get("concurrencyEpoch") instanceof Long epoch) || epoch<1
                     || !(guard.get("concurrencyCap") instanceof Long cap) || cap<1
                     || !(guard.get("concurrencyInUse") instanceof Long inUse) || inUse<0 || inUse>=cap)
@@ -392,7 +395,8 @@ final class NativeExecutionClaimStore {
                 || !Integer.valueOf(lease.pin().version()).equals(ledger.get("workflowVersion"))
                 || !"MANUAL_V1".equals(ledger.get("originNamespace")) || !"PRODUCTION".equals(ledger.get("pool"))
                 || !"CHARGED".equals(ledger.get("quotaState")) || !(ledger.get("policyRevision") instanceof Long admittedRevision)
-                || admittedRevision<1) return Optional.empty();
+                || admittedRevision<1 || !(ledger.get("entitlementRevision") instanceof Long admittedEntitlement)
+                || admittedEntitlement<1) return Optional.empty();
         if(!hasAuditEvidence(session,lease,"WORKER_CLAIM",nativeEventKey("native-worker-claim-event-v2",lease)))
             return Optional.empty();
         if("EFFECT_PREPARED".equals(attemptState) && !hasAuditEvidence(session,lease,"NATIVE_EFFECT_PREPARED",
@@ -413,6 +417,7 @@ final class NativeExecutionClaimStore {
                 || !Boolean.TRUE.equals(guard.get("continuityReady")) || guard.containsKey("stagedTransition") || guard.containsKey("pendingEntitlement")
                 || !Long.valueOf(epoch).equals(guard.get("concurrencyEpoch"))
                 || !(guard.get("revision") instanceof Long revision) || revision<slotRevision || revision==Long.MAX_VALUE
+                || !(guard.get("entitlementRevision") instanceof Long currentEntitlement) || currentEntitlement<admittedEntitlement
                 || !(guard.get("concurrencyInUse") instanceof Long inUse) || inUse<1
                 || !(guard.get("concurrencyCap") instanceof Long cap) || cap<inUse) return Optional.empty();
         var snapshot=resolver.resolveSnapshot(session,lease.pin()).orElse(null);
@@ -596,10 +601,12 @@ final class NativeExecutionClaimStore {
                         || !definition.equals(ledger.get("workflowId")) || !Integer.valueOf(version).equals(ledger.get("workflowVersion"))
                         || !"CHARGED".equals(ledger.get("quotaState")) || !"PRODUCTION".equals(ledger.get("pool"))
                         || !"MANUAL_V1".equals(ledger.get("originNamespace"))
+                        || !(ledger.get("entitlementRevision") instanceof Long admittedEntitlement) || admittedEntitlement<1
                         || !(ledger.get("eventId") instanceof String admissionEvent) || !uuid(admissionEvent))return false;
                 var admissionAudit=db.getCollection(JOURNAL).find(session,eq("_id",admissionEvent)).first();
                 if(admissionAudit==null || !hmac.digest("accepted-event-v1",admission).equals(admissionAudit.get("operationEventKey"))
                         || !org.equals(admissionAudit.get("organizationId")) || !id.equals(admissionAudit.get("rootRunId"))
+                        || !admittedEntitlement.equals(admissionAudit.get("entitlementVersion"))
                         || !"ROOT_ADMISSION".equals(admissionAudit.get("action")) || !"ACCEPTED".equals(admissionAudit.get("outcome")))return false;
                 var dispatch=db.getCollection(DISPATCH).find(session,eq("_id",envelope.intentId())).first();
                 if(dispatch==null || !org.equals(dispatch.get("organizationId")) || !id.equals(dispatch.get("executionId"))

@@ -14,7 +14,6 @@ import org.bson.Document;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.Objects;
@@ -95,17 +94,9 @@ final class OrganizationQuotaUsageStore {
         requireUniqueIndex(DELIVERY,AcceptedRootPublication.DELIVERY_INDEX,new Document("partitionType",1)
                 .append("partitionScopeId",1).append("eventId",1).append("sinkId",1));
         String org=context.organization();
-        Document guard=db.getCollection(AcceptedRootQuotaAccounting.GUARDS).find(session,eq("_id",org)).first();
-        require(guard!=null && org.equals(guard.get("_id")) && org.equals(guard.get("organizationId"))
-                && "ACTIVE".equals(guard.get("state")) && Integer.valueOf(1).equals(guard.get("quotaAccountingProtocol"))
-                && Boolean.TRUE.equals(guard.get("continuityReady")) && !guard.containsKey("stagedTransition")
-                && !guard.containsKey("pendingEntitlement"));
-        long revision=positive(guard,"revision"), sequence=nonnegative(guard,"admissionSequence");
-        long readSequence=nonnegative(guard,"quotaReadSequence");
-        require(revision<Long.MAX_VALUE && sequence<Long.MAX_VALUE && readSequence<Long.MAX_VALUE);
-        var policy=new ExecutionQuotaPolicy(revision,ZoneId.of(guard.getString("zone")),
-                new ExecutionQuotaPolicy.Limits(nonnegative(guard,"daily"),nonnegative(guard,"monthly")),
-                new ExecutionQuotaPolicy.Limits(nonnegative(guard,"testDaily"),nonnegative(guard,"testMonthly")));
+        var guard=ActiveQuotaGuard.find(db.getCollection(AcceptedRootQuotaAccounting.GUARDS),session,org);
+        var policy=guard.policy();
+        long revision=policy.revision();
         var windows=CalendarQuotaWindows.at(policy,now);
         var production=pool(session,org,policy,Pool.PRODUCTION,windows);
         var test=pool(session,org,policy,Pool.TEST,windows);
@@ -119,10 +110,7 @@ final class OrganizationQuotaUsageStore {
         require(existing.isEmpty()); // single-use audited operation; no replay of values
         fence.fenceAdmission(session,context.actor(),org);
         require(db.getCollection(AcceptedRootQuotaAccounting.GUARDS).updateOne(session,
-                and(eq("_id",org),eq("state","ACTIVE"),eq("quotaAccountingProtocol",1),
-                        eq("continuityReady",true),eq("revision",revision),eq("admissionSequence",sequence),
-                        eq("quotaReadSequence",readSequence),exists("stagedTransition",false),
-                        exists("pendingEntitlement",false)),inc("quotaReadSequence",1L)).getModifiedCount()==1);
+                guard.match(),inc("quotaReadSequence",1L)).getModifiedCount()==1);
         String event=UUID.randomUUID().toString();
         Date time=Date.from(now);
         // Authorization evidence, not a claim that bytes were viewed/delivered.
@@ -134,6 +122,7 @@ final class OrganizationQuotaUsageStore {
                 .append("actorKind","USER").append("actorRef",context.actor().toHexString())
                 .append("resourceType","ORGANIZATION_QUOTA_USAGE").append("resourceId",org)
                 .append("outcome","ACCEPTED").append("policyVersion",revision)
+                .append("entitlementVersion",guard.entitlementRevision())
                 .append("occurredAt",time).append("recordedAt",time));
         db.getCollection(DELIVERY).insertOne(session,new Document("_id",event).append("schemaVersion",1)
                 .append("partitionType","VERIFIED_ORG").append("partitionScopeId",org)
@@ -190,13 +179,6 @@ final class OrganizationQuotaUsageStore {
             }
         }
         require(matching==1);
-    }
-    private static long nonnegative(Document doc,String key) {
-        if(!(doc.get(key) instanceof Long n) || n<0) throw new ReadUnavailable();
-        return n;
-    }
-    private static long positive(Document doc,String key) {
-        long n=nonnegative(doc,key); require(n>0); return n;
     }
     private static void require(boolean condition) { if(!condition) throw new ReadUnavailable(); }
     private static final class ReadUnavailable extends RuntimeException {

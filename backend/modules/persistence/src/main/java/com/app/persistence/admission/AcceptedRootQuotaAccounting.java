@@ -2,7 +2,6 @@ package com.app.persistence.admission;
 
 import com.app.common.constant.CollectionNames;
 import com.app.common.model.quota.CalendarQuotaWindows;
-import com.app.common.model.quota.ExecutionQuotaPolicy;
 import com.app.common.model.quota.ExecutionQuotaPolicy.Pool;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
@@ -14,7 +13,6 @@ import org.bson.Document;
 import org.bson.types.ObjectId;
 
 import java.time.Instant;
-import java.time.ZoneId;
 import java.util.Date;
 import java.util.Objects;
 
@@ -78,17 +76,14 @@ final class AcceptedRootQuotaAccounting {
                 && admissionId != null && admissionId.matches("[0-9a-f]{64}")
                 && rootId != null && rootId.matches("[A-Za-z0-9_-]{1,128}") && pool != null && now != null);
 
-        Document guard = db.getCollection(GUARDS).find(session, eq("_id", org)).first();
-        require(guard != null && org.equals(guard.get("_id")) && org.equals(guard.get("organizationId"))
-                && "ACTIVE".equals(guard.get("state")) && Integer.valueOf(1).equals(guard.get("quotaAccountingProtocol"))
-                && Boolean.TRUE.equals(guard.get("continuityReady"))
-                && !guard.containsKey("stagedTransition") && !guard.containsKey("pendingEntitlement"));
-        long revision = positive(guard, "revision");
-        long sequence = nonnegative(guard, "admissionSequence");
-        require(revision < Long.MAX_VALUE && sequence < Long.MAX_VALUE);
-        var policy = new ExecutionQuotaPolicy(revision, ZoneId.of(string(guard, "zone")),
-                new ExecutionQuotaPolicy.Limits(nonnegative(guard, "daily"), nonnegative(guard, "monthly")),
-                new ExecutionQuotaPolicy.Limits(nonnegative(guard, "testDaily"), nonnegative(guard, "testMonthly")));
+        ActiveQuotaGuard guard;
+        try {
+            guard = ActiveQuotaGuard.find(db.getCollection(GUARDS), session, org);
+        } catch (IllegalStateException unavailable) {
+            throw new Rejected(Reason.UNAVAILABLE);
+        }
+        var policy = guard.policy();
+        long revision = policy.revision();
 
         Document admission = db.getCollection(ADMISSIONS).find(session, eq("_id", admissionId)).first();
         Document root = db.getCollection(ROOTS).find(session, eq("_id", rootId)).first();
@@ -107,13 +102,15 @@ final class AcceptedRootQuotaAccounting {
             require(admission.get("dailyBucketId") instanceof String daily && daily.matches("[0-9a-f]{64}")
                     && admission.get("monthlyBucketId") instanceof String monthly && monthly.matches("[0-9a-f]{64}")
                     && !daily.equals(monthly) && positive(admission, "policyRevision") <= revision
+                    && positive(admission, "entitlementRevision") <= guard.entitlementRevision()
                     && admission.get("quotaChargedAt") instanceof Date);
             fence.fenceAdmission(session, actor, org);
             return Decision.ALREADY_CHARGED;
         }
         require("PREPARED".equals(admission.get("quotaState")) && "QUEUED".equals(root.get("status"))
                 && !admission.containsKey("dailyBucketId") && !admission.containsKey("monthlyBucketId")
-                && !admission.containsKey("policyRevision") && !admission.containsKey("quotaChargedAt"));
+                && !admission.containsKey("policyRevision") && !admission.containsKey("entitlementRevision")
+                && !admission.containsKey("quotaChargedAt"));
         var windows = CalendarQuotaWindows.at(policy, now);
         Document daily = UsageBucketIdentity.document(hmac, org, pool, policy.zone().getId(),
                 UsageBucketIdentity.Metric.DAILY, windows.daily());
@@ -126,10 +123,7 @@ final class AcceptedRootQuotaAccounting {
         if (monthlyCount >= policy.limitsFor(pool).monthly()) throw new Rejected(Reason.MONTHLY_LIMIT);
         fence.fenceAdmission(session, actor, org);
         require(db.getCollection(GUARDS).updateOne(session,
-                and(eq("_id", org), eq("state", "ACTIVE"), eq("quotaAccountingProtocol", 1),
-                        eq("continuityReady", true), eq("revision", revision), eq("admissionSequence", sequence),
-                        exists("stagedTransition", false), exists("pendingEntitlement", false)),
-                inc("admissionSequence", 1L)).getModifiedCount() == 1);
+                guard.match(), inc("admissionSequence", 1L)).getModifiedCount() == 1);
         increment(session, daily, dailyCount);
         increment(session, monthly, monthlyCount);
         require(db.getCollection(ADMISSIONS).updateOne(session,
@@ -137,7 +131,7 @@ final class AcceptedRootQuotaAccounting {
                         eq("quotaAccountingProtocol", 1), eq("quotaState", "PREPARED")),
                 combine(set("quotaState", "CHARGED"), set("dailyBucketId", daily.getString("_id")),
                         set("monthlyBucketId", monthly.getString("_id")), set("policyRevision", revision),
-                        set("quotaChargedAt", Date.from(now)))).getModifiedCount() == 1);
+                        set("entitlementRevision", guard.entitlementRevision()), set("quotaChargedAt", Date.from(now)))).getModifiedCount() == 1);
         return Decision.CHARGED;
     }
 

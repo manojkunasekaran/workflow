@@ -94,7 +94,9 @@ class ManualRootAdmissionMongoIT {
                 versions.insertOne(snapshot(org,wf,1));
                 db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
-                        .append("revision",1L).append("admissionSequence",0L).append("zone","UTC")
+                        .append("revision",1L).append("admissionSequence",0L).append("quotaReadSequence",0L).append("zone","UTC")
+                        .append("entitlementRevision",1L).append("entitlementDaily",2L).append("entitlementMonthly",2L)
+                        .append("entitlementTestDaily",0L).append("entitlementTestMonthly",0L)
                         .append("daily",2L).append("monthly",2L).append("testDaily",0L).append("testMonthly",0L));
                 var guards=db.getCollection(ScopedSourceWriteFence.COLLECTION);
                 guards.insertMany(List.of(guard("actor:"+actor.toHexString()),guard("org:"+org)));

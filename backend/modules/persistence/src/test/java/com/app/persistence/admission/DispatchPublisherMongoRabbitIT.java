@@ -104,7 +104,9 @@ class DispatchPublisherMongoRabbitIT {
                         new IndexOptions().name(DISPATCH_INDEX).unique(true));
                 db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
-                        .append("revision",1L).append("admissionSequence",0L).append("zone","UTC")
+                        .append("revision",1L).append("admissionSequence",0L).append("quotaReadSequence",0L).append("zone","UTC")
+                        .append("entitlementRevision",1L).append("entitlementDaily",4L).append("entitlementMonthly",4L)
+                        .append("entitlementTestDaily",0L).append("entitlementTestMonthly",0L)
                         .append("daily",4L).append("monthly",4L).append("testDaily",0L).append("testMonthly",0L));
                 db.getCollection(ScopedSourceWriteFence.COLLECTION).insertMany(List.of(
                         guard("actor:"+actor.toHexString()),guard("org:"+org)));
@@ -270,7 +272,9 @@ class DispatchPublisherMongoRabbitIT {
                 template.insert(nativeSnapshot(org,wf,1));
                 db.getCollection(GUARDS).insertOne(new Document("_id",org).append("organizationId",org)
                         .append("state","ACTIVE").append("quotaAccountingProtocol",1).append("continuityReady",true)
-                        .append("revision",1L).append("admissionSequence",0L).append("zone","UTC")
+                        .append("revision",1L).append("admissionSequence",0L).append("quotaReadSequence",0L).append("zone","UTC")
+                        .append("entitlementRevision",1L).append("entitlementDaily",3L).append("entitlementMonthly",3L)
+                        .append("entitlementTestDaily",0L).append("entitlementTestMonthly",0L)
                         .append("concurrencyState","READY").append("concurrencyEpoch",1L).append("concurrencyCap",1L)
                         .append("concurrencyInUse",0L).append("daily",3L).append("monthly",3L).append("testDaily",0L).append("testMonthly",0L));
                 var guards=db.getCollection(ScopedSourceWriteFence.COLLECTION);
@@ -391,6 +395,13 @@ class DispatchPublisherMongoRabbitIT {
                     assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
                     assertEquals(0L,db.getCollection(JOURNAL).countDocuments(eq("action","WORKER_CLAIM")));
                     assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                    var admittedLedger=db.getCollection(ADMISSIONS).find(eq("rootExecutionId",accepted.executionId())).first();
+                    assertNotNull(admittedLedger);
+                    assertEquals(1L,admittedLedger.getLong("entitlementRevision"));
+                    db.getCollection(ADMISSIONS).updateOne(eq("_id",admittedLedger.get("_id")),set("entitlementRevision",2L));
+                    assertTrue(claims.claim(actual,"entitlement-mismatch",protection).isEmpty());
+                    db.getCollection(ADMISSIONS).updateOne(eq("_id",admittedLedger.get("_id")),set("entitlementRevision",1L));
+                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
                     var lease=claims.claim(actual,"worker",protection).orElseThrow();
                     var claimEvent=db.getCollection(JOURNAL).find(eq("action","WORKER_CLAIM")).first();
                     assertNotNull(claimEvent);
@@ -431,6 +442,10 @@ class DispatchPublisherMongoRabbitIT {
                         assertEquals("CLAIMED",db.getCollection(ROOTS).find(eq("_id",lease.executionId())).first().getString("nativeAttemptState"));
                         assertEquals(0L,db.getCollection(JOURNAL).countDocuments(eq("action","NATIVE_EFFECT_PREPARED")));
                         assertEquals(0L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
+                        db.getCollection(GUARDS).updateOne(eq("_id",org),set("entitlementRevision",0L));
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(lease,protection,Duration.ofHours(1)));
+                        db.getCollection(GUARDS).updateOne(eq("_id",org),set("entitlementRevision",1L));
                         // Same-version mutation that still passes graph validation must not change the claimed source.
                         versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
                         assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
