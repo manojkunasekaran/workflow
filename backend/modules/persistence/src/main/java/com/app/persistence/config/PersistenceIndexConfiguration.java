@@ -69,6 +69,7 @@ public class PersistenceIndexConfiguration {
                     .on("workflowDefinitionId", Sort.Direction.ASC)
                     .on("version", Sort.Direction.ASC)
                     .unique()
+                    .collation(org.springframework.data.mongodb.core.query.Collation.simple())
                     .named(VERSION_INDEX_NAME));
         }
         verifyRequiredVersionIndex(versionIndexOps);
@@ -163,6 +164,7 @@ public class PersistenceIndexConfiguration {
                 && !index.isSparse()
                 && index.getPartialFilterExpression() == null
                 && index.getExpireAfter().isEmpty()
-                && VERSION_INDEX_FIELDS.equals(index.getIndexFields());
+                && VERSION_INDEX_FIELDS.equals(index.getIndexFields())
+                && index.getCollation().map(value -> "simple".equals(value.getString("locale"))).orElse(true);
     }
 }

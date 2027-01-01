@@ -194,11 +194,14 @@ class PersistenceIndexConfigurationTest {
                         .append("workflowDefinitionId", 1).append("version", 1))
                 .append("unique", true)
                 .append("partialFilterExpression", new Document("version", new Document("$gt", 1))));
+        IndexInfo nonBinary = IndexInfo.indexInfoOf(new Document("name", "org_workflow_version_unique")
+                .append("key", new Document("organizationId", 1).append("workflowDefinitionId", 1).append("version", 1))
+                .append("unique", true).append("collation", new Document("locale", "en")));
         when(versionIndexOps.getIndexInfo()).thenReturn(List.of(nonUnique), List.of(sparse),
-                List.of(wrongFields), List.of(partial));
+                List.of(wrongFields), List.of(partial), List.of(nonBinary));
         PersistenceIndexConfiguration config = new PersistenceIndexConfiguration(mongoTemplateProvider, properties);
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             assertThatThrownBy(config::ensureIndexes)
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("Required unique workflow version index");

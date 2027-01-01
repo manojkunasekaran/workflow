@@ -158,7 +158,7 @@ function TaskNodeComponent({ data, selected }: NodeProps & { data: TaskNodeData 
             bottomActions={
                 plugin?.wiring?.toolInput && !readOnly ? (
                     <div className="flex flex-col items-center pointer-events-none mt-1 z-20">
-                        <span className="pointer-events-none w-0 h-4 border-l-2 border-dashed border-[#94a3b8]" aria-hidden />
+                        <span className="pointer-events-none w-0 h-4 border-l-2 border-dashed border-muted-foreground/70" aria-hidden />
                         <div className="relative flex items-center justify-center mt-1">
                             <Hint content="Add AI tool">
                                 <button
@@ -174,7 +174,7 @@ function TaskNodeComponent({ data, selected }: NodeProps & { data: TaskNodeData 
                                     <Plus className={STUDIO_EDGE_CONTROL_ICON_CLASS} strokeWidth={2.5} />
                                 </button>
                             </Hint>
-                            <span className="absolute left-full ml-1.5 text-[10px] font-medium text-[#64748b]">Tool</span>
+                            <span className="absolute left-full ml-1.5 text-[10px] font-medium text-muted-foreground">Tool</span>
                         </div>
                     </div>
                 ) : undefined

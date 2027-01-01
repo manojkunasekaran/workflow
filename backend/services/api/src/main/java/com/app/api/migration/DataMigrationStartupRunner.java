@@ -44,6 +44,8 @@ import com.app.persistence.repository.WorkflowDefinitionRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowVersionRepository;
 import com.app.persistence.service.WorkflowVersionSnapshotMapper;
+import com.app.persistence.service.SecureWorkflowPinVerifier;
+import org.springframework.beans.factory.ObjectProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.bson.types.ObjectId;
@@ -98,6 +100,7 @@ public class DataMigrationStartupRunner {
     private final OAuthStateRepository oauthStateRepository;
     private final AuthProperties authProperties;
     private final WorkflowApiProperties workflowApiProperties;
+    private final ObjectProvider<SecureWorkflowPinVerifier> securePinVerifier;
 
     @EventListener(ApplicationReadyEvent.class)
     @Order(Ordered.HIGHEST_PRECEDENCE + 1) // Required persistence indexes are established first.
@@ -453,15 +456,11 @@ public class DataMigrationStartupRunner {
 
     /** Secure-mode startup validates version authority without relocating or publishing legacy data. */
     private void verifySecureVersionPins() {
-        for (WorkflowDefinition def : workflowDefinitionRepository.findAll()) {
-            if (def.getId() != null && def.getId().startsWith("draft_")) continue;
-            if (WorkflowStatus.DRAFT.equals(def.getStatus()) && def.getPublishedVersion() == null) continue;
-            if (!WorkflowStatus.PUBLISHED.equals(def.getStatus()) || def.getOrganizationId() == null
-                    || def.getOrganizationId().isBlank() || def.getId() == null || def.getId().isBlank()) {
-                throw new IllegalStateException("Workflow version authority is incomplete; reconcile before secure startup.");
-            }
-            requirePublishedSnapshot(def);
+        SecureWorkflowPinVerifier verifier = securePinVerifier.getIfAvailable();
+        if (verifier == null) {
+            throw new IllegalStateException("Secure workflow pin verification unavailable; persistence is required.");
         }
+        verifier.verify();
     }
 
     private void migrateLegacyWorkflowVersioning() {

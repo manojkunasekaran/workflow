@@ -94,6 +94,8 @@ class DataMigrationStartupRunnerTest {
     @Mock private IndexOperations accountIndexOps;
     @Mock private IndexOperations memberIndexOps;
     @Mock private IndexOperations historyIndexOps;
+    @Mock private org.springframework.beans.factory.ObjectProvider<com.app.persistence.service.SecureWorkflowPinVerifier> securePinVerifierProvider;
+    @Mock private com.app.persistence.service.SecureWorkflowPinVerifier securePinVerifier;
 
     @BeforeEach
     void setUp() {
@@ -117,7 +119,8 @@ class DataMigrationStartupRunnerTest {
                 formSubmissionRepository,
                 connectorManifestRepository,
                 authSessionRepository,
-                oauthStateRepository, authProperties, workflowApiProperties);
+                oauthStateRepository, authProperties, workflowApiProperties, securePinVerifierProvider);
+        lenient().when(securePinVerifierProvider.getIfAvailable()).thenReturn(securePinVerifier);
 
         lenient().when(organizationRepository.existsById("default-org")).thenReturn(false);
         lenient().when(organizationRepository.existsById("platform-admin-org")).thenReturn(true);
@@ -138,6 +141,8 @@ class DataMigrationStartupRunnerTest {
         authProperties.setMode(com.app.common.auth.AuthMode.OAUTH);
         runner.runMigrations();
         runner.runMigrations();
+        verify(securePinVerifier, times(2)).verify();
+        verify(workflowDefinitionRepository, never()).findAll();
         verifyNoInteractions(userAccountRepository, membershipRepository, credentialRepository,
                 integrationRepository, executionRepository, authSessionRepository, triggerActivationService);
         verify(organizationRepository, never()).save(any());
@@ -147,7 +152,8 @@ class DataMigrationStartupRunnerTest {
     @Test
     void oauthStartupRejectsLegacyUnpinnedWorkflowWithoutPublishingIt() {
         authProperties.setMode(com.app.common.auth.AuthMode.OAUTH);
-        when(workflowDefinitionRepository.findAll()).thenReturn(List.of(activeLegacy("unreconciled")));
+        doThrow(new IllegalStateException("Workflow version authority is incomplete; reconcile before secure startup."))
+                .when(securePinVerifier).verify();
         assertThatThrownBy(runner::runMigrations).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("reconcile before secure startup");
         verify(workflowDefinitionRepository, never()).save(any());
@@ -156,9 +162,19 @@ class DataMigrationStartupRunnerTest {
     }
 
     @Test
+    void oauthStartupFailsIfSecurePersistenceVerifierUnavailable() {
+        authProperties.setMode(com.app.common.auth.AuthMode.OAUTH);
+        when(securePinVerifierProvider.getIfAvailable()).thenReturn(null);
+        assertThatThrownBy(runner::runMigrations).hasMessageContaining("persistence is required");
+        verifyNoInteractions(securePinVerifier, userAccountRepository, membershipRepository);
+        verify(organizationRepository, never()).save(any());
+    }
+
+    @Test
     void durableSourceModeNeverRunsLegacyStartupWriters() {
         workflowApiProperties.setSourceWriterMode(com.app.api.config.properties.WorkflowApiProperties.SourceWriterMode.DURABLE_REQUIRED);
         runner.runMigrations();
+        verify(securePinVerifier).verify();
         verifyNoInteractions(organizationRepository, userAccountRepository, membershipRepository, triggerActivationService);
         verify(workflowDefinitionRepository, never()).save(any());
     }

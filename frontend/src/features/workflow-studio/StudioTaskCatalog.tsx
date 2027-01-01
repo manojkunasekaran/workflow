@@ -3,8 +3,10 @@ import { Hint } from '@/components/ui/hint';
 import { STUDIO_TASK_DRAG_MIME } from '@/features/workflow-studio/constants/studioDrag';
 import { TASK_PALETTE, type StudioTaskType } from '@/features/workflow-studio/constants/taskPalette';
 import { cn } from '@/lib/utils';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useId, useLayoutEffect, useRef, type DragEvent, type ReactNode } from 'react';
 import { connectorApi, type ConnectorManifest } from '@/api/connectorApi';
+import { Button } from '@/components/ui/button';
+import { ErrorBanner } from '@/components/ui/error-banner';
 
 interface StudioTaskCatalogProps {
     open: boolean;
@@ -18,254 +20,224 @@ interface StudioTaskCatalogProps {
     allowedTypes?: StudioTaskType[];
 }
 
+type ConnectorState =
+    | { status: 'loading' }
+    | { status: 'error' }
+    | { status: 'ready'; items: ConnectorManifest[] };
+
+function CatalogRow({ testId, payload, label, icon, disabled, onSelect }: {
+    testId: string;
+    payload: string;
+    label: string;
+    icon: ReactNode;
+    disabled: boolean;
+    onSelect?: (type: StudioTaskType) => void;
+}) {
+    const content = (
+        <>
+            <span aria-hidden className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted text-muted-foreground">{icon}</span>
+            <span className="min-w-0 flex-1 break-words font-medium">{label}</span>
+            {!onSelect && <GripVertical className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden />}
+        </>
+    );
+    const classes = cn(
+        'group flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm text-foreground motion-safe:transition-colors',
+        !disabled && 'hover:bg-accent hover:text-accent-foreground',
+        disabled ? 'cursor-not-allowed opacity-60' : onSelect ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing',
+    );
+    const drag = (event: DragEvent<HTMLElement>) => {
+        if (disabled) {
+            event.preventDefault();
+            return;
+        }
+        event.dataTransfer.setData(STUDIO_TASK_DRAG_MIME, payload);
+        event.dataTransfer.effectAllowed = 'copy';
+    };
+    // Browse rows are draggable, not fake buttons: only wired-add mode has a click action.
+    return (
+        <li>
+            {onSelect ? (
+                <button type="button" data-testid={testId} draggable={!disabled} disabled={disabled}
+                    onDragStart={drag} onClick={() => onSelect(payload as StudioTaskType)}
+                    className={cn(classes, 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset')}>
+                    {content}
+                </button>
+            ) : (
+                <div data-testid={testId} draggable={!disabled} onDragStart={drag} className={classes}>
+                    {content}
+                </div>
+            )}
+        </li>
+    );
+}
+
+function ConnectorIcon({ src, initials }: { src?: string; initials: string }) {
+    const [failed, setFailed] = useState(false);
+    return src && !failed
+        ? <img src={src} alt="" className="h-5 w-5 object-contain" onError={() => setFailed(true)} />
+        : <span className="text-xs font-semibold text-muted-foreground">{initials}</span>;
+}
+
 export function StudioTaskCatalog({
     open,
     onOpenChange,
     onBrowseOpen,
     onSelectType,
-    disabled,
+    disabled = false,
     allowedTypes,
 }: StudioTaskCatalogProps) {
     const [searchQuery, setSearchQuery] = useState('');
-    const [connectors, setConnectors] = useState<ConnectorManifest[]>([]);
+    const [connectorState, setConnectorState] = useState<ConnectorState>({ status: 'loading' });
+    const [attempt, setAttempt] = useState(0);
+    const searchRef = useRef<HTMLInputElement>(null);
+    const openButtonRef = useRef<HTMLButtonElement>(null);
+    const previousFocus = useRef<HTMLElement | null>(null);
+    const restoreFocus = useRef(false);
+    const panelId = useId();
+    const titleId = useId();
+    const instructionId = useId();
 
     useEffect(() => {
+        let cancelled = false;
         connectorApi.list()
-            .then(data => setConnectors(data.filter(c => c.taskType === 'CONNECTOR_TASK')))
-            .catch(console.error);
-    }, []);
-    
-    const catalogItems = (allowedTypes
-        ? TASK_PALETTE.filter((item) => allowedTypes.includes(item.type) && item.type !== 'CONNECTOR_TASK')
-        : TASK_PALETTE.filter(item => item.type !== 'CONNECTOR_TASK')).filter(item => item.label.toLowerCase().includes(searchQuery.toLowerCase()));
-        
-    const integrationItems = connectors.filter(item => item.displayName.toLowerCase().includes(searchQuery.toLowerCase()));
-    
-    const clickToAdd = Boolean(onSelectType);
+            .then(data => {
+                if (!cancelled) setConnectorState({ status: 'ready', items: data.filter(c => c.taskType === 'CONNECTOR_TASK') });
+            })
+            .catch(() => {
+                if (!cancelled) setConnectorState({ status: 'error' });
+            });
+        return () => { cancelled = true; };
+    }, [attempt]);
+
+    useLayoutEffect(() => {
+        if (open) {
+            previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            if (!disabled) searchRef.current?.focus();
+        } else if (restoreFocus.current) {
+            restoreFocus.current = false;
+            // Canvas Add controls stay mounted; the collapsed catalog opener is recreated.
+            const previous = previousFocus.current;
+            if (previous?.isConnected && previous !== document.body) previous.focus();
+            else openButtonRef.current?.focus();
+        }
+    }, [open, disabled]);
+
+    const close = () => {
+        restoreFocus.current = true;
+        onOpenChange(false);
+    };
+    const retry = () => {
+        setConnectorState({ status: 'loading' });
+        setAttempt(value => value + 1);
+    };
+    const needle = searchQuery.trim().toLowerCase();
+    const catalogItems = TASK_PALETTE.filter(item =>
+        item.type !== 'CONNECTOR_TASK'
+        && (!allowedTypes || allowedTypes.includes(item.type))
+        && item.label.toLowerCase().includes(needle),
+    );
+    const appsAllowed = !allowedTypes || allowedTypes.includes('CONNECTOR_TASK');
+    const integrationItems = appsAllowed && connectorState.status === 'ready'
+        ? connectorState.items.filter(item => item.displayName.toLowerCase().includes(needle))
+        : [];
+    const noMatches = catalogItems.length === 0 && integrationItems.length === 0
+        && (!appsAllowed || connectorState.status === 'ready');
 
     return (
-        <div
-            className={cn(
-                'flex shrink-0 flex-col border-l border-border bg-card transition-[width] duration-200',
-                open ? 'w-60' : 'w-10',
-                disabled && 'pointer-events-none opacity-50',
-            )}
-        >
+        <div className={cn(
+            'relative flex min-h-0 shrink-0 flex-col border-l border-border bg-card motion-safe:transition-[width] motion-safe:duration-200',
+            open ? 'w-10 md:w-64 lg:w-72' : 'w-10',
+            disabled && 'opacity-60',
+        )}>
             {open ? (
-                <>
-                    <div className="flex items-center justify-between border-b border-border/60 px-3 py-2.5">
-                        <p className="text-[11px] font-bold uppercase tracking-wide text-foreground">
-                            Tasks
-                        </p>
-                        <button
-                            type="button"
-                            onClick={() => onOpenChange(false)}
-                            className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                            aria-label="Close task catalog"
-                        >
-                            <X className="h-4 w-4" />
-                        </button>
+                <aside
+                    id={panelId}
+                    aria-labelledby={titleId}
+                    aria-describedby={instructionId}
+                    onKeyDown={event => {
+                        if (event.key === 'Escape') {
+                            event.stopPropagation();
+                            event.preventDefault();
+                            close();
+                        }
+                    }}
+                    className="absolute inset-y-0 right-0 z-20 flex w-72 max-w-[calc(100vw-3rem)] min-h-0 flex-col border-l border-border bg-card text-card-foreground shadow-lg md:static md:w-full md:max-w-none md:border-l-0 md:shadow-none"
+                >
+                    <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+                        <h2 id={titleId} className="text-sm font-semibold tracking-tight">Task catalog</h2>
+                        <Button type="button" variant="ghost" size="icon" className="h-11 w-11 shrink-0"
+                            onClick={close} aria-label="Close task catalog">
+                            <X aria-hidden className="h-4 w-4" />
+                        </Button>
                     </div>
-                    <div className="border-b border-border/60 p-2">
+                    <div className="space-y-2 border-b border-border p-3">
+                        <p id={instructionId} className="text-xs leading-relaxed text-muted-foreground">
+                            {onSelectType ? 'Choose a task to add at the selected connection.'
+                                : 'Drag a task onto the canvas. To add without dragging, use an Add task control on the canvas.'}
+                        </p>
+                        <label htmlFor={panelId + '-search'} className="sr-only">Search tasks</label>
                         <div className="relative">
-                            <Search className="absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                            <input
-                                type="text"
-                                placeholder="Search tasks..."
-                                value={searchQuery}
-                                onChange={(e) => setSearchQuery(e.target.value)}
-                                className="w-full rounded-md border border-input bg-background py-1.5 pl-7 pr-2 text-xs shadow-sm placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
-                                data-testid="task-catalog-search"
-                            />
+                            <Search aria-hidden className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                            <input id={panelId + '-search'} ref={searchRef} type="search" placeholder="Search tasks…"
+                                value={searchQuery} disabled={disabled} onChange={event => setSearchQuery(event.target.value)}
+                                className="min-h-11 w-full rounded-md border border-input bg-background py-2 pl-8 pr-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                data-testid="task-catalog-search" />
                         </div>
                     </div>
-                    <ul className="flex-1 overflow-y-auto p-2" style={{ maxHeight: 'calc(100vh - 160px)' }} data-testid="task-catalog-list">
+                    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-2" data-testid="task-catalog-list">
                         {catalogItems.length > 0 && (
-                            <div className="px-2 py-1.5 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                                Built-in
-                            </div>
+                            <section aria-label="Built-in tasks">
+                                <h3 className="px-2 py-1.5 text-xs font-semibold text-muted-foreground">Built-in</h3>
+                                <ul className="space-y-0.5">
+                                    {catalogItems.map(item => {
+                                        const Icon = item.icon;
+                                        return <CatalogRow key={item.type} testId={`catalog-item-${item.type}`} payload={item.type}
+                                            label={item.label} icon={<Icon className="h-4 w-4" />} disabled={disabled} onSelect={onSelectType} />;
+                                    })}
+                                </ul>
+                            </section>
                         )}
-                        {catalogItems.map((item) => {
-                            const Icon = item.icon;
-                            return (
-                                <li key={item.type}>
-                                    <div
-                                        role="button"
-                                        tabIndex={disabled ? -1 : 0}
-                                        draggable={!disabled}
-                                        data-testid={`catalog-item-${item.type}`}
-                                        onDragStart={(event) => {
-                                            if (disabled) {
-                                                event.preventDefault();
-                                                return;
-                                            }
-                                            event.dataTransfer.setData(STUDIO_TASK_DRAG_MIME, item.type);
-                                            event.dataTransfer.effectAllowed = 'copy';
-                                        }}
-                                        onClick={() => {
-                                            if (!disabled && clickToAdd) {
-                                                onSelectType?.(item.type);
-                                            }
-                                        }}
-                                        onKeyDown={(event) => {
-                                            if (
-                                                !disabled &&
-                                                clickToAdd &&
-                                                (event.key === 'Enter' || event.key === ' ')
-                                            ) {
-                                                event.preventDefault();
-                                                onSelectType?.(item.type);
-                                            }
-                                        }}
-                                        className={cn(
-                                            'group flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-foreground transition-colors',
-                                            clickToAdd ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing',
-                                            'hover:bg-accent hover:text-accent-foreground',
-                                            disabled && 'cursor-not-allowed',
-                                        )}
-                                    >
-                                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
-                                            <Icon className="h-3.5 w-3.5" />
-                                        </span>
-                                        <span className="min-w-0 flex-1 font-medium">{item.label}</span>
-                                        <GripVertical
-                                            className="h-4 w-0 shrink-0 overflow-hidden text-muted-foreground opacity-0 transition-[width,opacity] duration-150 group-hover:w-4 group-hover:opacity-100"
-                                            aria-hidden
-                                        />
-                                    </div>
-                                </li>
-                            );
-                        })}
-                        {integrationItems.length > 0 && (!allowedTypes || allowedTypes.includes('CONNECTOR_TASK')) && (
-                            <>
-                                <div className="px-2 pb-2 text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                                    Apps
-                                </div>
-                                {integrationItems.map((item) => {
-
-                                                // Resolve icon: CDN/http URLs used directly; others treated as local
-                                                const iconSrc = item.icon?.startsWith('http')
-                                                    ? item.icon
-                                                    : item.icon
-                                                        ? `/connectors/${item.icon}`
-                                                        : undefined;
-
-                                                // Derive initials fallback
-                                                const initials = item.displayName
-                                                    .split(' ')
-                                                    .slice(0, 2)
-                                                    .map((w: string) => w[0])
-                                                    .join('')
-                                                    .toUpperCase();
-
-                                                return (
-                                                    <li key={`connector-${item.connectorId}`}>
-                                                        <div
-                                                            role="button"
-                                                            tabIndex={disabled ? -1 : 0}
-                                                            draggable={!disabled}
-                                                            data-testid={`catalog-item-connector-${item.connectorId}`}
-                                                            onDragStart={(event) => {
-                                                                if (disabled) {
-                                                                    event.preventDefault();
-                                                                    return;
-                                                                }
-                                                                // Include iconUrl and connectorName in payload so the canvas node gets clean naming & brand icon
-                                                                const dragPayload = JSON.stringify({
-                                                                    type: 'CONNECTOR_TASK',
-                                                                    connectorId: item.connectorId,
-                                                                    connectorName: item.displayName,
-                                                                    connectorIcon: iconSrc ?? '',
-                                                                });
-                                                                event.dataTransfer.setData(STUDIO_TASK_DRAG_MIME, dragPayload);
-                                                                event.dataTransfer.effectAllowed = 'copy';
-                                                            }}
-                                                            onClick={() => {
-                                                                if (!disabled && clickToAdd) {
-                                                                    const clickPayload = JSON.stringify({
-                                                                        type: 'CONNECTOR_TASK',
-                                                                        connectorId: item.connectorId,
-                                                                        connectorName: item.displayName,
-                                                                        connectorIcon: iconSrc ?? '',
-                                                                    });
-                                                                    onSelectType?.(clickPayload as StudioTaskType);
-                                                                }
-                                                            }}
-                                                            onKeyDown={(event) => {
-                                                                if (
-                                                                    !disabled &&
-                                                                    clickToAdd &&
-                                                                    (event.key === 'Enter' || event.key === ' ')
-                                                                ) {
-                                                                    event.preventDefault();
-                                                                    const keyPayload = JSON.stringify({
-                                                                        type: 'CONNECTOR_TASK',
-                                                                        connectorId: item.connectorId,
-                                                                        connectorName: item.displayName,
-                                                                        connectorIcon: iconSrc ?? '',
-                                                                    });
-                                                                    onSelectType?.(keyPayload as StudioTaskType);
-                                                                }
-                                                            }}
-                                                            className={cn(
-                                                                'group flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-foreground transition-colors',
-                                                                clickToAdd ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing',
-                                                                'hover:bg-accent hover:text-accent-foreground',
-                                                                disabled && 'cursor-not-allowed',
-                                                            )}
-                                                        >
-                                                            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-muted overflow-hidden">
-                                                                {iconSrc ? (
-                                                                    <img
-                                                                        src={iconSrc}
-                                                                        alt={item.displayName}
-                                                                        className="h-5 w-5 object-contain"
-                                                                        onError={e => {
-                                                                            e.currentTarget.style.display = 'none';
-                                                                            e.currentTarget.parentElement!.textContent = initials;
-                                                                        }}
-                                                                    />
-                                                                ) : (
-                                                                    <span className="text-[10px] font-bold text-muted-foreground">{initials}</span>
-                                                                )}
-                                                            </span>
-                                                            <span className="min-w-0 flex-1 font-medium">{item.displayName}</span>
-                                                            <GripVertical
-                                                                className="h-4 w-0 shrink-0 overflow-hidden text-muted-foreground opacity-0 transition-[width,opacity] duration-150 group-hover:w-4 group-hover:opacity-100"
-                                                                aria-hidden
-                                                            />
-                                                        </div>
-                                                    </li>
-                                                );
-                                })}
-                            </>
+                        {appsAllowed && (
+                            <section aria-label="App tasks">
+                                <h3 className="px-2 py-1.5 text-xs font-semibold text-muted-foreground">Apps</h3>
+                                {connectorState.status === 'loading' && <p role="status" className="px-2 py-3 text-sm text-muted-foreground">Loading apps…</p>}
+                                {connectorState.status === 'error' && <ErrorBanner title="Apps unavailable"
+                                    message="App tasks could not be loaded." onRetry={disabled ? undefined : retry} />}
+                                {integrationItems.length > 0 && (
+                                    <ul className="space-y-0.5">
+                                        {integrationItems.map(item => {
+                                            const iconSrc = item.icon?.startsWith('http') ? item.icon : item.icon ? `/connectors/${item.icon}` : undefined;
+                                            const initials = item.displayName.split(' ').slice(0, 2).map(word => word[0]).join('').toUpperCase();
+                                            const payload = JSON.stringify({
+                                                type: 'CONNECTOR_TASK', connectorId: item.connectorId,
+                                                connectorName: item.displayName, connectorIcon: iconSrc ?? '',
+                                            });
+                                            return <CatalogRow key={item.connectorId} testId={`catalog-item-connector-${item.connectorId}`}
+                                                payload={payload} label={item.displayName} disabled={disabled} onSelect={onSelectType}
+                                                icon={<ConnectorIcon key={iconSrc ?? ''} src={iconSrc} initials={initials} />} />;
+                                        })}
+                                    </ul>
+                                )}
+                                {connectorState.status === 'ready' && integrationItems.length === 0 && !noMatches && (
+                                    <p className="px-2 py-2 text-xs text-muted-foreground">No matching apps.</p>
+                                )}
+                            </section>
                         )}
-                        {catalogItems.length === 0 && integrationItems.length === 0 && (
-                            <li className="px-2 py-3 text-[11px] text-muted-foreground">
-                                No matching task types for this connection.
-                            </li>
-                        )}
-                    </ul>
-                </>
+                        {noMatches && <p role="status" className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                            No matching task types for this connection.
+                        </p>}
+                    </div>
+                </aside>
             ) : (
                 <Hint content="Task catalog" side="left">
-                    <button
-                        type="button"
-                        onClick={() => {
-                            if (disabled) return;
-                            onBrowseOpen?.();
-                            onOpenChange(true);
-                        }}
-                        className="flex h-full min-h-[120px] flex-col items-center justify-center gap-1 px-1 py-4 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-                        aria-label="Open task catalog"
-                    >
-                        <ChevronRight className="h-4 w-4 rotate-180" />
-                        <span
-                            className="text-[10px] font-bold uppercase tracking-wide [writing-mode:vertical-rl]"
-                            style={{ writingMode: 'vertical-rl' }}
-                        >
-                            Tasks
-                        </span>
+                    <button ref={openButtonRef} type="button" disabled={disabled} onClick={() => {
+                        onBrowseOpen?.();
+                        onOpenChange(true);
+                    }}
+                        className="flex h-full min-h-[120px] flex-col items-center justify-center gap-2 px-1 py-4 text-muted-foreground hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed"
+                        aria-label="Open task catalog" aria-expanded={false}>
+                        <ChevronRight aria-hidden className="h-4 w-4 rotate-180" />
+                        <span className="text-xs font-semibold [writing-mode:vertical-rl]">Tasks</span>
                     </button>
                 </Hint>
             )}
