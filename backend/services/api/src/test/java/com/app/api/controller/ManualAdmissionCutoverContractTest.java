@@ -93,7 +93,8 @@ class ManualAdmissionCutoverContractTest {
         service = new WorkflowExecutionService(executions, definitions, tasks, versions,
                 dispatcher, waiter, humanTasks, properties, organizations);
         var workflowService = new WorkflowDefinitionService(definitions, versions, snapshotMapper,
-                validator, triggers, service, executions, organizations, forms, webhookGuard, audit);
+                validator, triggers, service, executions, organizations, forms, webhookGuard, audit,
+                new WorkflowSourceWriteGuard(properties));
         var insightsOperations = new IntegrationInsightsOperationsService(integrations, definitions,
                 executions, insights, service, properties, organizations);
         mvc = MockMvcBuilders.standaloneSetup(
