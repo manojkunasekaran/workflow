@@ -3,6 +3,8 @@ package com.app.api.controller;
 import com.app.api.config.PublicFormExceptionHandler;
 import com.app.api.config.properties.WorkflowSecurityProperties;
 import com.app.api.service.WorkflowExecutionService;
+import com.app.api.exception.RootAdmissionUnavailableException;
+import com.app.persistence.entity.FormRegistrationEntity;
 import com.app.api.service.auth.AuthSessionService;
 import com.app.api.service.auth.UserAuthService;
 import com.app.api.service.form.FormPublicOrchestrationService;
@@ -92,6 +94,27 @@ class PublicFormTestAccessMvcTest {
                 .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"));
         verify(registrations).findByEnvironmentAndSlugAndActiveTrue(FormEnvironment.TEST, slug);
         verifyNoInteractions(definitions, executions, executionRepository, formSessions);
+    }
+
+    @Test
+    void authenticatedTestFormStillDeniesBeforeDefinitionOrDispatchWhenDurableAdmissionRequired() throws Exception {
+        authenticated();
+        String slug = FormSlugUtils.registrationSlug("intake", FormEnvironment.TEST);
+        FormRegistrationEntity registration = new FormRegistrationEntity();
+        registration.setSlug(slug);
+        registration.setEnvironment(FormEnvironment.TEST);
+        registration.setActive(true);
+        registration.setOrganizationId("org-1");
+        registration.setWorkflowDefinitionId("wf-1");
+        when(registrations.findByEnvironmentAndSlugAndActiveTrue(FormEnvironment.TEST, slug))
+                .thenReturn(Optional.of(registration));
+        doThrow(new RootAdmissionUnavailableException()).when(executions).requireLegacyRootIngressAvailable();
+        mvc.perform(cookiePost().header("Origin", "https://app.example"))
+                .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.errorCode").value("ROOT_ADMISSION_UNAVAILABLE"));
+        verify(executions).requireLegacyRootIngressAvailable();
+        verifyNoMoreInteractions(executions);
+        verifyNoInteractions(definitions, executionRepository, formSessions);
     }
 
     @Test

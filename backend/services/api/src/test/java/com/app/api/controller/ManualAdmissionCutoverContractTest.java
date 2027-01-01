@@ -12,6 +12,11 @@ import com.app.api.service.form.FormPublicOrchestrationService;
 import com.app.api.service.form.FormSessionTokenService;
 import com.app.api.service.form.FormStepResponseService;
 import com.app.api.service.form.FormSubmissionStoreService;
+import com.app.api.service.form.TestFormAccessGuard;
+import com.app.api.service.auth.AuthSessionService;
+import com.app.api.service.auth.UserAuthService;
+import com.app.api.config.properties.WorkflowSecurityProperties;
+import com.app.common.exception.UnauthorizedException;
 import com.app.api.service.poll.*;
 import com.app.api.service.webhook.*;
 import com.app.common.model.trigger.FormEnvironment;
@@ -336,11 +341,14 @@ class ManualAdmissionCutoverContractTest {
         var tokens = mock(FormSessionTokenService.class);
         var responseService = mock(FormStepResponseService.class);
         var submissions = mock(FormSubmissionStoreService.class);
+        var testFormGuard = new TestFormAccessGuard(mock(AuthSessionService.class), mock(UserAuthService.class),
+                mock(OrganizationMembershipRepository.class), mock(OrganizationRepository.class), new WorkflowSecurityProperties());
         var publicForm = new FormPublicOrchestrationService(formRegistrations, definitions, versions,
-                snapshotMapper, executions, tasks, service, tokens, responseService, submissions);
+                snapshotMapper, executions, tasks, service, tokens, responseService, submissions, testFormGuard);
         assertThrows(RootAdmissionUnavailableException.class,
                 () -> publicForm.submitLanding("slug", FormEnvironment.PROD, new FormSubmitRequest()));
-        assertThrows(RootAdmissionUnavailableException.class,
+        // TEST now authenticates before exposing runtime availability; no session cannot resolve a form.
+        assertThrows(UnauthorizedException.class,
                 () -> publicForm.submitLanding("slug", FormEnvironment.TEST, new FormSubmitRequest()));
         verifyNoInteractions(formRegistrations, tokens, responseService, submissions);
 
