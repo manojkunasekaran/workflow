@@ -40,6 +40,15 @@ class GlobalExceptionHandlerTest {
     private final GlobalExceptionHandler handler = new GlobalExceptionHandler();
 
     @Test
+    void workflowSourceInterlockReturnsFixedNoStore503() {
+        var response = handler.handleWorkflowSourceWriterUnavailable();
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+        assertThat(response.getBody().getErrorCode()).isEqualTo("SOURCE_WRITER_UNAVAILABLE");
+        assertThat(response.getBody().getMessage()).isEqualTo("Workflow source changes are unavailable.");
+    }
+
+    @Test
     void handlesValidationAndBadRequestExceptionsCleanly() throws Exception {
         BeanPropertyBindingResult bindingResult = new BeanPropertyBindingResult(new Object(), "req");
         bindingResult.addError(new FieldError("req", "changeNote", "size must be between 0 and 500"));

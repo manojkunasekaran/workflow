@@ -17,6 +17,8 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import com.app.api.dto.IntegrationResponse;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.enums.WorkflowStatus;
 import com.app.common.exception.ResourceNotFoundException;
@@ -64,6 +66,7 @@ class IntegrationServiceTest {
     private WorkflowAuditService workflowAuditService;
 
     private IntegrationService service;
+    private final WorkflowApiProperties sourceProperties = new WorkflowApiProperties();
     private final ObjectId actorId = new ObjectId();
 
     @BeforeEach
@@ -78,7 +81,20 @@ class IntegrationServiceTest {
                 new OrganizationAdminAccess(membershipRepository),
                 new PlatformAdminAccess(),
                 workflowDefinitionRepository,
-                workflowAuditService);
+                workflowAuditService, new WorkflowSourceWriteGuard(sourceProperties));
+    }
+
+    @Test
+    void durableRequiredBlocksIntegrationAndWorkflowMetadataWritesBeforeEffects() {
+        sourceProperties.setSourceWriterMode(WorkflowApiProperties.SourceWriterMode.DURABLE_REQUIRED);
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.createIntegration(null));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.updateIntegration("integration", null));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.publishIntegration("integration"));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.deprecateIntegration("integration"));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.deleteIntegration("integration"));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.assignUseCase("integration", null));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.removeUseCase("integration", "wf"));
+        verifyNoInteractions(integrationRepository, workflowDefinitionRepository, workflowAuditService);
     }
 
     @AfterEach

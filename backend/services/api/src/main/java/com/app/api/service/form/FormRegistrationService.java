@@ -1,5 +1,6 @@
 package com.app.api.service.form;
 
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.exception.ValidationException;
 import com.app.common.model.form.FormSlugUtils;
@@ -21,8 +22,10 @@ import java.util.UUID;
 public class FormRegistrationService {
 
     private final FormRegistrationRepository registrationRepository;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     public void deleteForWorkflowDefinition(String workflowDefinitionId) {
+        sourceWriteGuard.requireLegacyWrites();
         registrationRepository.findByWorkflowDefinitionId(workflowDefinitionId).forEach(registrationRepository::delete);
     }
 
@@ -40,15 +43,18 @@ public class FormRegistrationService {
     }
 
     public void deactivateProd(String workflowDefinitionId) {
+        sourceWriteGuard.requireLegacyWrites();
         registrationRepository.findByWorkflowDefinitionIdAndEnvironment(workflowDefinitionId, FormEnvironment.PROD)
                 .ifPresent(reg -> {
                     reg.setActive(false);
-                    reg.setUpdatedAt(Instant.now());
+                    reg.setSourceDraftVersion(null);
+                    reg.setUpdatedAt(Instant.now().truncatedTo(ChronoUnit.MILLIS));
                     registrationRepository.save(reg);
                 });
     }
 
     private void syncForEnvironment(WorkflowDefinition definition, FormEnvironment environment, boolean allowActive) {
+        sourceWriteGuard.requireLegacyWrites();
         TriggerConfig trigger = definition.getTrigger();
         if (trigger == null || trigger.getType() != TriggerType.FORM || trigger.getForm() == null) {
             registrationRepository.findByWorkflowDefinitionIdAndEnvironment(definition.getId(), environment)

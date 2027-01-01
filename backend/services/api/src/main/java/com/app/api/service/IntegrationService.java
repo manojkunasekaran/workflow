@@ -41,9 +41,11 @@ public class IntegrationService {
     private final PlatformAdminAccess platformAdminAccess;
     private final WorkflowDefinitionRepository workflowDefinitionRepository;
     private final WorkflowAuditService workflowAuditService;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     @Transactional
     public IntegrationResponse createIntegration(CreateIntegrationRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         orgAdminAccess.requireOrgAdmin();
         IntegrationScope scope = request.getScope() != null ? request.getScope() : IntegrationScope.USER;
         if (scope == IntegrationScope.SYSTEM) {
@@ -102,6 +104,7 @@ public class IntegrationService {
 
     @Transactional
     public IntegrationResponse updateIntegration(String id, UpdateIntegrationRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         IntegrationEntity entity = requireWritableIntegration(id);
 
         boolean catalogContentChanged =
@@ -128,6 +131,7 @@ public class IntegrationService {
 
     @Transactional
     public void publishIntegration(String id) {
+        sourceWriteGuard.requireLegacyWrites();
         IntegrationEntity entity = requireWritableIntegration(id);
         boolean systemCatalog = entity.getScope() == IntegrationScope.SYSTEM;
         boolean requiresReapproval = systemCatalog && entity.getStatus() == IntegrationStatus.PUBLISHED
@@ -148,6 +152,7 @@ public class IntegrationService {
 
     @Transactional
     public void deprecateIntegration(String id) {
+        sourceWriteGuard.requireLegacyWrites();
         IntegrationEntity entity = requireWritableIntegration(id);
         clearCatalogApproval(entity);
         entity.setStatus(IntegrationStatus.DEPRECATED);
@@ -156,6 +161,7 @@ public class IntegrationService {
 
     @Transactional
     public void deleteIntegration(String id) {
+        sourceWriteGuard.requireLegacyWrites();
         IntegrationEntity entity = requireWritableIntegration(id);
         if (entity.getStatus() == IntegrationStatus.PUBLISHED || entity.getStatus() == IntegrationStatus.DEPRECATED) {
             throw new IllegalArgumentException("Only DRAFT integrations can be deleted");
@@ -179,6 +185,7 @@ public class IntegrationService {
 
     @Transactional
     public IntegrationResponse assignUseCase(String integrationId, AssignUseCaseRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         IntegrationEntity integration = requireWritableIntegration(integrationId);
 
         WorkflowDefinition workflow = workflowDefinitionRepository.findByIdAndOrganizationId(
@@ -208,6 +215,7 @@ public class IntegrationService {
 
     @Transactional
     public void removeUseCase(String integrationId, String workflowId) {
+        sourceWriteGuard.requireLegacyWrites();
         requireWritableIntegration(integrationId);
 
         WorkflowDefinition workflow = workflowDefinitionRepository.findByIdAndOrganizationId(

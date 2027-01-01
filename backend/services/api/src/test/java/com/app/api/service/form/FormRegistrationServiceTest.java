@@ -1,5 +1,8 @@
 package com.app.api.service.form;
 
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
+import com.app.api.service.WorkflowSourceWriteGuard;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.model.trigger.FormEnvironment;
 import com.app.common.model.trigger.FormTriggerConfig;
@@ -17,6 +20,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
@@ -30,10 +35,25 @@ class FormRegistrationServiceTest {
     private FormRegistrationRepository registrationRepository;
 
     private FormRegistrationService service;
+    private final WorkflowApiProperties sourceProperties = new WorkflowApiProperties();
 
     @BeforeEach
     void setUp() {
-        service = new FormRegistrationService(registrationRepository);
+        service = new FormRegistrationService(registrationRepository, new WorkflowSourceWriteGuard(sourceProperties));
+    }
+
+    @Test
+    void durableRequiredBlocksAllRegistrationMutationPathsBeforeRepositoryWork() {
+        sourceProperties.setSourceWriterMode(WorkflowApiProperties.SourceWriterMode.DURABLE_REQUIRED);
+        WorkflowDefinition definition = formWorkflow("wf-1", "intake", true);
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.syncFromWorkflowDefinition(definition));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.syncTestFromWorkflowDefinition(definition));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.syncProdFromWorkflowDefinition(definition));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.deleteForWorkflowDefinition("wf-1"));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.deactivateProd("wf-1"));
+        sourceProperties.setSourceWriterMode(null);
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.syncTestFromWorkflowDefinition(definition));
+        verifyNoInteractions(registrationRepository);
     }
 
     @Test

@@ -79,6 +79,7 @@ public class WorkflowDefinitionService {
     private final FormRegistrationService formRegistrationService;
     private final WebhookOpenModeGuard webhookOpenModeGuard;
     private final WorkflowAuditService workflowAuditService;
+    private final WorkflowSourceWriteGuard sourceWriteGuard;
 
     /**
      * Create a new workflow draft. The id is always generated on the server: a client-supplied id is ignored,
@@ -94,6 +95,7 @@ public class WorkflowDefinitionService {
     public WorkflowDefinition createWorkflowDefinition(
             @NonNull WorkflowDefinition definition,
             Boolean hasInboundSecret) {
+        sourceWriteGuard.requireLegacyWrites();
         String orgId = organizationAccess.requireOrganizationId();
         definition.setId(UUID.randomUUID().toString());
         definition.setOrganizationId(orgId);
@@ -132,6 +134,7 @@ public class WorkflowDefinitionService {
             @NonNull String id,
             @NonNull WorkflowDefinition definition,
             Boolean hasInboundSecret) {
+        sourceWriteGuard.requireLegacyWrites();
         WorkflowDefinition existing = requireWorkflowInOrganization(id);
         WorkflowDefinition before = copyForAudit(existing);
 
@@ -163,6 +166,7 @@ public class WorkflowDefinitionService {
 
     @Transactional
     public PublishWorkflowResponse publishWorkflow(@NonNull String id, PublishWorkflowRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         String note = validateOptionalNote(request != null ? request.getChangeNote() : null, "changeNote");
         WorkflowDefinition existing = requireWorkflowInOrganization(id);
 
@@ -195,6 +199,7 @@ public class WorkflowDefinitionService {
 
     @Transactional
     public WorkflowDefinitionResponse unpublishWorkflow(@NonNull String id, UnpublishWorkflowRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         String note = validateOptionalNote(request != null ? request.getNote() : null, "note");
         WorkflowDefinition existing = requireWorkflowInOrganization(id);
         Integer previousPublishedVersion = existing.getPublishedVersion();
@@ -239,6 +244,7 @@ public class WorkflowDefinitionService {
             @NonNull String id,
             int version,
             RestoreWorkflowVersionRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         String note = validateOptionalNote(request != null ? request.getChangeNote() : null, "changeNote");
         boolean publish = request != null && Boolean.TRUE.equals(request.getPublish());
 
@@ -464,6 +470,7 @@ public class WorkflowDefinitionService {
 
     @Transactional
     public void deleteWorkflowDefinition(@NonNull String id) {
+        sourceWriteGuard.requireLegacyWrites();
         WorkflowDefinition existing = requireWorkflowInOrganization(id);
         triggerActivationService.deactivate(id);
         formRegistrationService.deleteForWorkflowDefinition(id);
@@ -477,6 +484,7 @@ public class WorkflowDefinitionService {
     }
 
     public com.app.api.dto.TestNodeResponse testNode(com.app.api.dto.TestNodeRequest request) {
+        sourceWriteGuard.requireLegacyWrites();
         // Reject before storing even a temporary editable draft.
         executionService.requireLegacyManualIngressAvailable();
         WorkflowDefinition draft = request.getDraftDefinition();

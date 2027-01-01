@@ -12,6 +12,8 @@ import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.service.webhook.WebhookOpenModeGuard;
 import com.app.api.validation.WorkflowDefinitionValidator;
 import com.app.common.constant.WorkflowExecutionStatus;
+import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.exception.WorkflowSourceWriterUnavailableException;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.entity.WorkflowVersion;
@@ -105,6 +107,7 @@ class WorkflowDefinitionServiceTest {
     private WorkflowAuditService workflowAuditService;
 
     private WorkflowDefinitionService service;
+    private final WorkflowApiProperties sourceProperties = new WorkflowApiProperties();
     private WorkflowDefinition pollWorkflow;
 
     @BeforeEach
@@ -123,12 +126,27 @@ class WorkflowDefinitionServiceTest {
                 organizationAccess,
                 formRegistrationService,
                 webhookOpenModeGuard,
-                workflowAuditService);
+                workflowAuditService, new WorkflowSourceWriteGuard(sourceProperties));
         pollWorkflow = buildPollWorkflow("def-1");
         pollWorkflow.setOrganizationId(ORG_ID);
         pollWorkflow.setDraftVersion(1);
         pollWorkflow.setStatus(WorkflowStatus.DRAFT);
         pollWorkflow.setHasUnpublishedChanges(true);
+    }
+
+    @Test
+    void durableRequiredBlocksAllLegacyDraftPublicationRestoreDeleteAndTestBeforeEffects() {
+        sourceProperties.setSourceWriterMode(WorkflowApiProperties.SourceWriterMode.DURABLE_REQUIRED);
+        WorkflowDefinition definition = new WorkflowDefinition();
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.createWorkflowDefinition(definition));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.updateWorkflowDefinition("wf", definition));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.publishWorkflow("wf", null));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.unpublishWorkflow("wf", null));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.restoreVersion("wf", 1, null));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.deleteWorkflowDefinition("wf"));
+        assertThrows(WorkflowSourceWriterUnavailableException.class, () -> service.testNode(null));
+        verifyNoInteractions(repository, versionRepository, validator, triggerActivationService, executionService,
+                formRegistrationService, workflowAuditService);
     }
 
     @Test
