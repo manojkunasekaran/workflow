@@ -58,6 +58,9 @@ class OAuthSignInServiceTest {
         assertThat(params.getFirst("code_challenge")).isEqualTo(AuthTokens.s256Challenge(verifier));
         assertThat(params.getFirst("code_challenge_method")).isEqualTo("S256");
         assertThat(params.getFirst("state")).isEqualTo(state);
+        assertThat(params.getFirst("nonce")).isEqualTo(AuthTokens.oidcNonce(state, verifier));
+        assertThat(params.getFirst("nonce")).isNotEqualTo(state).isNotEqualTo(verifier);
+        assertThat(AuthTokens.oidcNonce(state, AuthTokens.newToken())).isNotEqualTo(params.getFirst("nonce"));
     }
 
     @Test
@@ -100,34 +103,104 @@ class OAuthSignInServiceTest {
     }
 
     @Test
-    void exchangeProducesImmutableIdentityFromProviderClaimsOnly() {
-        MockHttpServletRequest request = new MockHttpServletRequest();
-        request.setCookies(
-                new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
-                new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER));
-        var profile = new OAuthSignInService.OAuthUserProfile();
-        profile.setSub("provider-sub");
-        profile.setEmail("provider@example.invalid");
-        profile.setEmailVerified(true);
-        when(restTemplate.exchange(eq("https://oauth2.googleapis.com/token"), eq(HttpMethod.POST),
-                any(HttpEntity.class), eq(java.util.Map.class)))
-                .thenReturn(ResponseEntity.ok(java.util.Map.of("access_token", "synthetic-token")));
-        when(restTemplate.exchange(eq("https://www.googleapis.com/oauth2/v3/userinfo"), eq(HttpMethod.GET),
-                any(HttpEntity.class), eq(OAuthSignInService.OAuthUserProfile.class)))
-                .thenReturn(ResponseEntity.ok(profile));
-
-        var identity = service.exchangeCodeAndFetchProfile("code", EXPECTED_STATE, request,
-                new MockHttpServletResponse());
-        profile.setSub("changed");
-        profile.setEmailVerified(false);
+    void exchangeRequiresSignedIdTokenAndMatchingUserInfoBeforeCreatingIdentity() throws Exception {
+        var flow = signedFlow(true, "provider-sub", "provider@example.invalid");
+        var identity = flow.service().exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                proofRequest(), new MockHttpServletResponse());
         assertThat(identity.subject()).isEqualTo("provider-sub");
         assertThat(identity.email()).isEqualTo("provider@example.invalid");
         assertThat(identity.emailVerified()).isTrue();
         assertThat(identity.toString()).doesNotContain("provider-sub", "provider@example.invalid");
+        flow.server().verify();
+    }
+
+    @Test
+    void userInfoCannotSubstituteAnotherSubjectOrEmailOrElevateUnverifiedSignedEmail() throws Exception {
+        var wrongSubject = signedFlow(true, "other-sub", "provider@example.invalid");
+        assertThatThrownBy(() -> wrongSubject.service().exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                proofRequest(), new MockHttpServletResponse())).isInstanceOf(ValidationException.class).hasNoCause();
+        wrongSubject.server().verify();
+        var wrongEmail = signedFlow(true, "provider-sub", "other@example.invalid");
+        assertThatThrownBy(() -> wrongEmail.service().exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                proofRequest(), new MockHttpServletResponse())).isInstanceOf(ValidationException.class).hasNoCause();
+        wrongEmail.server().verify();
+        var unverified = signedFlow(false, "provider-sub", "provider@example.invalid");
+        var identity = unverified.service().exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                proofRequest(), new MockHttpServletResponse());
+        assertThat(identity.emailVerified()).isFalse();
+        unverified.server().verify();
+    }
+
+    @Test
+    void missingIdTokenCannotFallBackToUserInfo() {
+        when(restTemplate.exchange(eq("https://oauth2.googleapis.com/token"), eq(HttpMethod.POST),
+                any(HttpEntity.class), eq(java.util.Map.class)))
+                .thenReturn(ResponseEntity.ok(java.util.Map.of("access_token", "synthetic-token")));
+        assertThatThrownBy(() -> service.exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                proofRequest(), new MockHttpServletResponse())).isInstanceOf(ValidationException.class).hasNoCause();
         verify(restTemplate).exchange(eq("https://oauth2.googleapis.com/token"), eq(HttpMethod.POST),
                 any(HttpEntity.class), eq(java.util.Map.class));
-        verify(restTemplate).exchange(eq("https://www.googleapis.com/oauth2/v3/userinfo"), eq(HttpMethod.GET),
-                any(HttpEntity.class), eq(OAuthSignInService.OAuthUserProfile.class));
+        org.mockito.Mockito.verifyNoMoreInteractions(restTemplate);
+    }
+
+    @Test
+    void wrongNonceRejectsSignedTokenBeforeUserInfoCall() throws Exception {
+        var key = GoogleOidcTestFixtures.key("fixture-wrong-nonce");
+        String idToken = GoogleOidcTestFixtures.signed(key, key.getKeyID(),
+                GoogleOidcTestFixtures.claims(java.time.Instant.now(), AuthTokens.newToken()).build());
+        var template = new RestTemplate();
+        var server = org.springframework.test.web.client.MockRestServiceServer.bindTo(template).build();
+        expectTokenAndKeys(server, idToken, GoogleOidcTestFixtures.jwks(key));
+        var actual = new OAuthSignInService(authProperties, new MockEnvironment(), template);
+        assertThatThrownBy(() -> actual.exchangeCodeAndFetchProfile("code", EXPECTED_STATE,
+                proofRequest(), new MockHttpServletResponse())).isInstanceOf(ValidationException.class).hasNoCause();
+        server.verify(); // no UserInfo expectation: an extra call fails the test
+    }
+
+    private record SignedFlow(OAuthSignInService service,
+                              org.springframework.test.web.client.MockRestServiceServer server) {}
+
+    private SignedFlow signedFlow(boolean signedEmailVerified, String userInfoSub, String userInfoEmail) throws Exception {
+        var key = GoogleOidcTestFixtures.key("fixture-success");
+        var claims = GoogleOidcTestFixtures.claims(java.time.Instant.now(), AuthTokens.oidcNonce(EXPECTED_STATE, PKCE_VERIFIER))
+                .claim("email_verified", signedEmailVerified)
+                .claim("at_hash", GoogleOidcTestFixtures.accessHash(GoogleOidcTestFixtures.ACCESS)).build();
+        String idToken = GoogleOidcTestFixtures.signed(key, key.getKeyID(), claims);
+        var template = new RestTemplate();
+        var server = org.springframework.test.web.client.MockRestServiceServer.bindTo(template).build();
+        expectTokenAndKeys(server, idToken, GoogleOidcTestFixtures.jwks(key));
+        String profile = new ObjectMapper().writeValueAsString(java.util.Map.of("sub", userInfoSub,
+                "email", userInfoEmail, "email_verified", true, "name", "Provider User"));
+        server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo(
+                        "https://www.googleapis.com/oauth2/v3/userinfo"))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.method(HttpMethod.GET))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.header(HttpHeaders.AUTHORIZATION,
+                        "Bearer " + GoogleOidcTestFixtures.ACCESS))
+                .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(profile,
+                        org.springframework.http.MediaType.APPLICATION_JSON));
+        return new SignedFlow(new OAuthSignInService(authProperties, new MockEnvironment(), template), server);
+    }
+
+    private void expectTokenAndKeys(org.springframework.test.web.client.MockRestServiceServer server,
+                                    String idToken, String jwks) throws Exception {
+        String tokenBody = new ObjectMapper().writeValueAsString(java.util.Map.of("access_token",
+                GoogleOidcTestFixtures.ACCESS, "id_token", idToken));
+        server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo("https://oauth2.googleapis.com/token"))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.method(HttpMethod.POST))
+                .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(tokenBody,
+                        org.springframework.http.MediaType.APPLICATION_JSON));
+        server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo(GoogleOidcIdentityVerifier.JWKS.toString()))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.method(HttpMethod.GET))
+                .andExpect(request -> assertThat(request.getHeaders().containsKey(HttpHeaders.AUTHORIZATION)).isFalse())
+                .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(jwks,
+                        org.springframework.http.MediaType.APPLICATION_JSON));
+    }
+
+    private MockHttpServletRequest proofRequest() {
+        var request = new MockHttpServletRequest();
+        request.setCookies(new Cookie(authProperties.getOauthStateCookieName(), EXPECTED_STATE),
+                new Cookie(authProperties.getOauthPkceCookieName(), PKCE_VERIFIER));
+        return request;
     }
 
     @Test

@@ -112,6 +112,24 @@ class AuthModeControllerContractTest {
     }
 
     @Test
+    void signInAndCancelledCallbackDoNotCacheOrForwardBrowserProofParameters() throws Exception {
+        properties.setMode(AuthMode.OAUTH);
+        properties.getOauth().setClientId("synthetic-client");
+        properties.getOauth().setClientSecret("synthetic-secret");
+        when(oauth.buildAuthorizationRedirect(any())).thenReturn("https://accounts.google.com/synthetic");
+        var mvc = mvc(users);
+        mvc.perform(get("/auth/sign-in")).andExpect(status().is3xxRedirection())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"));
+        mvc.perform(get("/auth/callback").param("state", "synthetic-state")).andExpect(status().is3xxRedirection())
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"));
+        verify(oauth).clearSignInCookies(any());
+        verify(oauth, never()).exchangeCodeAndFetchProfile(any(), any(), any(), any());
+        verifyNoInteractions(accounts, sessions);
+    }
+
+    @Test
     void oauthAccountRetainsAccessThroughExistingAuthenticatedEntryPoints() throws Exception {
         properties.setMode(AuthMode.OAUTH);
         properties.getOauth().setClientId("synthetic-client");

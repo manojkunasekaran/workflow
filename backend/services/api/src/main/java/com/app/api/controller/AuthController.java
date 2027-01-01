@@ -72,6 +72,7 @@ public class AuthController {
     /** OAuth sign-in — only when {@link AuthMode#OAUTH} is enabled and configured. */
     @GetMapping("/sign-in")
     public RedirectView oauthSignIn(HttpServletResponse response) {
+        protectSignInResponse(response);
         requireOauthMode();
         String url = oauthSignInService.buildAuthorizationRedirect(response);
         return new RedirectView(url);
@@ -84,8 +85,10 @@ public class AuthController {
             @RequestParam(required = false) String state,
             HttpServletRequest request,
             HttpServletResponse response) {
+        protectSignInResponse(response);
         requireOauthMode();
         if (code == null || code.isBlank()) {
+            oauthSignInService.clearSignInCookies(response);
             return errorRedirect("Sign-in was cancelled.");
         }
         OAuthSignInService.VerifiedOAuthIdentity identity =
@@ -150,6 +153,13 @@ public class AuthController {
             return demoSignInService.signInAsUser();
         }
         throw new ValidationException("role must be admin, org-admin, or user.");
+    }
+
+    private static void protectSignInResponse(HttpServletResponse response) {
+        // Authorization code and random browser proof parameters must not be
+        // propagated by a subsequent same-origin redirect or cached response.
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Referrer-Policy", "no-referrer");
     }
 
     private void requireOauthMode() {

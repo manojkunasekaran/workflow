@@ -48,6 +48,19 @@ public final class AuthTokens {
         return URL_ENCODER.encodeToString(sha256(codeVerifier.getBytes(StandardCharsets.US_ASCII)));
     }
 
+    /**
+     * Bind the OIDC nonce to the independently random state and secret PKCE verifier.
+     * Both existing __Host- proof cookies are required at callback; the nonce is
+     * non-reversible and never needs a new browser cookie or persisted credential.
+     */
+    static String oidcNonce(String state, String codeVerifier) {
+        if (!isCanonicalToken(state) || !isCanonicalToken(codeVerifier)) {
+            throw new IllegalArgumentException("Invalid sign-in proof");
+        }
+        String bound = "wap-google-oidc-nonce-v1." + state + "." + codeVerifier;
+        return URL_ENCODER.encodeToString(sha256(bound.getBytes(StandardCharsets.US_ASCII)));
+    }
+
     private static byte[] sha256(byte[] input) {
         try {
             return MessageDigest.getInstance("SHA-256").digest(input);

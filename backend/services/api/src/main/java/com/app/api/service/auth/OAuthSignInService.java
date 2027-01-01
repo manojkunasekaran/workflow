@@ -28,7 +28,8 @@ import java.util.Map;
  *
  * <p>Threat controls: a random {@code state} bound to the browser by a cookie (login CSRF), a PKCE
  * code_verifier kept in an HttpOnly cookie (authorization code interception), the access token sent as a
- * Bearer header (never in a URL), and {@code email_verified} checked before an email can grant rights.
+ * Bearer header (never in a URL). A signed, nonce-bound Google ID token is mandatory before
+ * fetching UserInfo; the returned subject/email must match the verified signed identity.
  */
 @Service
 public class OAuthSignInService {
@@ -40,12 +41,14 @@ public class OAuthSignInService {
     private final AuthProperties authProperties;
     private final Environment environment;
     private final RestTemplate restTemplate;
+    private final GoogleOidcIdentityVerifier identityVerifier;
 
     public OAuthSignInService(AuthProperties authProperties, Environment environment,
                               @Qualifier("oauthSignInRestTemplate") RestTemplate restTemplate) {
         this.authProperties = authProperties;
         this.environment = environment;
         this.restTemplate = restTemplate;
+        this.identityVerifier = new GoogleOidcIdentityVerifier(restTemplate);
     }
 
     public String buildAuthorizationRedirect(HttpServletResponse response) {
@@ -64,6 +67,7 @@ public class OAuthSignInService {
                 .queryParam("response_type", "code")
                 .queryParam("scope", urlEncode("openid email profile"))
                 .queryParam("state", state)
+                .queryParam("nonce", AuthTokens.oidcNonce(state, codeVerifier))
                 .queryParam("code_challenge", AuthTokens.s256Challenge(codeVerifier))
                 .queryParam("code_challenge_method", "S256")
                 .queryParam("access_type", "online")
@@ -74,8 +78,10 @@ public class OAuthSignInService {
 
     public VerifiedOAuthIdentity exchangeCodeAndFetchProfile(
             String code, String state, HttpServletRequest request, HttpServletResponse response) {
-        if (!authProperties.isOauthSignInAvailable() || code == null || code.isBlank()) {
-            throw new ValidationException("Sign-in could not be completed. Please try again.");
+        if (!authProperties.isOauthSignInAvailable() || code == null || code.isBlank()
+                || code.length() > 4096 || !code.chars().allMatch(c -> c >= 0x21 && c <= 0x7e)) {
+            clearSignInCookies(response);
+            throw unavailable();
         }
         String codeVerifier = validateState(state, request, response);
 
@@ -87,25 +93,36 @@ public class OAuthSignInService {
                 "grant_type", "authorization_code",
                 "code_verifier", codeVerifier);
 
-        @SuppressWarnings("unchecked")
-        ResponseEntity<Map> tokenResponse = restTemplate.exchange(
-                TOKEN_URL, HttpMethod.POST, com.app.api.oauth.OAuthHttpForm.postEntity(tokenBody), Map.class);
-        Map<String, Object> tokenMap = tokenResponse.getBody();
-        if (!tokenResponse.getStatusCode().is2xxSuccessful() || tokenMap == null
-                || !(tokenMap.get("access_token") instanceof String accessToken) || accessToken.isBlank()) {
-            throw new ValidationException("Sign-in could not be completed. Please try again.");
-        }
+        try {
+            @SuppressWarnings("unchecked")
+            ResponseEntity<Map> tokenResponse = restTemplate.exchange(
+                    TOKEN_URL, HttpMethod.POST, com.app.api.oauth.OAuthHttpForm.postEntity(tokenBody), Map.class);
+            Map<String, Object> tokenMap = tokenResponse.getBody();
+            if (tokenResponse.getStatusCode().value() != 200 || tokenMap == null
+                    || !(tokenMap.get("access_token") instanceof String accessToken)
+                    || !GoogleOidcIdentityVerifier.validAccessToken(accessToken)
+                    || !(tokenMap.get("id_token") instanceof String idToken)) {
+                throw unavailable();
+            }
+            GoogleOidcIdentityVerifier.Identity signed = identityVerifier.verify(idToken, accessToken,
+                    authProperties.getOauth().getClientId(), AuthTokens.oidcNonce(state, codeVerifier));
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setBearerAuth(accessToken);
-        ResponseEntity<OAuthUserProfile> userResponse = restTemplate.exchange(
-                USERINFO_URL, HttpMethod.GET, new HttpEntity<>(headers), OAuthUserProfile.class);
-        OAuthUserProfile profile = userResponse.getBody();
-        if (!userResponse.getStatusCode().is2xxSuccessful() || profile == null
-                || profile.getSub() == null || profile.getSub().isBlank()) {
-            throw new ValidationException("Sign-in could not be completed. Please try again.");
+            HttpHeaders headers = new HttpHeaders();
+            headers.setBearerAuth(accessToken);
+            ResponseEntity<OAuthUserProfile> userResponse = restTemplate.exchange(
+                    USERINFO_URL, HttpMethod.GET, new HttpEntity<>(headers), OAuthUserProfile.class);
+            OAuthUserProfile profile = userResponse.getBody();
+            // OIDC requires exact sub equality between signed ID token and
+            // UserInfo; email also must match before using profile data.
+            // UserInfo cannot independently grant verified email status.
+            if (userResponse.getStatusCode().value() != 200 || profile == null
+                    || !signed.subject().equals(profile.getSub()) || !signed.email().equals(profile.getEmail())) {
+                throw unavailable();
+            }
+            return new VerifiedOAuthIdentity(signed, profile);
+        } catch (RuntimeException failure) {
+            throw unavailable();
         }
-        return new VerifiedOAuthIdentity(profile);
     }
 
     public String getCallbackUrl() {
@@ -124,8 +141,7 @@ public class OAuthSignInService {
     private String validateState(String state, HttpServletRequest request, HttpServletResponse response) {
         String expectedState = AuthCookies.read(request, authProperties.getOauthStateCookieName()).orElse(null);
         String codeVerifier = AuthCookies.read(request, authProperties.getOauthPkceCookieName()).orElse(null);
-        AuthCookies.clear(response, authProperties, authProperties.getOauthStateCookieName());
-        AuthCookies.clear(response, authProperties, authProperties.getOauthPkceCookieName());
+        clearSignInCookies(response);
 
         if (expectedState == null || codeVerifier == null || !AuthTokens.isCanonicalToken(state)
                 || !MessageDigest.isEqual(
@@ -135,13 +151,22 @@ public class OAuthSignInService {
         return codeVerifier;
     }
 
+    public void clearSignInCookies(HttpServletResponse response) {
+        AuthCookies.clear(response, authProperties, authProperties.getOauthStateCookieName());
+        AuthCookies.clear(response, authProperties, authProperties.getOauthPkceCookieName());
+    }
+
+    private static ValidationException unavailable() {
+        return new ValidationException("Sign-in could not be completed. Please try again.");
+    }
+
     private static String urlEncode(String value) {
         return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     /**
      * Internal result of the fixed-provider authorization-code exchange. Not a request DTO:
-     * only this service can create it after the state/PKCE and provider response checks.
+     * only this service can create it after state/PKCE, signed ID token and UserInfo binding checks.
      * The wire DTO below remains separate and no credential or raw token is retained.
      */
     public static final class VerifiedOAuthIdentity {
@@ -151,10 +176,10 @@ public class OAuthSignInService {
         private final String displayName;
         private final String pictureUrl;
 
-        private VerifiedOAuthIdentity(OAuthUserProfile profile) {
-            this.subject = profile.getSub();
-            this.email = profile.getEmail();
-            this.emailVerified = profile.isEmailVerified();
+        private VerifiedOAuthIdentity(GoogleOidcIdentityVerifier.Identity signed, OAuthUserProfile profile) {
+            this.subject = signed.subject();
+            this.email = signed.email();
+            this.emailVerified = signed.emailVerified() && profile.isEmailVerified();
             this.displayName = profile.getName();
             this.pictureUrl = profile.getPictureUrl();
         }

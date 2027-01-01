@@ -85,7 +85,9 @@ tests = [
     ("POST", "/rest/forms/public/test-share/submit" + query, "form_public_api", 204),
     ("GET", "/rest/webhook-events/" + secrets[0] + query, "webhook_api", 204),
     ("POST", "/rest/webhook-events/" + secrets[0] + query, "webhook_api", 204),
+    ("GET", "/rest/auth/sign-in" + query, "auth_api", 204),
     ("GET", "/rest/auth/callback" + query, "auth_api", 204),
+    ("GET", "/rest/auth/me" + query, "auth_api", 204),
     ("GET", "/rest/oauth/callback" + query, "oauth_api", 204),
     ("GET", "/rest/unrecognized/" + secrets[0] + query, "other_api", 204),
     ("GET", "/rest/workflows/" + secrets[0] + query, "workflows_api", 204),
@@ -95,7 +97,8 @@ tests = [
 correlations = {}
 for method, path, route, expected_status in tests:
     status, request_id, referrer_policy = request(method, path, secrets[7] if method == "POST" else None)
-    assert referrer_policy == ("no-referrer" if route in {"form_test_share_api", "webhook_api"} else "strict-origin-when-cross-origin"), route
+    proof_route = path.partition("?")[0] in {"/rest/auth/sign-in", "/rest/auth/callback", "/rest/oauth/callback"}
+    assert referrer_policy == ("no-referrer" if proof_route or route in {"form_test_share_api", "webhook_api"} else "strict-origin-when-cross-origin"), route
     assert status == expected_status, (route, status)
     if expected_status == 204:
         assert request_id and re.fullmatch("[a-f0-9]{32}", request_id)

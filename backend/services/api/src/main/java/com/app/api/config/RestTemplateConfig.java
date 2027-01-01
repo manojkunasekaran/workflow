@@ -5,6 +5,9 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Primary;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.client.ClientHttpResponse;
+import org.springframework.web.client.ResponseErrorHandler;
+import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
 import java.io.IOException;
@@ -28,6 +31,18 @@ public class RestTemplateConfig {
     public RestTemplate oauthSignInRestTemplate(RestTemplateBuilder builder) {
         return builder
                 .requestFactory(NoRedirectRequestFactory::new)
+                .errorHandler(new ResponseErrorHandler() {
+                    @Override
+                    public boolean hasError(ClientHttpResponse response) throws IOException {
+                        return response.getStatusCode().isError();
+                    }
+
+                    @Override
+                    public void handleError(ClientHttpResponse response) {
+                        // Do not buffer or attach an arbitrary provider's error body.
+                        throw new RestClientException("Identity provider unavailable");
+                    }
+                })
                 .setConnectTimeout(Duration.ofSeconds(10))
                 .setReadTimeout(Duration.ofSeconds(30))
                 .build();
