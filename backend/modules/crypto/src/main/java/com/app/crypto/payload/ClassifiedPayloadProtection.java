@@ -190,6 +190,45 @@ public final class ClassifiedPayloadProtection {
      * returns a successful plaintext fallback.
      */
     public Envelope seal(Context context, byte[] approvedPlaintext) {
+        return seal(context, approvedPlaintext, null);
+    }
+
+    /** Check only the concrete mounted provider lifecycle, never any payload or caller authorization. */
+    public boolean hasOpenMountedNativeProvider() {
+        return keys instanceof MountedPayloadKeyRing mounted && mounted.isOpen();
+    }
+
+    /**
+     * Inventory-only preflight for the closed native result protocol. The final
+     * mounted implementation is local, bounded and read-only; never call an
+     * arbitrary policy or managed-provider callback from a replayable database
+     * transaction. This is NOT a data access grant or a promise that later
+     * cryptographic operations will succeed.
+     */
+    public MountedPayloadKeyRing.NativeKeyIdentity currentMountedNativeSealIdentity(Context context) {
+        if (!(keys instanceof MountedPayloadKeyRing mounted)) throw unavailable();
+        try {
+            var identity = mounted.currentNativeKeyIdentity(context);
+            requireId(identity.version());
+            if (identity.contextProof() == null || !identity.contextProof().matches("[0-9a-f]{64}")) throw unavailable();
+            return identity;
+        } catch (Exception ignored) {
+            throw unavailable();
+        }
+    }
+
+    /**
+     * Seal only under the exact current mounted key version committed by the
+     * native claim. Independently enforce the usual SEAL access policy and
+     * never switch to another active key if the claimed version is stale.
+     */
+    public Envelope sealMountedNative(Context context, byte[] approvedPlaintext, String claimedKeyVersion) {
+        requireId(claimedKeyVersion);
+        if (!(keys instanceof MountedPayloadKeyRing)) throw unavailable();
+        return seal(context, approvedPlaintext, claimedKeyVersion);
+    }
+
+    private Envelope seal(Context context, byte[] approvedPlaintext, String expectedKeyVersion) {
         byte[] dataKey = null;
         byte[] plaintextCopy = null;
         byte[] providerKey = null;
@@ -202,6 +241,7 @@ public final class ClassifiedPayloadProtection {
             plaintextCopy = approvedPlaintext.clone();
             String keyVersion = keys.currentKeyVersion(context);
             requireId(keyVersion);
+            if (expectedKeyVersion != null && !expectedKeyVersion.equals(keyVersion)) throw unavailable();
 
             dataKey = new byte[DEK_BYTES];
             random.nextBytes(dataKey);

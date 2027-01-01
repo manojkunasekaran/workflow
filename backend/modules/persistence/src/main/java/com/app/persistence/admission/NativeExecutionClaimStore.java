@@ -41,10 +41,12 @@ import static com.mongodb.client.model.Updates.*;
 /** Dormant generation-zero deterministic execution claim. No listener, retry, recovery or effect authority. */
 final class NativeExecutionClaimStore {
     static final String SLOTS="execution_concurrency_slots";
-    static final String MARKER="native-execution-claim-preparation-v1";
+    static final String MARKER="native-execution-claim-preparation-v2";
     static final String RESULTS="native_execution_results";
     static final String RESULT_INDEX="native_result_root_attempt_ordinal_unique";
-    static final String TERMINAL_MARKER="native-execution-terminal-preparation-v1";
+    static final String TERMINAL_MARKER="native-execution-terminal-preparation-v2";
+    private static final String LEGACY_CLAIM_MARKER="native-execution-claim-preparation-v1";
+    private static final String LEGACY_TERMINAL_MARKER="native-execution-terminal-preparation-v1";
     private final MongoDatabase db;
     private final AdmissionTransactionRunner runner;
     private final Clock clock;
@@ -69,7 +71,7 @@ final class NativeExecutionClaimStore {
     }
 
     record Lease(String organizationId,String executionId,Pin pin,List<String> taskIds,
-                 String owner,long fence,long attempt,Instant expiresAt) {
+                 String owner,long fence,long attempt,Instant expiresAt,String payloadKeyVersion,String payloadKeyBinding) {
         Lease { taskIds=List.copyOf(taskIds); }
         @Override public String toString(){return "NativeExecutionLease[redacted]";}
     }
@@ -77,8 +79,8 @@ final class NativeExecutionClaimStore {
         Unavailable(){super("Native execution claim unavailable");}
     }
     static Document preparationMarker() {
-        return new Document("_id",MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",1)
-                .append("slots",SLOTS);
+        return new Document("_id",MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",2)
+                .append("slots",SLOTS).append("payloadKeyProtocol","MOUNTED_CONTEXT_PIN_V1");
     }
 
     /**
@@ -86,18 +88,17 @@ final class NativeExecutionClaimStore {
      * Tenant, exact immutable pin, graph order, quota authority and slot are database-derived.
      * No claim before SENT; an ambiguous publisher or claim does not grant execution authority.
      */
-    Optional<Lease> claim(Envelope envelope,String owner) {
+    Optional<Lease> claim(Envelope envelope,String owner,ClassifiedPayloadProtection protection) {
         Objects.requireNonNull(envelope);
+        Objects.requireNonNull(protection);
         if(!opaque(owner))throw new IllegalArgumentException("Invalid worker owner");
         if(envelope.wakeGeneration()!=0 || !uuid(envelope.executionId())) return Optional.empty();
         String executionId=envelope.executionId();
         // Outside transaction: Mongo listIndexes requires this; deployment freezes DDL.
         requireIndexes();
+        requireResultCollection();
         var result=runner.run((session,now)->{
-            var markers=db.getCollection(SCHEMA);
-            if(!AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
-                    || !DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first())
-                    || !preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())) throw new Unavailable();
+            if(!nativeMarkersReady(session))throw new Unavailable();
             var roots=db.getCollection(ROOTS);
             Document root=roots.find(session,eq("_id",executionId)).first();
             if(root==null || !"QUEUED".equals(root.get("status")) || !"ASYNC".equals(root.get("executionType"))
@@ -106,6 +107,7 @@ final class NativeExecutionClaimStore {
                     || root.containsKey("workerOwner") || root.containsKey("workerLeaseUntil")
                     || root.containsKey("workerAttempt") || root.containsKey("nativeTaskIds")
                     || root.containsKey("nativeSnapshotId") || root.containsKey("nativeSourceDigest")
+                    || root.containsKey("nativePayloadKeyVersion") || root.containsKey("nativePayloadKeyBinding")
                     || root.containsKey("nativeAttemptState") || root.containsKey("nativeTerminalEvidenceDigest")
                     || root.containsKey("nativeTerminalOwner") || root.containsKey("nativeTerminalPolicyRevision")
                     || root.containsKey("concurrencySlotHeld") || root.containsKey("concurrencySlotEpoch")
@@ -166,24 +168,32 @@ final class NativeExecutionClaimStore {
                 return Optional.<Lease>empty();
             var slots=db.getCollection(SLOTS);
             if(slots.find(session,eq("_id",executionId)).first()!=null) return Optional.<Lease>empty();
+            Date expiry=Date.from(now.plus(leaseLength));
+            var tasks=plan.orElseThrow().orderedTaskIds();
+            // Pure local mounted-key inventory check for the exact database-derived graph and
+            // ordinal identities, BEFORE any source fence, slot, audit or root mutation.
+            var keyPin=payloadKeyPin(protection,org,executionId,pin,tasks,1L,1L,sourceDigest);
+            if(keyPin.isEmpty())return Optional.<Lease>empty();
+            var selected=keyPin.orElseThrow();
+            var lease=new Lease(org,executionId,pin,tasks,owner,1L,1L,expiry.toInstant(),selected.version(),selected.binding());
             // This coordinates source changes after admission; it does not reauthorize the actor or cancel admitted work.
             sourceFence.fenceExecutionClaim(session,new ObjectId(actor),org);
             require(guards.updateOne(session,and(eq("_id",org),eq("revision",revision),eq("concurrencyEpoch",epoch),eq("concurrencyInUse",inUse),eq("concurrencyCap",cap)),inc("concurrencyInUse",1L)).getModifiedCount()==1L);
             slots.insertOne(session,new Document("_id",executionId).append("schemaVersion",1).append("organizationId",org)
                     .append("rootExecutionId",executionId).append("wakeGeneration",0L).append("workerFence",1L)
                     .append("workerAttempt",1L).append("status","HELD").append("policyRevision",revision)
+                    .append("nativePayloadKeyVersion",lease.payloadKeyVersion()).append("nativePayloadKeyBinding",lease.payloadKeyBinding())
                     .append("inventoryEpoch",epoch).append("acquiredAt",time));
-            Date expiry=Date.from(now.plus(leaseLength));
-            var tasks=plan.orElseThrow().orderedTaskIds();
             require(roots.updateOne(session,and(eq("_id",executionId),eq("organizationId",org),eq("status","QUEUED"),eq("workerFence",0L),eq("wakeGeneration",0L)),combine(set("status","RUNNING"),set("workerOwner",owner),
                     set("workerLeaseUntil",expiry),set("workerFence",1L),set("workerAttempt",1L),
                     set("nativeTaskIds",tasks),set("nativeSnapshotId",snapshot.getId()),set("nativeSourceDigest",sourceDigest),
+                    set("nativePayloadKeyVersion",lease.payloadKeyVersion()),set("nativePayloadKeyBinding",lease.payloadKeyBinding()),
                     set("nativeAttemptState","CLAIMED"),set("concurrencySlotHeld",true),set("concurrencySlotEpoch",epoch),
                     set("updatedAt",time))).getModifiedCount()==1L);
             String eventId=UUID.randomUUID().toString();
             db.getCollection(JOURNAL).insertOne(session,new Document("_id",eventId).append("eventId",eventId)
                     .append("schemaVersion",1).append("partitionType","VERIFIED_ORG").append("partitionScopeId",org)
-                    .append("organizationId",org).append("operationEventKey",hmac.digest("native-worker-claim-event-v1",org,executionId,"0","1"))
+                    .append("organizationId",org).append("operationEventKey",nativeEventKey("native-worker-claim-event-v2",lease))
                     .append("operationId",executionId).append("correlationId",executionId).append("domain","EXECUTION")
                     .append("action","WORKER_CLAIM").append("source","ENGINE").append("producer","native-worker")
                     .append("actorKind","SERVICE").append("actorRef",owner).append("resourceType","WORKFLOW_EXECUTION")
@@ -195,7 +205,7 @@ final class NativeExecutionClaimStore {
                     .append("partitionType","VERIFIED_ORG").append("partitionScopeId",org).append("eventId",eventId)
                     .append("sinkId","CANONICAL_PROJECTION").append("status","PENDING").append("dueAt",time)
                     .append("attempts",0L).append("publisherFence",0L));
-            return Optional.of(new Lease(org,executionId,pin,tasks,owner,1L,1L,expiry.toInstant()));
+            return Optional.of(lease);
         });
         if(result instanceof AdmissionTransactionRunner.Committed<Optional<Lease>> committed)
             return committed.value().filter(lease->lease.expiresAt().isAfter(clock.instant()));
@@ -205,8 +215,9 @@ final class NativeExecutionClaimStore {
     enum CompletionOutcome { COMPLETED, NOT_ELIGIBLE, RECONCILIATION_REQUIRED }
 
     static Document terminalPreparationMarker() {
-        return new Document("_id",TERMINAL_MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",1)
-                .append("results",RESULTS).append("resultIdentityIndex",RESULT_INDEX);
+        return new Document("_id",TERMINAL_MARKER).append("state","PREPARATION_SCHEMA").append("schemaVersion",2)
+                .append("results",RESULTS).append("resultIdentityIndex",RESULT_INDEX)
+                .append("payloadKeyProtocol","MOUNTED_CONTEXT_PIN_V1");
     }
 
     private String sourceDigest(Pin pin,WorkflowVersion snapshot) {
@@ -247,6 +258,12 @@ final class NativeExecutionClaimStore {
                 var exact=readAttempt(session,lease,now,"CLAIMED",null);
                 if(exact.isEmpty())return Optional.<Prepared>empty();
                 var state=exact.orElseThrow();
+                // No stale/relabeled/replaced active KEK can move CLAIMED to EFFECT_PREPARED.
+                var current=payloadKeyPin(protection,lease.organizationId(),lease.executionId(),lease.pin(),
+                        lease.taskIds(),lease.fence(),lease.attempt(),state.digest());
+                if(current.isEmpty() || !lease.payloadKeyVersion().equals(current.orElseThrow().version())
+                        || !constantDigestEquals(lease.payloadKeyBinding(),current.orElseThrow().binding()))
+                    return Optional.<Prepared>empty();
                 if(db.getCollection(RESULTS).find(session,eq("rootExecutionId",lease.executionId()))
                         .hintString(RESULT_INDEX).limit(1).first()!=null)return Optional.<Prepared>empty();
                 Date written=Date.from(clock.instant());
@@ -255,7 +272,7 @@ final class NativeExecutionClaimStore {
                 require(db.getCollection(ROOTS).updateOne(session,active(lease,"CLAIMED",null,written),
                         combine(set("nativeAttemptState","EFFECT_PREPARED"),set("nativeInvocation",invocation),
                                 set("nativePreparedAt",written),set("updatedAt",written))).getModifiedCount()==1L);
-                terminalAudit(session,lease,"NATIVE_EFFECT_PREPARED","native-effect-prepared-event-v1",state.policyRevision(),
+                terminalAudit(session,lease,"NATIVE_EFFECT_PREPARED","native-effect-prepared-event-v2",state.policyRevision(),
                         written,0,null);
                 return Optional.of(state);
             });
@@ -277,8 +294,9 @@ final class NativeExecutionClaimStore {
                 byte[] bytes=digest.getBytes(StandardCharsets.US_ASCII);
                 try {
                     String resultId=resultIdentity(lease,ordinal,task.getTaskId(),state.digest());
-                    var envelope=protection.seal(resultContext(lease,resultId),bytes);
-                    require(envelope.formatVersion()==1 && envelope.ciphertext().length==80);
+                    var envelope=protection.sealMountedNative(resultContext(lease,resultId),bytes,lease.payloadKeyVersion());
+                    require(envelope.formatVersion()==1 && envelope.ciphertext().length==80
+                            && lease.payloadKeyVersion().equals(envelope.keyVersion()) && envelope.wrappedDataKey().length==61);
                     results.add(new Document("_id",resultId).append("schemaVersion",1).append("organizationId",lease.organizationId())
                             .append("rootExecutionId",lease.executionId()).append("workflowDefinitionId",lease.pin().definitionId())
                             .append("workflowVersion",lease.pin().version()).append("snapshotId",state.snapshot().getId())
@@ -314,9 +332,10 @@ final class NativeExecutionClaimStore {
                         eq("concurrencyEpoch",latest.slotEpoch()),eq("concurrencyInUse",guard.getLong("concurrencyInUse"))),
                         inc("concurrencyInUse",-1L)).getModifiedCount()==1L);
                 require(slots.updateOne(session,and(eq("_id",lease.executionId()),eq("status","HELD"),
-                        eq("workerFence",lease.fence()),eq("workerAttempt",lease.attempt()),eq("inventoryEpoch",latest.slotEpoch())),
+                        eq("workerFence",lease.fence()),eq("workerAttempt",lease.attempt()),eq("inventoryEpoch",latest.slotEpoch()),
+                        eq("nativePayloadKeyVersion",lease.payloadKeyVersion()),eq("nativePayloadKeyBinding",lease.payloadKeyBinding())),
                         combine(set("status","RELEASED"),set("releasedAt",written),
-                                set("releasePolicyRevision",latest.policyRevision()),set("releaseEvidenceKind","NATIVE_CLASSIFIED_TERMINAL_V1")))
+                                set("releasePolicyRevision",latest.policyRevision()),set("releaseEvidenceKind","NATIVE_CLASSIFIED_TERMINAL_V2")))
                         .getModifiedCount()==1L);
                 // Authenticate exact encrypted evidence separately from encryption. This supports
                 // read-only duplicate delivery verification without opening classified payloads.
@@ -331,7 +350,7 @@ final class NativeExecutionClaimStore {
                                 set("nativeTerminalOwner",lease.owner()),set("nativeTerminalPolicyRevision",latest.policyRevision()),
                                 set("nativeTerminalEvidenceDigest",terminalDigest),
                                 unset("workerOwner"),unset("workerLeaseUntil"))).getModifiedCount()==1L);
-                terminalAudit(session,lease,"NATIVE_EXECUTION_COMPLETED","native-execution-completed-event-v1",latest.policyRevision(),
+                terminalAudit(session,lease,"NATIVE_EXECUTION_COMPLETED","native-execution-completed-event-v2",latest.policyRevision(),
                         written,results.size(),terminalDigest);
                 return true;
             });
@@ -346,13 +365,9 @@ final class NativeExecutionClaimStore {
     private Optional<Prepared> readAttempt(ClientSession session,Lease lease,Instant now,String attemptState,String invocation) {
         if(lease.pin()==null || !lease.organizationId().equals(lease.pin().organizationId())
                 || !uuid(lease.executionId()) || !opaque(lease.owner()) || lease.fence()!=1L || lease.attempt()!=1L
+                || !opaque(lease.payloadKeyVersion()) || !hexDigest(lease.payloadKeyBinding())
                 || lease.expiresAt()==null || !lease.expiresAt().isAfter(now))return Optional.empty();
-        var markers=db.getCollection(SCHEMA);
-        if(!preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
-                || !terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
-                || !AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
-                || !DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first()))
-            throw new Unavailable();
+        if(!nativeMarkersReady(session))throw new Unavailable();
         var root=db.getCollection(ROOTS).find(session,active(lease,attemptState,invocation,Date.from(now))).first();
         if(root==null || !"RUNNING".equals(root.get("status")) || !lease.organizationId().equals(root.get("organizationId"))
                 || !Long.valueOf(lease.fence()).equals(root.get("workerFence")) || !Long.valueOf(lease.attempt()).equals(root.get("workerAttempt"))
@@ -365,6 +380,8 @@ final class NativeExecutionClaimStore {
                 || !lease.pin().definitionId().equals(root.get("workflowId"))
                 || !Integer.valueOf(lease.pin().version()).equals(root.get("workflowVersion"))
                 || !lease.taskIds().equals(root.get("nativeTaskIds")) || root.containsKey("nativeResultCount")
+                || !lease.payloadKeyVersion().equals(root.get("nativePayloadKeyVersion"))
+                || !lease.payloadKeyBinding().equals(root.get("nativePayloadKeyBinding"))
                 || root.get("endTime")!=null || !(root.get("createdBy") instanceof String actor) || !actor.matches("[0-9a-f]{24}")
                 || !(root.get("admissionId") instanceof String admission) || !admission.matches("[0-9a-f]{64}"))
             return Optional.empty();
@@ -376,16 +393,18 @@ final class NativeExecutionClaimStore {
                 || !"MANUAL_V1".equals(ledger.get("originNamespace")) || !"PRODUCTION".equals(ledger.get("pool"))
                 || !"CHARGED".equals(ledger.get("quotaState")) || !(ledger.get("policyRevision") instanceof Long admittedRevision)
                 || admittedRevision<1) return Optional.empty();
-        if(!hasAuditEvidence(session,lease,"WORKER_CLAIM",hmac.digest("native-worker-claim-event-v1",
-                lease.organizationId(),lease.executionId(),"0","1")))return Optional.empty();
+        if(!hasAuditEvidence(session,lease,"WORKER_CLAIM",nativeEventKey("native-worker-claim-event-v2",lease)))
+            return Optional.empty();
         if("EFFECT_PREPARED".equals(attemptState) && !hasAuditEvidence(session,lease,"NATIVE_EFFECT_PREPARED",
-                hmac.digest("native-effect-prepared-event-v1",lease.organizationId(),lease.executionId(),"0","1","1")))
+                nativeEventKey("native-effect-prepared-event-v2",lease)))
             return Optional.empty();
         var slot=db.getCollection(SLOTS).find(session,eq("_id",lease.executionId())).first();
         if(slot==null || !lease.organizationId().equals(slot.get("organizationId"))
                 || !lease.executionId().equals(slot.get("rootExecutionId")) || !Long.valueOf(0).equals(slot.get("wakeGeneration"))
                 || !Long.valueOf(lease.fence()).equals(slot.get("workerFence")) || !Long.valueOf(lease.attempt()).equals(slot.get("workerAttempt"))
                 || !"HELD".equals(slot.get("status")) || !Long.valueOf(epoch).equals(slot.get("inventoryEpoch"))
+                || !lease.payloadKeyVersion().equals(slot.get("nativePayloadKeyVersion"))
+                || !lease.payloadKeyBinding().equals(slot.get("nativePayloadKeyBinding"))
                 || !(slot.get("policyRevision") instanceof Long slotRevision) || slotRevision<admittedRevision
                 || slot.containsKey("releasedAt")) return Optional.empty();
         var guard=db.getCollection(GUARDS).find(session,eq("_id",lease.organizationId())).first();
@@ -428,27 +447,77 @@ final class NativeExecutionClaimStore {
         return and(eq("_id",lease.executionId()),eq("organizationId",lease.organizationId()),eq("status","RUNNING"),
                 eq("wakeGeneration",0L),eq("workerFence",lease.fence()),eq("workerAttempt",lease.attempt()),
                 eq("workerOwner",lease.owner()),eq("workerLeaseUntil",Date.from(lease.expiresAt())),gt("workerLeaseUntil",now),
+                eq("nativePayloadKeyVersion",lease.payloadKeyVersion()),eq("nativePayloadKeyBinding",lease.payloadKeyBinding()),
                 eq("nativeAttemptState",state),invocation==null?exists("nativeInvocation",false):eq("nativeInvocation",invocation));
     }
 
     private String resultIdentity(Lease lease,int ordinal,String task,String source) {
-        return hmac.digest("native-result-ordinal-v1",lease.organizationId(),lease.executionId(),lease.pin().definitionId(),
-                Integer.toString(lease.pin().version()),source,"0",Long.toString(lease.fence()),
-                Long.toString(lease.attempt()),Integer.toString(ordinal),task);
+        return resultIdentity(lease.organizationId(),lease.executionId(),lease.pin(),lease.fence(),lease.attempt(),ordinal,task,source);
+    }
+
+    private String resultIdentity(String org,String execution,Pin pin,long fence,long attempt,int ordinal,String task,String source) {
+        return hmac.digest("native-result-ordinal-v1",org,execution,pin.definitionId(),
+                Integer.toString(pin.version()),source,"0",Long.toString(fence),Long.toString(attempt),Integer.toString(ordinal),task);
     }
 
     static ClassifiedPayloadProtection.Context resultContext(Lease lease,String resultId) {
-        return new ClassifiedPayloadProtection.Context(lease.organizationId(),ClassifiedPayloadProtection.ResourceKind.TASK_ATTEMPT,
-                resultId,lease.pin().version(),"native-sha256-result-v1",
+        return resultContext(lease.organizationId(),lease.pin(),resultId);
+    }
+
+    private static ClassifiedPayloadProtection.Context resultContext(String org,Pin pin,String resultId) {
+        return new ClassifiedPayloadProtection.Context(org,ClassifiedPayloadProtection.ResourceKind.TASK_ATTEMPT,
+                resultId,pin.version(),"native-sha256-result-v1",
                 ClassifiedPayloadProtection.Classification.CLASSIFIED_WORKFLOW_DATA,ClassifiedPayloadProtection.Purpose.WORKFLOW_RECOVERY);
+    }
+
+    private record PayloadKeyPin(String version,String binding) {
+        @Override public String toString(){return "PayloadKeyPin[redacted]";}
+    }
+
+    /**
+     * Only fixed, local mounted provider identity checks occur inside Mongo callbacks.
+     * No access policy, external KMS, content seal/open or arbitrary caller-supplied
+     * authority is invoked. Persist only the separate admission-HMAC binding, never
+     * the underlying provider proofs or raw materials.
+     */
+    private Optional<PayloadKeyPin> payloadKeyPin(ClassifiedPayloadProtection protection,String org,String execution,
+                                                 Pin pin,List<String> tasks,long fence,long attempt,String source) {
+        if(tasks.isEmpty() || tasks.size()>DurableLinearGraphValidator.MAX_STEPS || !org.equals(pin.organizationId()))
+            return Optional.empty();
+        try {
+            var evidence=new ArrayList<String>();
+            evidence.addAll(List.of("native-mounted-key-binding-v1",org,execution,pin.definitionId(),
+                    Integer.toString(pin.version()),source,"0",Long.toString(fence),Long.toString(attempt)));
+            String version=null;
+            for(int ordinal=0;ordinal<tasks.size();ordinal++) {
+                String resultId=resultIdentity(org,execution,pin,fence,attempt,ordinal,tasks.get(ordinal),source);
+                var identity=protection.currentMountedNativeSealIdentity(resultContext(org,pin,resultId));
+                if(!opaque(identity.version()) || !hexDigest(identity.contextProof())
+                        || version!=null && !version.equals(identity.version()))return Optional.empty();
+                version=identity.version();
+                evidence.addAll(List.of(resultId,Integer.toString(ordinal),version,identity.contextProof()));
+            }
+            return Optional.of(new PayloadKeyPin(version,hmac.digest(evidence.toArray(String[]::new))));
+        } catch(RuntimeException unavailable) {
+            return Optional.empty();
+        }
+    }
+
+    private String nativeEventKey(String domain,Lease lease) {
+        return hmac.digest(domain,lease.organizationId(),lease.executionId(),"0",Long.toString(lease.fence()),
+                Long.toString(lease.attempt()),lease.payloadKeyVersion(),lease.payloadKeyBinding());
+    }
+
+    private static boolean constantDigestEquals(String expected,String actual) {
+        return hexDigest(expected) && hexDigest(actual) && java.security.MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.US_ASCII),actual.getBytes(StandardCharsets.US_ASCII));
     }
 
     private void terminalAudit(ClientSession session,Lease lease,String action,String domain,long revision,Date written,int resultCount,String terminalDigest) {
         String eventId=UUID.randomUUID().toString();
         var auditEvent=new Document("_id",eventId).append("eventId",eventId)
                 .append("schemaVersion",1).append("partitionType","VERIFIED_ORG").append("partitionScopeId",lease.organizationId())
-                .append("organizationId",lease.organizationId()).append("operationEventKey",hmac.digest(domain,lease.organizationId(),
-                        lease.executionId(),"0",Long.toString(lease.fence()),Long.toString(lease.attempt())))
+                .append("organizationId",lease.organizationId()).append("operationEventKey",nativeEventKey(domain,lease))
                 .append("operationId",lease.executionId()).append("correlationId",lease.executionId()).append("domain","EXECUTION")
                 .append("action",action).append("source","ENGINE").append("producer","native-worker").append("actorKind","SERVICE")
                 .append("actorRef",lease.owner()).append("resourceType","WORKFLOW_EXECUTION").append("resourceId",lease.executionId())
@@ -464,17 +533,26 @@ final class NativeExecutionClaimStore {
                 .append("attempts",0L).append("publisherFence",0L));
     }
 
+    /**
+     * New key-pinned schema only. An old marker coexisting with the new ones
+     * still denies; the operator must drain old binaries and reconcile legacy
+     * rows before removing markers. This class never provisions/removes them.
+     */
+    private boolean nativeMarkersReady(ClientSession session) {
+        var markers=db.getCollection(SCHEMA);
+        return preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
+                && terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
+                && markers.find(session,eq("_id",LEGACY_CLAIM_MARKER)).first()==null
+                && markers.find(session,eq("_id",LEGACY_TERMINAL_MARKER)).first()==null
+                && AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
+                && DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first());
+    }
+
     /** Verify terminal prerequisites before any new claim. No automatic schema/key provisioning. */
     boolean deliveryPrepared(){
         try {
             requireIndexes(); requireResultCollection();
-            var result=runner.run((session,now)->{
-                var markers=db.getCollection(SCHEMA);
-                return preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
-                        && terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
-                        && AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
-                        && DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first());
-            });
+            var result=runner.run((session,now)->nativeMarkersReady(session));
             return result instanceof AdmissionTransactionRunner.Committed<Boolean> committed && Boolean.TRUE.equals(committed.value());
         } catch(RuntimeException unavailable){return false;}
     }
@@ -485,11 +563,7 @@ final class NativeExecutionClaimStore {
         try {
             requireIndexes(); requireResultCollection();
             var result=runner.run((session,now)->{
-                var markers=db.getCollection(SCHEMA);
-                if(!preparationMarker().equals(markers.find(session,eq("_id",MARKER)).first())
-                        || !terminalPreparationMarker().equals(markers.find(session,eq("_id",TERMINAL_MARKER)).first())
-                        || !AcceptedRootPublication.preparationMarker().equals(markers.find(session,eq("_id",AcceptedRootPublication.MARKER)).first())
-                        || !DispatchOutboxStore.preparationMarker().equals(markers.find(session,eq("_id",DispatchOutboxStore.MARKER)).first()))return false;
+                if(!nativeMarkersReady(session))return false;
                 String id=envelope.executionId();
                 var root=db.getCollection(ROOTS).find(session,eq("_id",id)).first();
                 if(root==null || !"COMPLETED".equals(root.get("status")) || !"COMPLETED".equals(root.get("nativeAttemptState"))
@@ -508,6 +582,8 @@ final class NativeExecutionClaimStore {
                         || !(root.get("nativeTerminalPolicyRevision") instanceof Long revision) || revision<1
                         || !(root.get("nativeInvocation") instanceof String invocation) || !uuid(invocation)
                         || !(root.get("nativeSourceDigest") instanceof String source) || !hexDigest(source)
+                        || !(root.get("nativePayloadKeyVersion") instanceof String keyVersion) || !opaque(keyVersion)
+                        || !(root.get("nativePayloadKeyBinding") instanceof String keyBinding) || !hexDigest(keyBinding)
                         || !(root.get("nativeTerminalEvidenceDigest") instanceof String storedDigest) || !hexDigest(storedDigest)
                         || !(root.get("concurrencySlotEpoch") instanceof Long epoch) || epoch<1
                         || !(root.get("endTime") instanceof Date end) || end.toInstant().isAfter(now)
@@ -537,7 +613,8 @@ final class NativeExecutionClaimStore {
                         || !id.equals(slot.get("rootExecutionId")) || !Long.valueOf(0).equals(slot.get("wakeGeneration"))
                         || !Long.valueOf(1).equals(slot.get("workerFence")) || !Long.valueOf(1).equals(slot.get("workerAttempt"))
                         || !Long.valueOf(epoch).equals(slot.get("inventoryEpoch")) || !Long.valueOf(revision).equals(slot.get("releasePolicyRevision"))
-                        || !end.equals(slot.get("releasedAt")) || !"NATIVE_CLASSIFIED_TERMINAL_V1".equals(slot.get("releaseEvidenceKind")))return false;
+                        || !keyVersion.equals(slot.get("nativePayloadKeyVersion")) || !keyBinding.equals(slot.get("nativePayloadKeyBinding"))
+                        || !end.equals(slot.get("releasedAt")) || !"NATIVE_CLASSIFIED_TERMINAL_V2".equals(slot.get("releaseEvidenceKind")))return false;
                 var pin=new Pin(org,definition,version);
                 var snapshot=resolver.resolveSnapshot(session,pin).orElse(null);
                 var plan=DurableLinearGraphValidator.validate(pin,snapshot);
@@ -546,14 +623,14 @@ final class NativeExecutionClaimStore {
                         || plan.orElseThrow().orderedTaskIds().size()!=count)return false;
                 // Lease is reconstructed only as immutable identity for audit/result verification;
                 // it cannot be passed to a claim/effect function and grants no worker authority.
-                var terminalIdentity=new Lease(org,id,pin,plan.orElseThrow().orderedTaskIds(),owner,1L,1L,end.toInstant());
-                if(!hasAuditEvidence(session,terminalIdentity,"WORKER_CLAIM",hmac.digest("native-worker-claim-event-v1",org,id,"0","1"))
+                var terminalIdentity=new Lease(org,id,pin,plan.orElseThrow().orderedTaskIds(),owner,1L,1L,end.toInstant(),keyVersion,keyBinding);
+                if(!hasAuditEvidence(session,terminalIdentity,"WORKER_CLAIM",nativeEventKey("native-worker-claim-event-v2",terminalIdentity))
                         || !hasAuditEvidence(session,terminalIdentity,"NATIVE_EFFECT_PREPARED",
-                            hmac.digest("native-effect-prepared-event-v1",org,id,"0","1","1"))
+                            nativeEventKey("native-effect-prepared-event-v2",terminalIdentity))
                         || !hasAuditEvidence(session,terminalIdentity,"NATIVE_EXECUTION_COMPLETED",
-                            hmac.digest("native-execution-completed-event-v1",org,id,"0","1","1")))return false;
+                            nativeEventKey("native-execution-completed-event-v2",terminalIdentity)))return false;
                 var terminalAudit=db.getCollection(JOURNAL).find(session,and(eq("partitionType","VERIFIED_ORG"),
-                        eq("partitionScopeId",org),eq("operationEventKey",hmac.digest("native-execution-completed-event-v1",org,id,"0","1","1"))))
+                        eq("partitionScopeId",org),eq("operationEventKey",nativeEventKey("native-execution-completed-event-v2",terminalIdentity))))
                         .hintString(EVENT_INDEX).first();
                 if(terminalAudit==null || !storedDigest.equals(terminalAudit.get("terminalEvidenceDigest"))
                         || !Integer.valueOf(count).equals(terminalAudit.get("resultCount")) || !Long.valueOf(revision).equals(terminalAudit.get("policyVersion"))
@@ -563,8 +640,7 @@ final class NativeExecutionClaimStore {
                         .limit(DurableLinearGraphValidator.MAX_STEPS+1).maxTime(5,TimeUnit.SECONDS).into(new ArrayList<>());
                 if(rows.size()!=count)return false;
                 String expected=terminalDigest(terminalIdentity,source,admission,actor,invocation,epoch,revision,end,rows,now);
-                return expected!=null && java.security.MessageDigest.isEqual(storedDigest.getBytes(StandardCharsets.US_ASCII),
-                        expected.getBytes(StandardCharsets.US_ASCII));
+                return constantDigestEquals(storedDigest,expected);
             });
             return result instanceof AdmissionTransactionRunner.Committed<Boolean> committed && Boolean.TRUE.equals(committed.value());
         } catch(RuntimeException unavailable) {
@@ -580,8 +656,10 @@ final class NativeExecutionClaimStore {
     private String terminalDigest(Lease identity,String source,String admissionId,String admittedActor,String invocation,long epoch,long revision,
                                   Date end,List<Document> rows,Instant now) {
         var parts=new ArrayList<String>();
-        parts.addAll(List.of("native-terminal-evidence-v1",identity.organizationId(),identity.executionId(),
+        if(!opaque(identity.payloadKeyVersion()) || !hexDigest(identity.payloadKeyBinding()))return null;
+        parts.addAll(List.of("native-terminal-evidence-v2",identity.organizationId(),identity.executionId(),
                 identity.pin().definitionId(),Integer.toString(identity.pin().version()),identity.owner(),source,admissionId,admittedActor,invocation,
+                identity.payloadKeyVersion(),identity.payloadKeyBinding(),
                 "0",Long.toString(identity.fence()),Long.toString(identity.attempt()),Long.toString(epoch),Long.toString(revision),
                 Long.toString(end.getTime()),Integer.toString(rows.size())));
         if(rows.size()!=identity.taskIds().size() || rows.isEmpty() || rows.size()>DurableLinearGraphValidator.MAX_STEPS)return null;
@@ -596,11 +674,12 @@ final class NativeExecutionClaimStore {
                     || !Long.valueOf(identity.attempt()).equals(row.get("workerAttempt")) || !Long.valueOf(ordinal).equals(row.get("ordinal"))
                     || !task.equals(row.get("taskRef")) || !"DETERMINISTIC_LOCAL_SHA256".equals(row.get("effectClassification"))
                     || !"CLASSIFIED_WORKFLOW_DATA".equals(row.get("classification")) || !"WORKFLOW_RECOVERY".equals(row.get("purpose"))
-                    || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("keyVersion") instanceof String key) || !opaque(key)
+                    || !Integer.valueOf(1).equals(row.get("formatVersion")) || !(row.get("keyVersion") instanceof String key)
+                    || !identity.payloadKeyVersion().equals(key)
                     || !(row.get("expiresAt") instanceof Date expiry) || !expiry.toInstant().isAfter(now) || !expiry.after(end)
                     || Duration.between(end.toInstant(),expiry.toInstant()).compareTo(Duration.ofHours(24))>0 || !end.equals(row.get("completedAt")))
                 return null;
-            String wrapped=binaryEvidence(row.get("wrappedDataKey"),40,4096),nonce=binaryEvidence(row.get("nonce"),12,12),
+            String wrapped=binaryEvidence(row.get("wrappedDataKey"),61,61),nonce=binaryEvidence(row.get("nonce"),12,12),
                     ciphertext=binaryEvidence(row.get("ciphertext"),80,80);
             if(wrapped==null || nonce==null || ciphertext==null)return null;
             parts.addAll(List.of(resultId,task,snapshotId,Integer.toString(ordinal),key,wrapped,nonce,ciphertext,Long.toString(expiry.getTime())));

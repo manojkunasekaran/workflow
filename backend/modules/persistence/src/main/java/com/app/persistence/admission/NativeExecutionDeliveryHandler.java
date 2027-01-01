@@ -10,8 +10,8 @@ import java.util.Optional;
 
 /**
  * Actual deterministic durable worker composition, deliberately not a Spring bean.
- * No production-managed provider is currently wired; missing provider or preparation
- * halts before claim. Never call the legacy workflow engine or retry an uncertain effect.
+ * Managed mounted key scope is checked before the actual claim; missing local key
+ * inventory or preparation halts before claim. Never call the legacy workflow engine or retry an uncertain effect.
  */
 final class NativeExecutionDeliveryHandler implements NativeDispatchDeliveryPort {
     private final NativeExecutionClaimStore store;
@@ -28,9 +28,9 @@ final class NativeExecutionDeliveryHandler implements NativeDispatchDeliveryPort
     }
 
     @Override public Disposition onDelivery(Envelope envelope) {
-        if(envelope==null || protection.isEmpty() || !store.deliveryPrepared())return Disposition.STOP_UNACKNOWLEDGED;
+        if(envelope==null || protection.filter(ClassifiedPayloadProtection::hasOpenMountedNativeProvider).isEmpty() || !store.deliveryPrepared())return Disposition.STOP_UNACKNOWLEDGED;
         try {
-            var lease=store.claim(envelope,owner);
+            var lease=store.claim(envelope,owner,protection.orElseThrow());
             if(lease.isEmpty()) {
                 return store.verifiesCompletedDuplicate(envelope)
                         ? Disposition.ACK_CONFIRMED_TERMINAL : Disposition.STOP_UNACKNOWLEDGED;

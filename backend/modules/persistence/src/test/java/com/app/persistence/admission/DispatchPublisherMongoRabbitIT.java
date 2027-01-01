@@ -319,8 +319,16 @@ class DispatchPublisherMongoRabbitIT {
                 var dispatchStore=new DispatchOutboxStore(db,clock,Duration.ofSeconds(30),3);
                 var claims=new NativeExecutionClaimStore(client,name,clock,
                         new AdmissionTransactionRunner.Limits(2,2,Duration.ofSeconds(20)),Duration.ofMinutes(1),key);
+                try (var keys=mountedFixtureKeys(org,"fixture-key-v1");
+                     var foreignKeys=mountedFixtureKeys("foreign-tenant","fixture-key-v1");
+                     var rotatedKeys=mountedFixtureKeys(org,"fixture-key-v2");
+                     var substitutedKeys=mountedFixtureKeys(org,"fixture-key-v1")) {
+                var protection=new ClassifiedPayloadProtection(keys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
+                var foreignProtection=new ClassifiedPayloadProtection(foreignKeys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
+                var rotatedProtection=new ClassifiedPayloadProtection(rotatedKeys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
+                var substitutedProtection=new ClassifiedPayloadProtection(substitutedKeys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
                 var early=new DispatchPublishPort.Envelope(1,accepted.executionId(),0,accepted.executionId()+":0");
-                assertTrue(claims.claim(early,"not-delivered").isEmpty());
+                assertTrue(claims.claim(early,"not-delivered",protection).isEmpty());
                 String rabbitPort=System.getenv("WAP_QA_RABBIT_PORT");
                 assertNotNull(rabbitPort);
                 assertTrue(rabbitPort.matches("[0-9]{1,5}"));
@@ -348,39 +356,81 @@ class DispatchPublisherMongoRabbitIT {
                     // A changed exact immutable snapshot is not a valid executable graph.
                     var v1=versions.find(eq("version",1)).first();
                     versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.expression","MD5"));
-                    assertTrue(claims.claim(actual,"worker").isEmpty());
+                    assertTrue(claims.claim(actual,"worker",protection).isEmpty());
                     versions.replaceOne(eq("_id",v1.get("_id")),v1);
                     // Missing canonical audit uniqueness must fail before any write.
                     db.getCollection(JOURNAL).dropIndex(EVENT_INDEX);
-                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker"));
+                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker",protection));
                     assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
                     assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
                     db.getCollection(JOURNAL).createIndex(new Document("partitionType",1).append("partitionScopeId",1).append("operationEventKey",1),
                             new IndexOptions().name(EVENT_INDEX).unique(true));
                     guards.updateOne(eq("_id","org:"+org),set("state","PREPARED"));
-                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker"));
+                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker",protection));
                     assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
                     guards.updateOne(eq("_id","org:"+org),set("state","READY"));
-                    var lease=claims.claim(actual,"worker").orElseThrow();
+                    // A prior dormant schema must not be mistaken for the key-pinned protocol.
+                    db.getCollection(SCHEMA).deleteOne(eq("_id",NativeExecutionClaimStore.MARKER));
+                    db.getCollection(SCHEMA).insertOne(new Document("_id","native-execution-claim-preparation-v1")
+                            .append("state","PREPARATION_SCHEMA").append("schemaVersion",1).append("slots",NativeExecutionClaimStore.SLOTS));
+                    assertFalse(claims.deliveryPrepared());
+                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker",protection));
+                    db.getCollection(SCHEMA).insertOne(NativeExecutionClaimStore.preparationMarker());
+                    // A mixed old/new marker set must also deny instead of allowing old workers to race.
+                    assertFalse(claims.deliveryPrepared());
+                    assertThrows(NativeExecutionClaimStore.Unavailable.class,()->claims.claim(actual,"worker",protection));
+                    db.getCollection(SCHEMA).deleteOne(eq("_id","native-execution-claim-preparation-v1"));
+                    assertTrue(claims.deliveryPrepared());
+                    // A permissive payload policy cannot substitute another tenant's mounted key inventory.
+                    var foreignHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(foreignProtection),Duration.ofHours(1),"foreign");
+                    assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,foreignHandler.onDelivery(actual));
+                    assertTrue(claims.claim(actual,"foreign",foreignProtection).isEmpty());
+                    var notClaimed=db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first();
+                    assertEquals("QUEUED",notClaimed.getString("status"));
+                    assertFalse(notClaimed.containsKey("nativePayloadKeyVersion"));
+                    assertEquals(0L,db.getCollection(NativeExecutionClaimStore.SLOTS).countDocuments());
+                    assertEquals(0L,db.getCollection(JOURNAL).countDocuments(eq("action","WORKER_CLAIM")));
+                    assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
+                    var lease=claims.claim(actual,"worker",protection).orElseThrow();
                     var claimEvent=db.getCollection(JOURNAL).find(eq("action","WORKER_CLAIM")).first();
                     assertNotNull(claimEvent);
-                    assertEquals(hmac.digest("native-worker-claim-event-v1",org,accepted.executionId(),"0","1"),
-                            claimEvent.getString("operationEventKey"));
+                    assertEquals(hmac.digest("native-worker-claim-event-v2",org,accepted.executionId(),"0","1","1",
+                                    lease.payloadKeyVersion(),lease.payloadKeyBinding()),claimEvent.getString("operationEventKey"));
+                    assertEquals("fixture-key-v1",lease.payloadKeyVersion());
+                    assertTrue(lease.payloadKeyBinding().matches("[0-9a-f]{64}"));
+                    var pinnedRoot=db.getCollection(ROOTS).find(eq("_id",lease.executionId())).first();
+                    var pinnedSlot=db.getCollection(NativeExecutionClaimStore.SLOTS).find(eq("_id",lease.executionId())).first();
+                    for(var row:List.of(pinnedRoot,pinnedSlot)) {
+                        assertEquals(lease.payloadKeyVersion(),row.getString("nativePayloadKeyVersion"));
+                        assertEquals(lease.payloadKeyBinding(),row.getString("nativePayloadKeyBinding"));
+                    }
                     assertEquals(1,lease.pin().version());
                     assertEquals(List.of("hash-one","hash-two"),lease.taskIds());
                     assertEquals(1L,lease.fence());
                     assertEquals(1L,lease.attempt());
-                    assertTrue(claims.claim(actual,"duplicate").isEmpty());
+                    assertTrue(claims.claim(actual,"duplicate",protection).isEmpty());
                     var next=channel.basicGet(queue,false);
                     assertMessage(next,fresh.executionId());
                     var second=new com.fasterxml.jackson.databind.ObjectMapper().readValue(next.getBody(),DispatchPublishPort.Envelope.class);
-                    assertTrue(claims.claim(second,"capacity-denied").isEmpty());
-                    try (var keys=mountedFixtureKeys(org)) {
-                        var protection=new ClassifiedPayloadProtection(keys,(action,payloadContext)->org.equals(payloadContext.tenantId()),128);
+                    assertTrue(claims.claim(second,"capacity-denied",protection).isEmpty());
                         var wrongLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
-                                lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1));
+                                lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt().minusSeconds(1),
+                                lease.payloadKeyVersion(),lease.payloadKeyBinding());
                         assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
                                 claims.complete(wrongLease,protection,Duration.ofHours(1)));
+                        var wrongKeyLease=new NativeExecutionClaimStore.Lease(lease.organizationId(),lease.executionId(),lease.pin(),
+                                lease.taskIds(),lease.owner(),lease.fence(),lease.attempt(),lease.expiresAt(),
+                                "fixture-key-v2",lease.payloadKeyBinding());
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(wrongKeyLease,rotatedProtection,Duration.ofHours(1)));
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(lease,rotatedProtection,Duration.ofHours(1)));
+                        // The unchanged label cannot authorize a replacement KEK in another process.
+                        assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
+                                claims.complete(lease,substitutedProtection,Duration.ofHours(1)));
+                        assertEquals("CLAIMED",db.getCollection(ROOTS).find(eq("_id",lease.executionId())).first().getString("nativeAttemptState"));
+                        assertEquals(0L,db.getCollection(JOURNAL).countDocuments(eq("action","NATIVE_EFFECT_PREPARED")));
+                        assertEquals(0L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
                         // Same-version mutation that still passes graph validation must not change the claimed source.
                         versions.updateOne(eq("_id",v1.get("_id")),set("tasks.0.parameters.inputData","different-valid-literal"));
                         assertEquals(NativeExecutionClaimStore.CompletionOutcome.NOT_ELIGIBLE,
@@ -401,6 +451,7 @@ class DispatchPublisherMongoRabbitIT {
                             assertEquals((long)ordinal,row.getLong("ordinal"));
                             assertEquals(lease.taskIds().get(ordinal),row.getString("taskRef"));
                             assertEquals("DETERMINISTIC_LOCAL_SHA256",row.getString("effectClassification"));
+                            assertEquals(lease.payloadKeyVersion(),row.getString("keyVersion"));
                             assertFalse(row.toJson().contains(expected));
                             var encrypted=new ClassifiedPayloadProtection.Envelope(row.getInteger("formatVersion"),row.getString("keyVersion"),
                                     row.get("wrappedDataKey",Binary.class).getData(),row.get("nonce",Binary.class).getData(),
@@ -410,14 +461,24 @@ class DispatchPublisherMongoRabbitIT {
                             finally {java.util.Arrays.fill(opened,(byte)0);}
                         }
                         var handler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(protection),Duration.ofHours(1),"real-handler");
-                        var adapter=new RabbitNativeDispatchDelivery(handler);
-                        // Same-length ciphertext modification must deny duplicate terminal ACK evidence, without opening secrets.
+                        var rotatedHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(rotatedProtection),Duration.ofHours(1),"rotated-handler");
+                        var adapter=new RabbitNativeDispatchDelivery(rotatedHandler);
+                        // Root/slot key pin and exact row key label cannot be silently substituted.
+                        var terminalRoot=db.getCollection(ROOTS).find(eq("_id",lease.executionId())).first();
+                        db.getCollection(ROOTS).updateOne(eq("_id",lease.executionId()),set("nativePayloadKeyBinding","0".repeat(64)));
+                        assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
+                        db.getCollection(ROOTS).replaceOne(eq("_id",lease.executionId()),terminalRoot);
                         var resultRow=results.getFirst();
+                        db.getCollection(NativeExecutionClaimStore.RESULTS).updateOne(eq("_id",resultRow.get("_id")),set("keyVersion","fixture-key-v2"));
+                        assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
+                        db.getCollection(NativeExecutionClaimStore.RESULTS).replaceOne(eq("_id",resultRow.get("_id")),resultRow);
+                        // Same-length ciphertext modification must deny duplicate terminal ACK evidence, without opening secrets.
                         byte[] flipped=resultRow.get("ciphertext",Binary.class).getData().clone();
                         flipped[0]^=1;
                         db.getCollection(NativeExecutionClaimStore.RESULTS).updateOne(eq("_id",resultRow.get("_id")),set("ciphertext",new Binary(flipped)));
                         assertEquals(NativeDispatchDeliveryPort.Disposition.STOP_UNACKNOWLEDGED,handler.onDelivery(actual));
                         db.getCollection(NativeExecutionClaimStore.RESULTS).replaceOne(eq("_id",resultRow.get("_id")),resultRow);
+                        // A verified completed duplicate needs no old-version OPEN or rewrap after rotation.
                         assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,first));
                         // No managed protection configured: stop before claim, with no slot or effect.
                         var disabled=new NativeExecutionDeliveryHandler(claims,java.util.Optional.empty(),Duration.ofHours(1),"disabled-handler");
@@ -425,13 +486,17 @@ class DispatchPublisherMongoRabbitIT {
                         assertEquals("QUEUED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
                         // Actual product handler claims, runs and seals the second broker delivery, then adapter ACKs.
                         assertEquals(RabbitNativeDispatchDelivery.Outcome.ACK_SENT,adapter.handle(channel,next));
-                        assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
+                        var rotatedRoot=db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first();
+                        assertEquals("COMPLETED",rotatedRoot.getString("status"));
+                        assertEquals("fixture-key-v2",rotatedRoot.getString("nativePayloadKeyVersion"));
+                        assertEquals(2L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments(new Document("rootExecutionId",fresh.executionId())
+                                .append("keyVersion","fixture-key-v2")));
                         assertEquals(0L,db.getCollection(GUARDS).find(eq("_id",org)).first().getLong("concurrencyInUse"));
                         // Actual policy-denied seal after durable prepare: no result, no release, no ACK.
                         var third=channel.basicGet(queue,false);
                         assertMessage(third,unknown.executionId());
                         var thirdEnvelope=new com.fasterxml.jackson.databind.ObjectMapper().readValue(third.getBody(),DispatchPublishPort.Envelope.class);
-                        var denied=new ClassifiedPayloadProtection(keys);
+                        var denied=new ClassifiedPayloadProtection(rotatedKeys);
                         var deniedHandler=new NativeExecutionDeliveryHandler(claims,java.util.Optional.of(denied),Duration.ofHours(1),"denied");
                         var deniedAdapter=new RabbitNativeDispatchDelivery(deniedHandler);
                         assertEquals(RabbitNativeDispatchDelivery.Outcome.STOP_ACK_UNCONFIRMED,deniedAdapter.handle(channel,third));
@@ -442,13 +507,13 @@ class DispatchPublisherMongoRabbitIT {
                         // Stop channel after the unconfirmed delivery. It requeues under Rabbit semantics;
                         // this fixture does not run an automatic resubscribe or retry loop.
                     }
-                    }
                     try(var inspect=connection.createChannel()) {
                         var requeued=inspect.basicGet(queue,false);
                         assertMessage(requeued,unknown.executionId());
                         assertTrue(requeued.getEnvelope().isRedeliver());
                         assertNull(inspect.basicGet(queue,false));
                     }
+                }
                 }
                 assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",accepted.executionId())).first().getString("status"));
                 assertEquals("COMPLETED",db.getCollection(ROOTS).find(eq("_id",fresh.executionId())).first().getString("status"));
@@ -462,13 +527,13 @@ class DispatchPublisherMongoRabbitIT {
                 assertEquals(11L,db.getCollection(DELIVERY).countDocuments());
                 assertEquals(4L,db.getCollection(NativeExecutionClaimStore.RESULTS).countDocuments());
                 assertEquals(3L,UsageBucketIdentity.verifiedCount(daily,db.getCollection(USAGE).find(eq("_id",daily.get("_id"))).first()));
-                System.out.println("PASS: actual manual roots, exact native Rabbit delivery with mounted managed payload key, ciphertext-authenticated duplicate and fresh terminal ACK, denied seal requeues unacknowledged; no production consumer");
+                System.out.println("PASS: actual manual roots, pre-claim tenant key scope and exact key pin, rotation/relabel denial, ciphertext-authenticated native Rabbit ACK, denied seal requeues unacknowledged; no production consumer");
             } finally { db.drop(); }
         }
     }
 
     /** Generate synthetic KEK once in a private POSIX file; exercise the actual mounted provider. */
-    private MountedPayloadKeyRing mountedFixtureKeys(String org) throws Exception {
+    private MountedPayloadKeyRing mountedFixtureKeys(String org,String version) throws Exception {
         Path key=Files.createTempFile(keyDirectory.toRealPath(),"native-kek-",".key",
                 PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
         byte[] generated=new byte[32];
@@ -479,8 +544,8 @@ class DispatchPublisherMongoRabbitIT {
             java.util.Arrays.fill(generated,(byte)0);
         }
         Files.setPosixFilePermissions(key,PosixFilePermissions.fromString("r--------"));
-        return MountedPayloadKeyRing.load(List.of(new MountedPayloadKeyRing.TenantFiles(org,"fixture-key-v1",
-                List.of(new MountedPayloadKeyRing.VersionFile("fixture-key-v1",key)))));
+        return MountedPayloadKeyRing.load(List.of(new MountedPayloadKeyRing.TenantFiles(org,version,
+                List.of(new MountedPayloadKeyRing.VersionFile(version,key)))));
     }
     private static WorkflowVersion nativeSnapshot(String org,String id,int version) {
         var draft=new WorkflowDefinition();

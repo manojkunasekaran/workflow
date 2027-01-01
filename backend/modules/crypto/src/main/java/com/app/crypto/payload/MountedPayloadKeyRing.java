@@ -172,12 +172,57 @@ public final class MountedPayloadKeyRing implements ClassifiedPayloadProtection.
                 || permissions.equals(PosixFilePermissions.fromString("rw-r-----")));
     }
 
+    /** Lifecycle readiness only; exact tenant/context key selection is still required. */
+    public boolean isOpen() {
+        var read = lifecycle.readLock();
+        read.lock();
+        try { return !closed; }
+        finally { read.unlock(); }
+    }
+
     @Override
     public String currentKeyVersion(Context context) throws GeneralSecurityException {
         var read = lifecycle.readLock();
         read.lock();
         try { return tenant(context).activeVersion(); }
         finally { read.unlock(); }
+    }
+
+    /**
+     * Context-specific key identity proof for native claim fencing. This is a
+     * local read-only operation, not a key export, payload seal/open, or access
+     * grant. Callers must never log/persist this proof directly; the admission
+     * store binds it under its separate HMAC to the exact immutable claim.
+     */
+    public record NativeKeyIdentity(String version, String contextProof) {
+        @Override public String toString() { return "NativeKeyIdentity[redacted]"; }
+    }
+
+    public NativeKeyIdentity currentNativeKeyIdentity(Context context) throws GeneralSecurityException {
+        var read = lifecycle.readLock();
+        read.lock();
+        byte[] prk = null;
+        byte[] proof = null;
+        try {
+            TenantKeys tenant = tenant(context);
+            String version = tenant.activeVersion();
+            // HKDF extract + distinct one-block expand (never reuse the wrapping key).
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(HKDF_SALT, "HmacSHA256"));
+            prk = mac.doFinal(tenant.versions().get(version));
+            mac.init(new SecretKeySpec(prk, "HmacSHA256"));
+            part(mac, "wap-mounted-native-key-identity-v1".getBytes(StandardCharsets.US_ASCII));
+            scopeParts(mac, context, version);
+            mac.update((byte) 1);
+            proof = mac.doFinal();
+            return new NativeKeyIdentity(version, java.util.HexFormat.of().formatHex(proof));
+        } catch (Exception failure) {
+            throw unavailable();
+        } finally {
+            clear(proof);
+            clear(prk);
+            read.unlock();
+        }
     }
 
     @Override
@@ -260,20 +305,24 @@ public final class MountedPayloadKeyRing implements ClassifiedPayloadProtection.
             prk = mac.doFinal(root);
             mac.init(new SecretKeySpec(prk, "HmacSHA256"));
             part(mac, HKDF_INFO);
-            part(mac, context.tenantId().getBytes(StandardCharsets.US_ASCII));
-            part(mac, context.resourceKind().name().getBytes(StandardCharsets.US_ASCII));
-            part(mac, context.resourceId().getBytes(StandardCharsets.US_ASCII));
-            part(mac, ByteBuffer.allocate(Long.BYTES).putLong(context.resourceVersion()).array());
-            part(mac, context.payloadId().getBytes(StandardCharsets.US_ASCII));
-            part(mac, context.classification().name().getBytes(StandardCharsets.US_ASCII));
-            part(mac, context.purpose().name().getBytes(StandardCharsets.US_ASCII));
-            part(mac, version.getBytes(StandardCharsets.US_ASCII));
+            scopeParts(mac, context, version);
             part(mac, aad);
             mac.update((byte) 1);
             return mac.doFinal();
         } finally {
             clear(prk);
         }
+    }
+
+    private static void scopeParts(Mac mac, Context context, String version) {
+        part(mac, context.tenantId().getBytes(StandardCharsets.US_ASCII));
+        part(mac, context.resourceKind().name().getBytes(StandardCharsets.US_ASCII));
+        part(mac, context.resourceId().getBytes(StandardCharsets.US_ASCII));
+        part(mac, ByteBuffer.allocate(Long.BYTES).putLong(context.resourceVersion()).array());
+        part(mac, context.payloadId().getBytes(StandardCharsets.US_ASCII));
+        part(mac, context.classification().name().getBytes(StandardCharsets.US_ASCII));
+        part(mac, context.purpose().name().getBytes(StandardCharsets.US_ASCII));
+        part(mac, version.getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void part(Mac mac, byte[] value) {
