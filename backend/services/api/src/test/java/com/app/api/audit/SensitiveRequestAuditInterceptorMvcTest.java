@@ -155,7 +155,8 @@ class SensitiveRequestAuditInterceptorMvcTest {
         verify(streams).subscribe("id");
     }
 
- throws Exception {
+    @Test
+    void missingSessionCannotReachAuditOrHandler() throws Exception {
         when(sessions.readSessionTokenFromCookie(any())).thenReturn(Optional.empty());
         mvc.perform(get("/executions/id")).andExpect(status().isUnauthorized());
         verifyNoInteractions(writer, executions, streams);
