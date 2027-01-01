@@ -6,6 +6,7 @@ import org.springframework.data.mongodb.repository.Update;
 import com.app.common.model.settings.OrgAppearanceSettings;
 import com.app.common.model.settings.OrgWebhookSettings;
 import com.app.common.model.settings.McpSettings;
+import com.app.common.model.settings.UserAppearanceSettings;
 import java.time.Instant;
 import org.springframework.stereotype.Repository;
 
@@ -35,6 +36,11 @@ public interface OrganizationRepository extends MongoRepository<Organization, St
     @Update("{ '$set': { 'settings.mcp': ?2, 'settingsRevision': ?3, 'updatedAt': ?4 } }")
     long compareAndSetMcpSettings(String id, Long expectedRevision, McpSettings settings,
                                  long nextRevision, Instant updatedAt);
+    @Query("{ '_id': ?0, 'settingsRevision': ?1 }")
+    @Update("{ '$set': { 'settings.userAppearance': ?2, 'settingsRevision': ?3, 'updatedAt': ?4 } }")
+    long compareAndSetUserAppearanceSettings(String id, Long expectedRevision, UserAppearanceSettings settings,
+                                            long nextRevision, Instant updatedAt);
+
     // Legacy null-parent settings: initialize only if the exact observed
     // parent is still absent/null and the source revision still matches.
     @Query("{ '_id': ?0, 'settingsRevision': ?1, 'settings': null }")
@@ -51,4 +57,9 @@ public interface OrganizationRepository extends MongoRepository<Organization, St
     @Update("{ '$set': { 'settings': { 'mcp': ?2 }, 'settingsRevision': ?3, 'updatedAt': ?4 } }")
     long initializeMcpSettings(String id, Long expectedRevision, McpSettings settings,
                                long nextRevision, Instant updatedAt);
+
+    @Query("{ '_id': ?0, 'settingsRevision': ?1, 'settings': null }")
+    @Update("{ '$set': { 'settings': { 'userAppearance': ?2 }, 'settingsRevision': ?3, 'updatedAt': ?4 } }")
+    long initializeUserAppearanceSettings(String id, Long expectedRevision, UserAppearanceSettings settings,
+                                         long nextRevision, Instant updatedAt);
 }
