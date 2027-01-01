@@ -20,7 +20,7 @@ import static com.mongodb.client.model.Filters.eq;
 import static com.mongodb.client.model.Updates.set;
 import static org.junit.jupiter.api.Assertions.*;
 
-class TestFormDraftSnapshotWriterMongoIT {
+class FormDraftSnapshotWriterMongoIT {
     @Test
     void onlyCoordinatedExactSourceCanInsertAndPriorGraphSurvivesDraftEdit() {
         assertEquals("true", System.getProperty("wap.qa.mongodb.required"));
