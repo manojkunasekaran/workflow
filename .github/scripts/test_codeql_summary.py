@@ -1,7 +1,11 @@
 import unittest
-from pathlib import PurePosixPath
+import json
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
-from codeql_summary import summarize, render
+from codeql_summary import summarize, render, release_blockers
 
 
 class SummaryTest(unittest.TestCase):
@@ -100,3 +104,52 @@ class SummaryTest(unittest.TestCase):
         output = "\n".join(render(summarize(self.payload(results), self.root)))
         self.assertIn("result records: 130", output)
         self.assertIn("Truncated 30 distinct rows (30 records)", output)
+
+    def test_release_counts_including_suppressions_and_invalid_rule(self):
+        rules = [{"id": "java/critical", "properties": {"security-severity": 9}},
+                 {"id": "java/high", "properties": {"security-severity": 7}},
+                 {"id": "java/medium", "properties": {"security-severity": 4}},
+                 {"id": "invalid\nrule", "properties": {"security-severity": 4}}]
+        results = [self.finding("java/critical", "backend/A.java",
+                                suppressions=[{"justification": "unverified exemption"}]),
+                   self.finding("java/high", "backend/B.java"),
+                   self.finding("java/medium", "backend/C.java"),
+                   self.finding("missing-rule", "backend/D.java"),
+                   self.finding("invalid\nrule", "backend/E.java")]
+        self.assertEqual(release_blockers(summarize(self.payload(results, rules), self.root)), 4)
+
+    def test_cli_release_policy_is_not_report_only_and_never_claims_missing_evidence(self):
+        script = Path(__file__).with_name("codeql_summary.py")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "scan.sarif"
+            command = [sys.executable, str(script), str(path), "--workspace", directory]
+
+            def invoke(data, enforce):
+                path.write_text(json.dumps(data), encoding="utf-8")
+                return subprocess.run(command + (["--enforce-release-gate"] if enforce else []),
+                                      capture_output=True, text=True, check=False)
+
+            high = self.payload([self.finding("java/high", "backend/A.java",
+                                              suppressions=[{"justification": "SECRET"}])],
+                                [{"id": "java/high", "properties": {"security-severity": "8.0"}}])
+            report = invoke(high, False)
+            blocked = invoke(high, True)
+            self.assertEqual(report.returncode, 0)
+            self.assertEqual(blocked.returncode, 2)
+            self.assertIn("policy BLOCKED: 1", blocked.stdout)
+            self.assertNotIn("SECRET", blocked.stdout)
+
+            unknown = self.payload([self.finding("unknown", "backend/A.java")])
+            self.assertEqual(invoke(unknown, True).returncode, 2)
+            medium = self.payload([self.finding("java/medium", "backend/A.java")],
+                                  [{"id": "java/medium", "properties": {"security-severity": 4}}])
+            self.assertEqual(invoke(medium, True).returncode, 0)
+            self.assertIn("policy passed", invoke(self.payload([]), True).stdout)
+            malformed = invoke({"version": "2.1.0", "runs": []}, True)
+            self.assertEqual(malformed.returncode, 1)
+            self.assertNotIn("policy passed", malformed.stdout)
+            path.unlink()
+            missing = subprocess.run(command + ["--enforce-release-gate"], capture_output=True,
+                                     text=True, check=False)
+            self.assertEqual(missing.returncode, 1)
+            self.assertNotIn("policy passed", missing.stdout)

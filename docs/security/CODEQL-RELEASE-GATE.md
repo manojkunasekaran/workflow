@@ -17,3 +17,48 @@ Raw per-language SARIF results are not unique current open GitHub alerts; baseli
 3. WebhookEventController:47, XSS. The actual verifier and controller restrict the response to text/plain UTF-8 or correctly escaped application/json, with no-store/nosniff. Real MVC tests use HTML Accept and malicious-markup-shaped challenge text, preserve exact protocol data, and reject unexpected content type. Validate the deployed proxy/media type and browser behavior before adjudicating this scanner record. Arbitrary HTML reflection is not authorized.
 
 Do not merge or deploy with unresolved release-blocking findings, and keep the full CI/scanner evidence at the final candidate head. Additional dependency and image advisory reviews are separate.
+
+## Enforced image publication policy
+
+The existing main push image workflow previously depended only on reusable CI.
+The independent CodeQL workflow's successful analysis/upload meant scanner
+execution completed, not that security findings were cleared; main images
+could be published with high-severity findings in parallel.
+
+Build now calls the existing CodeQL workflow on the same triggering commit
+with `release_gate: true`. Both normal CI and every language matrix job must
+succeed before any image build/push job can start. The independent main-push
+CodeQL trigger is removed to avoid paying for a duplicate scan; PR and weekly
+CodeQL triggers remain evidence/report-only, with invalid or missing SARIF still
+failing their scanner evidence step. The caller grants only contents read and
+security-events write to the scanner job, and package write only to the image
+publisher. No new workflow or repository token is introduced.
+
+The exact SARIF records, before any summary-row truncation, determine the
+release gate. Severity >=9 is critical, >=7 high; absent, invalid or ambiguous
+severity or invalid rule identity is unknown. Any critical/high/unknown
+record blocks release, even if scanner suppression metadata is present.
+There is no baseline, global exclusion, allowlist or bypass switch in the
+image publisher. Missing, malformed or oversized evidence fails closed
+rather than reporting zero. No raw SARIF messages, snippets or suppression
+justifications are copied into logs. A false-positive exception policy, if
+the owner ever approves one, must be auditable, finding-specific, expiring,
+and independently validated; no exception mechanism is included now.
+
+Ordinary PRs remain reviewable while inherited findings are remediated.
+The strict release path adds no extra main-push scan compared to the previous
+independent main CodeQL workflow, but now waits for both languages before build.
+Failures prevent image publication, including the three latest/SHA tags.
+This does not prevent a repository administrator from directly publishing or
+editing workflows, and does not replace main branch protection, reviewed
+workflow changes/environment controls, dependency CVE/SBOM/image scanning,
+authorization/operational fault tests or final owner release approval. A
+successful static-analysis threshold gate is not production certification.
+
+Tests cover critical/high/unknown and suppressions, malformed rule identity,
+ordinary report-only behavior, medium and zero-record release success and
+missing/malformed fail-closed evidence. Reusable workflow invocation and
+permissions are reviewed in source but must be validated in an authorized
+release-context dry run; ordinary PR CI exercises the scanner/evidence script,
+not the main image publish path. Do not merge, dispatch or publish solely
+to test this change without the release owner's explicit approval.

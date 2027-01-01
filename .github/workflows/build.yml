@@ -10,12 +10,21 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Images are only built and pushed when the test suites pass.
+  # Exact-head tests and a fresh release-policy CodeQL scan must both succeed.
   test:
     uses: ./.github/workflows/ci.yml
 
+  security-scan:
+    # Reuse the existing workflow, not the asynchronously triggered PR/scheduled scan.
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/codeql.yml
+    with:
+      release_gate: true
+
   build-and-push:
-    needs: test
+    needs: [test, security-scan]
     runs-on: ubuntu-latest
     permissions:
       contents: read
