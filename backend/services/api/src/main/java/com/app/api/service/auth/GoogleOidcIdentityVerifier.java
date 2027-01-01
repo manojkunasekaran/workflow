@@ -170,7 +170,9 @@ final class GoogleOidcIdentityVerifier {
         if (snapshot != null && snapshot.fresh(now) && snapshot.keys().containsKey(kid))
             return snapshot.keys().get(kid);
         // Reject concurrent cache misses rather than accumulating blocked request threads.
-        require(refreshLock.tryLock());
+        if (!refreshLock.tryLock()) {
+            throw unavailable();
+        }
         try {
             now = monotonic.getAsLong();
             snapshot = cached;

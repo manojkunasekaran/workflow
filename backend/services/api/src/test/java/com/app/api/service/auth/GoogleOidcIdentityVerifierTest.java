@@ -22,6 +22,9 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.app.api.service.auth.GoogleOidcTestFixtures.*;
@@ -137,6 +140,82 @@ class GoogleOidcIdentityVerifierTest {
         ticks.addAndGet(Duration.ofSeconds(61).toNanos());
         assertRejected(after);
         server.verify();
+    }
+
+    @Test
+    void concurrentColdCacheMissDoesNotBlockBehindInFlightRefresh() throws Exception {
+        var key = key("fixture-concurrent");
+        String valid = signed(key, key.getKeyID(), claims(NOW, NONCE).build());
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var headers = new HttpHeaders();
+        headers.setCacheControl("max-age=300");
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        server.expect(requestTo(GoogleOidcIdentityVerifier.JWKS.toString()))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(request -> {
+                    entered.countDown();
+                    awaitRelease(release);
+                    return withSuccess(jwks(key), MediaType.APPLICATION_JSON)
+                            .headers(headers).createResponse(request);
+                });
+
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            try {
+                var first = pool.submit(() -> verifier.verify(valid, ACCESS, CLIENT, NONCE));
+                assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+                // The real lock is held by a distinct worker that cannot finish
+                // refreshing until release. The second worker must independently
+                // fail closed before that latch is opened.
+                var second = pool.submit(() -> assertRejected(valid));
+                second.get(5, TimeUnit.SECONDS);
+                assertThat(first.isDone()).isFalse();
+                release.countDown();
+                assertThat(first.get(10, TimeUnit.SECONDS).subject()).isEqualTo(SUBJECT);
+                assertThat(verifier.verify(valid, ACCESS, CLIENT, NONCE).subject()).isEqualTo(SUBJECT);
+            } finally {
+                release.countDown();
+            }
+        }
+        server.verify();
+    }
+
+    @Test
+    void failedRefreshUnlocksAcrossThreadsWithoutExpiredKeyFallback() throws Exception {
+        var first = key("expired");
+        var second = key("replacement");
+        String expired = signed(first, first.getKeyID(), claims(NOW, NONCE).build());
+        String rotated = signed(second, second.getKeyID(), claims(NOW, NONCE).build());
+        expectKeys(jwks(first), "max-age=5");
+        server.expect(requestTo(GoogleOidcIdentityVerifier.JWKS.toString()))
+                .andExpect(method(HttpMethod.GET))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        expectKeys(jwks(second), "max-age=300");
+        assertThat(verifier.verify(expired, ACCESS, CLIENT, NONCE).subject()).isEqualTo(SUBJECT);
+        ticks.addAndGet(Duration.ofSeconds(6).toNanos());
+
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            // Provider fails while this distinct worker owns the refresh lock.
+            pool.submit(() -> assertRejected(expired)).get(10, TimeUnit.SECONDS);
+            assertRejected(expired); // failed refresh remains rate-limited
+            ticks.addAndGet(Duration.ofSeconds(5).toNanos());
+            // Main test thread cannot reenter a ReentrantLock accidentally left
+            // held by the previous worker. Recovery also requires a fresh key.
+            assertThat(verifier.verify(rotated, ACCESS, CLIENT, NONCE).subject()).isEqualTo(SUBJECT);
+            assertRejected(expired);
+        }
+        server.verify();
+    }
+
+    private static void awaitRelease(CountDownLatch release) throws java.io.IOException {
+        try {
+            if (!release.await(15, TimeUnit.SECONDS)) {
+                throw new java.io.IOException("Synthetic refresh release timed out");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new java.io.IOException("Synthetic refresh interrupted");
+        }
     }
 
     @Test
