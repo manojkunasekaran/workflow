@@ -91,9 +91,10 @@ with checked arithmetic across turns. Non-streamed usage receives the same
 overflow/non-negative checks. No new provider or platform-owned credentials
 are enabled. This is not a distributed token reservation ledger, and providers
 that do not report usage still cannot be reliably billed from these counters.
-Provider request timeout and MCP invocation timeout do not establish a strict
-whole-agent wall-clock deadline; further work is needed to enforce body-stream
-duration, total input budget, and provider-specific streaming usage semantics.
+Provider request and MCP deadlines do not establish a strict whole-agent
+wall-clock deadline. The provider transport below bounds each individual
+request/body wait; total input budgets and provider-specific usage semantics
+remain separate work.
 
 ## Provider response byte budgets
 
@@ -109,4 +110,49 @@ The executor no longer uses unbounded JDK `ofLines` or `ofString` body handlers.
 
 Invalid configured values fail closed before credential lookup. All ceilings are positive; a run ceiling may intentionally be tighter than a turn ceiling. Tests cover oversized unterminated line and nonstream body before parsing, multi-byte decoded text and fragmented arguments, cross-turn cumulative raw/decoded budgets with actual ReAct continuation, closure on rejection and existing valid responses. No real credentials or provider calls.
 
-The JDK request timeout is provider-adapter configured and does not reliably bound a body after headers when using an input-stream body handler. This change deliberately makes **no hard body idle/wall deadline claim**; a tested cancellable transport/subscriber that aborts a stalled body and prevents late callbacks remains a required release gate. Provider return-body retention is still bounded by raw-byte limit but must be classified/encrypted or disabled under the separate audit/privacy policy. Input/model prompts, tool discovery and tool-return payload sizes, overall agent deadline, distributed token admission and actual provider quotas remain separate gates.
+## Provider transport deadlines
+
+Both streaming and non-streaming runtime requests now use the same cancellable
+JDK HTTP body subscriber. A monotonic absolute deadline begins immediately
+before asynchronous request dispatch, covers waiting for response headers and
+consuming the response body, and is never extended by trickling data. It is the
+shorter of the adapter request timeout and the configured turn timeout. An idle
+deadline separately bounds waiting for each outstanding body demand; receiving
+a batch cannot prolong the absolute deadline.
+
+| Property | Default | Hard upper safety ceiling |
+|---|---:|---:|
+| workflow.ai.provider-turn-timeout-seconds | 120 | 300 |
+| workflow.ai.provider-body-idle-timeout-seconds | 20 | 120 |
+
+Both limits must be positive. Invalid configuration is rejected before
+credential lookup or network calls. Each body demand permits one batch of
+bytes; the subscriber holds at most one data batch and one terminal marker,
+checks the aggregate bytes before copying against the remaining per-turn/run
+raw response budget, and cancels on limit, deadline, close, interruption or
+failed request. The caller waits only for the remaining header/body
+deadline rather than an uninterruptible InputStream network read. There is no
+additional per-request reader/timer thread and there is no automatic retry
+or alternate provider. The original consumer-side byte/UTF-8/decoded limits
+remain independently enforced. Partial provider output or earlier tool effects
+are not reversible on a later timeout. Cancellation abandons the local
+exchange and does not promise that a remote provider stopped processing or
+that billing was avoided. Fixed errors avoid exposing request URI, bearer,
+response text or low-level provider exception.
+
+Regression coverage exercises the real JDK HTTP implementation with synthetic
+loopback endpoints for successful response, headers held open, body held open,
+trickling response, and oversized body. Runtime executor tests additionally
+exercise future/subscription cancellation, fixed generic errors, no parsing or
+tool invocation after a failed request, and fail-closed invalid configuration.
+No real provider credentials or service calls are used. Full Maven/CI and
+production egress/load tests remain separate evidence.
+
+The deadlines bound the provider exchange and waiting for bytes, not every
+possible JVM scheduling pause, local transformation, event publication,
+credential lookup, tool invocation, or the whole multi-turn task. Provider
+return-body retention is still bounded by the raw-byte limit but must be
+classified/encrypted or disabled under the separate audit/privacy policy.
+Input/model prompts, tool discovery and tool-return payload sizes, overall
+agent deadline, distributed token admission and actual provider quotas remain
+separate gates.

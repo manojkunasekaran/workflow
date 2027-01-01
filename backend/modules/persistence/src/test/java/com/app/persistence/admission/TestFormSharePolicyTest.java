@@ -134,5 +134,9 @@ class TestFormSharePolicyTest {
         assertThrows(IllegalArgumentException.class, () -> TestFormSharePolicy.issue(SCOPE, UNBOUNDED,
                 new TestFormSharePolicy.Expiry(TestFormSharePolicy.ExpiryKind.FINITE, Duration.ofSeconds(Long.MAX_VALUE)),
                 "issuer", NOW));
+        // Java Instant can represent values whose milliseconds cannot be stored as BSON Date.
+        assertThrows(IllegalArgumentException.class, () -> TestFormSharePolicy.issue(SCOPE, UNBOUNDED,
+                new TestFormSharePolicy.Expiry(TestFormSharePolicy.ExpiryKind.FINITE, Duration.ofSeconds(10_000_000_000_000_000L)),
+                "issuer", NOW));
     }
 }

@@ -229,7 +229,9 @@ final class TestFormSharePolicy {
 
     private static Instant addLifetime(Instant issuedAt, Duration lifetime) {
         try {
-            return issuedAt.plus(lifetime);
+            Instant expiry = issuedAt.plus(lifetime);
+            expiry.toEpochMilli(); // Mongo BSON Date uses signed 64-bit milliseconds.
+            return expiry;
         } catch (DateTimeException | ArithmeticException ignored) {
             throw invalid();
         }

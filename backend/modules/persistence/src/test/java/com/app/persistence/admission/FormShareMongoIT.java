@@ -95,7 +95,9 @@ class FormShareMongoIT {
                 Document policy = new Document("enabled", true).append("revision", 1L).append("maximumLifetimeSeconds", null);
                 var organizations = db.getCollection(CollectionNames.ORGANIZATIONS);
                 organizations.insertOne(new Document("_id", orgId)
-                        .append("settings", new Document("testFormExternalShare", policy)));
+                        .append("settingsRevision", 7L)
+                        .append("settings", new Document("testFormExternalShare", policy)
+                                .append("otherNamespace", new Document("private", "fixture-policy-sibling-secret"))));
                 organizations.insertOne(new Document("_id", foreignOrg));
                 var guards = db.getCollection(ScopedSourceWriteFence.COLLECTION);
                 guards.insertMany(List.of(guard("actor:" + actor.toHexString()), guard("actor:" + admin.toHexString()),
@@ -110,6 +112,8 @@ class FormShareMongoIT {
                         .append("tasks", List.of(new Document("taskId", "t1").append("credentials", "fixture-graph-secret")))
                         .append("variables", new Document("private", "fixture-variable-secret")).append("trigger", trigger));
                 var registrations = db.getCollection(CollectionNames.FORM_REGISTRATIONS);
+                registrations.createIndex(new Document("workflowDefinitionId", 1).append("environment", 1),
+                        new IndexOptions().name(FORM_WORKFLOW_ENV_INDEX).unique(true));
                 registrations.insertOne(new Document("_id", reg).append("organizationId", org)
                         .append("workflowDefinitionId", workflow).append("environment", "TEST")
                         .append("active", true).append("slug", "example-test").append("sourceDraftVersion", 3)
@@ -118,11 +122,14 @@ class FormShareMongoIT {
                 var pins = db.getCollection(PINS);
                 snapshots.insertOne(new Document("_id", TestFormDraftSnapshotWriter.SCHEMA_ID)
                         .append("protocol", 1).append("state", "SNAPSHOT_SCHEMA"));
-                // No dedicated source-cutover certification: absolutely no capture or bearer.
+                // No dedicated source-cutover certification: absolutely no capture, bearer or policy write.
                 assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                assertEquals(Decision.UNAVAILABLE, store.readPolicy(orgAdmin).decision());
+                assertEquals(Decision.UNAVAILABLE, store.updatePolicy(orgAdmin, 1L, true, 3600L).decision());
                 db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(TestFormShareStore.sourceCutoverContract());
-                // Even with explicit test cutover marker, PREPARED guards cannot issue.
+                // Even with explicit test cutover marker, PREPARED guards cannot issue or modify policy.
                 assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry).decision());
+                assertEquals(Decision.UNAVAILABLE, store.updatePolicy(orgAdmin, 1L, true, 3600L).decision());
                 assertEquals(0, grants.countDocuments());
                 assertEquals(0, journal.countDocuments());
                 assertEquals(0, pins.countDocuments());
@@ -177,7 +184,11 @@ class FormShareMongoIT {
                 assertEquals(Decision.DENIED, invalidIssue.decision());
                 assertEquals(1, snapshots.countDocuments());
                 assertEquals(0, pins.countDocuments());
-                var first = store.issueCurrentDraft(issuer, workflow, reg, defaultExpiry);
+                // A caller assertion cannot choose a different registration; actual issuance
+                // derives the exact active TEST registration from workflow and tenant.
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(issuer, workflow,
+                        UUID.randomUUID().toString(), defaultExpiry).decision());
+                var first = store.issueCurrentDraft(issuer, workflow, defaultExpiry);
                 assertEquals(Decision.ISSUED, first.decision());
                 assertNull(first.metadata().expiresAt());
                 String share = first.metadata().shareId(), bearer = first.bearer(), snapshot = first.metadata().revisionId();
@@ -292,11 +303,67 @@ class FormShareMongoIT {
                 db.getCollection(SNAPSHOTS).deleteOne(eq("_id", snapshot));
                 assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 db.getCollection(SNAPSHOTS).insertOne(dedicated);
-                organizations.updateOne(eq("_id", orgId), set("settings.testFormExternalShare",
-                        new Document("enabled", true).append("revision", 2L).append("maximumLifetimeSeconds", 3600L)));
+                // Use the actual audited policy administration operation, not direct fixture
+                // mutation, to tighten existing capabilities and the default expiry.
+                var read = store.readPolicy(orgAdmin);
+                assertEquals(Decision.POLICY_READ, read.decision());
+                assertEquals(new PolicyMetadata(true, null, 1L), read.policy());
+                assertEquals(Decision.DENIED, store.readPolicy(issuer).decision());
+                assertEquals(Decision.DENIED, store.updatePolicy(issuer, 1L, true, 3600L).decision());
+                var foreignForgedOrg = new SourceAuthorityPreparation.BoundContext(other, org, foreignSession);
+                assertEquals(Decision.DENIED, store.updatePolicy(foreignForgedOrg, 1L, true, 3600L).decision());
+                assertEquals(Decision.DENIED, store.updatePolicy(orgAdmin, 1L, true, Long.MAX_VALUE).decision());
+                assertEquals(Decision.CONFLICT, store.updatePolicy(orgAdmin, 0L, true, 3600L).decision());
+                assertEquals(Decision.POLICY_UNCHANGED, store.updatePolicy(orgAdmin, 1L, true, null).decision());
+
+                // Force a canonical revision journal conflict after the policy write.
+                String policyConflict = UUID.randomUUID().toString();
+                journal.insertOne(new Document("_id", policyConflict).append("eventId", policyConflict)
+                        .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
+                        .append("operationEventKey", hmac.digest("test-form-share-policy-change-v1", org, "2")));
+                long policySerial = guards.find(eq("_id", "org:" + org)).first().getLong("serialization");
+                long policyAuthority = guards.find(eq("_id", "org:" + org)).first().getLong("authorityRevision");
+                long policyDeliveries = delivery.countDocuments();
+                var failedPolicy = store.updatePolicy(orgAdmin, 1L, true, 3600L);
+                assertEquals(Decision.UNAVAILABLE, failedPolicy.decision());
+                assertNull(failedPolicy.policy());
+                assertEquals(7L, organizations.find(eq("_id", orgId)).first().getLong("settingsRevision"));
+                assertEquals(policy, organizations.find(eq("_id", orgId)).first()
+                        .get("settings", Document.class).get("testFormExternalShare", Document.class));
+                assertEquals(policySerial, guards.find(eq("_id", "org:" + org)).first().getLong("serialization"));
+                assertEquals(policyAuthority, guards.find(eq("_id", "org:" + org)).first().getLong("authorityRevision"));
+                assertEquals(policyDeliveries, delivery.countDocuments());
+                journal.deleteOne(eq("_id", policyConflict));
+
+                var tightened = store.updatePolicy(orgAdmin, 1L, true, 3600L);
+                assertEquals(Decision.POLICY_UPDATED, tightened.decision());
+                assertEquals(new PolicyMetadata(true, 3600L, 2L), tightened.policy());
+                assertEquals(policyAuthority + 1, guards.find(eq("_id", "org:" + org)).first().getLong("authorityRevision"));
+                assertEquals(Decision.CONFLICT, store.updatePolicy(orgAdmin, 1L, true, null).decision());
+                var storedPolicy = organizations.find(eq("_id", orgId)).first();
+                assertEquals(8L, storedPolicy.getLong("settingsRevision"));
+                assertEquals("fixture-policy-sibling-secret", storedPolicy.get("settings", Document.class)
+                        .get("otherNamespace", Document.class).getString("private"));
+                Document changeEvent = journal.find(eq("action", "TEST_FORM_SHARE_POLICY_CHANGED")).first();
+                assertNotNull(changeEvent);
+                assertEquals("POLICY", changeEvent.getString("domain"));
+                assertEquals("ORGANIZATION_TEST_FORM_SHARE_POLICY", changeEvent.getString("resourceType"));
+                assertEquals(org, changeEvent.getString("resourceId"));
+                assertEquals(admin.toHexString(), changeEvent.getString("actorRef"));
+                assertEquals(2L, changeEvent.getLong("policyVersion"));
+                assertFalse(changeEvent.containsKey("workflowId"));
+                assertFalse(changeEvent.toJson().contains("fixture-policy-sibling-secret"));
+                assertFalse(changeEvent.toJson().contains(bearer));
+                assertFalse(changeEvent.toJson().contains(persisted.getString("tokenHash")));
+                assertEquals(policy, changeEvent.get("policyChange", Document.class).get("before", Document.class));
+                assertEquals(new Document("enabled", true).append("revision", 2L)
+                        .append("maximumLifetimeSeconds", 3600L),
+                        changeEvent.get("policyChange", Document.class).get("after", Document.class));
+                assertEquals(1, delivery.countDocuments(eq("eventId", changeEvent.getString("eventId"))));
+                assertNull(TestFormShareStore.committedPolicy(new AdmissionTransactionRunner.Uncertain<>()).policy());
                 assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, reg, never).decision());
-                var second = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                var second = store.issueCurrentDraft(orgAdmin, workflow, defaultExpiry);
                 assertEquals(Decision.ISSUED, second.decision());
                 assertEquals(now.plusSeconds(3600), second.metadata().expiresAt());
                 assertEquals(snapshot, second.metadata().revisionId());
@@ -382,7 +449,9 @@ class FormShareMongoIT {
                 assertEquals(1, journal.countDocuments(eq("action", "TEST_FORM_SHARE_REVOKED")));
                 assertFalse(journal.find(eq("action", "TEST_FORM_SHARE_REVOKED")).first().containsKey("workflowVersion"));
                 // Loosening policy cannot restore an individually revoked link.
-                organizations.updateOne(eq("_id", orgId), set("settings.testFormExternalShare", policy));
+                var relaxed = store.updatePolicy(orgAdmin, 2L, true, null);
+                assertEquals(Decision.POLICY_UPDATED, relaxed.decision());
+                assertEquals(new PolicyMetadata(true, null, 3L), relaxed.policy());
                 assertEquals(Decision.DENIED, store.readLanding("example", bearer, newLandingOperation()).decision());
                 assertEquals(Decision.ACCESS_AUTHORIZED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
                 assertEquals(journal.countDocuments(), delivery.countDocuments());
@@ -403,7 +472,7 @@ class FormShareMongoIT {
                 assertNull(ambiguous.bearer());
                 assertEquals(snapshot, pins.find(eq("_id", reg)).first().getString("snapshotId"));
                 snapshots.insertOne(previousSnapshot);
-                var edited = store.issueCurrentDraft(orgAdmin, workflow, reg, defaultExpiry);
+                var edited = store.issueCurrentDraft(orgAdmin, workflow, defaultExpiry);
                 assertEquals(Decision.ISSUED, edited.decision());
                 String editedSnapshot = edited.metadata().revisionId();
                 assertNotEquals(snapshot, editedSnapshot);
@@ -437,6 +506,58 @@ class FormShareMongoIT {
                 assertEquals(ExternalTestFormLandingReader.Status.DENIED, wrongSlug.status());
                 assertNull(wrongSlug.view());
                 assertEquals(Decision.DENIED, store.readLanding("example", second.bearer(), newLandingOperation()).decision());
+                // A disabled current policy denies issuance and every external read immediately.
+                assertEquals(Decision.POLICY_UPDATED, store.updatePolicy(orgAdmin, 3L, false, null).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", edited.bearer(), newLandingOperation()).decision());
+                assertEquals(Decision.DENIED, store.issueCurrentDraft(orgAdmin, workflow, defaultExpiry).decision());
+                assertEquals(Decision.REVOKED, store.revoke(orgAdmin, workflow, edited.metadata().shareId()));
+                assertEquals(Decision.POLICY_UPDATED, store.updatePolicy(orgAdmin, 4L, true, null).decision());
+                assertEquals(Decision.DENIED, store.readLanding("example", edited.bearer(), newLandingOperation()).decision());
+
+                // The product command must not scan or provision a missing lookup index.
+                registrations.dropIndex(FORM_WORKFLOW_ENV_INDEX);
+                long grantsBeforeUnavailable = grants.countDocuments();
+                assertEquals(Decision.UNAVAILABLE, store.issueCurrentDraft(orgAdmin, workflow, defaultExpiry).decision());
+                assertEquals(grantsBeforeUnavailable, grants.countDocuments());
+
+                // Tenant-specific first policy initialization must not affect the original tenant.
+                // Promote a synthetic foreign member only to test the exact current tenant role.
+                memberships.updateOne(eq("userId", other), set("role", "ORGANIZATION_ADMIN"));
+                assertEquals(new PolicyMetadata(false, null, 0L), store.readPolicy(foreign).policy());
+                assertEquals(Decision.POLICY_UPDATED, store.updatePolicy(foreign, 0L, true, 7200L).decision());
+                var initialized = organizations.find(eq("_id", foreignOrg)).first();
+                assertEquals(1L, initialized.getLong("settingsRevision"));
+                assertEquals(new Document("enabled", true).append("revision", 1L).append("maximumLifetimeSeconds", 7200L),
+                        initialized.get("settings", Document.class).get("testFormExternalShare", Document.class));
+                assertEquals(5L, store.readPolicy(orgAdmin).policy().revision());
+                // Competing administrative changes at the same expected revision must not
+                // overwrite each other, even when Mongo aborts/retries a transaction.
+                try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+                    var start = new java.util.concurrent.CountDownLatch(1);
+                    var left = pool.submit(() -> {
+                        start.await();
+                        return store.updatePolicy(foreign, 1L, true, 1800L);
+                    });
+                    var right = pool.submit(() -> {
+                        start.await();
+                        return store.updatePolicy(foreign, 1L, false, null);
+                    });
+                    start.countDown();
+                    var outcomes = List.of(left.get(30, java.util.concurrent.TimeUnit.SECONDS),
+                            right.get(30, java.util.concurrent.TimeUnit.SECONDS));
+                    assertEquals(1L, outcomes.stream().filter(outcome -> outcome.decision() == Decision.POLICY_UPDATED).count());
+                    var loser = outcomes.stream().filter(outcome -> outcome.decision() != Decision.POLICY_UPDATED)
+                            .findFirst().orElseThrow();
+                    assertTrue(List.of(Decision.CONFLICT, Decision.UNAVAILABLE).contains(loser.decision()));
+                    assertNull(loser.policy());
+                }
+                assertEquals(2L, store.readPolicy(foreign).policy().revision());
+                // Direct fixture corruption is not implicitly repaired or projected as disabled.
+                organizations.updateOne(eq("_id", foreignOrg),
+                        set("settings.testFormExternalShare", List.of(new Document("enabled", true))));
+                assertEquals(Decision.UNAVAILABLE, store.readPolicy(foreign).decision());
+                assertEquals(Decision.UNAVAILABLE, store.updatePolicy(foreign, 2L, true, null).decision());
+                assertEquals(5L, store.readPolicy(orgAdmin).policy().revision());
                 assertEquals(journal.countDocuments(), delivery.countDocuments());
             } finally {
                 assertTrue(name.startsWith("wap_qa_test_share_"));

@@ -46,6 +46,7 @@ final class TestFormShareStore {
     static final String TOKEN_INDEX = "test_share_token_digest_unique";
     static final String LIST_INDEX = "test_share_org_workflow_id";
     static final String OWNER_LIST_INDEX = "test_share_org_workflow_owner_id";
+    static final String FORM_WORKFLOW_ENV_INDEX = "workflow_env";
     private static final Collation BINARY = Collation.builder().locale("simple").build();
     private static final int MAX_PAGE = 100;
     private final MongoDatabase db;
@@ -67,7 +68,15 @@ final class TestFormShareStore {
         snapshots = new TestFormDraftSnapshotWriter(client, database);
     }
 
-    enum Decision { ISSUED, REVOKED, ALREADY_REVOKED, LISTED, ACCESS_AUTHORIZED, DENIED, UNAVAILABLE, RECONCILIATION_REQUIRED }
+    enum Decision {
+        ISSUED, REVOKED, ALREADY_REVOKED, LISTED, ACCESS_AUTHORIZED,
+        POLICY_READ, POLICY_UPDATED, POLICY_UNCHANGED, CONFLICT,
+        DENIED, UNAVAILABLE, RECONCILIATION_REQUIRED
+    }
+
+    /** Only the closed typed namespace; not the organization's settings map. Revision zero is absent/disabled. */
+    record PolicyMetadata(boolean enabled, Long maximumLifetimeSeconds, long revision) {}
+    record PolicyOutcome(Decision decision, PolicyMetadata policy) {}
 
     record ShareMetadata(String shareId, String registrationId, String revisionId, String issuedBy,
                          Instant issuedAt, Instant expiresAt, Instant revokedAt, String revokedBy) {}
@@ -113,16 +122,39 @@ final class TestFormShareStore {
      * No live route; the dedicated cutover marker must be externally reviewed and provisioned.
      */
     IssueOutcome issueCurrentDraft(SourceAuthorityPreparation.BoundContext context, String workflowId,
-                                   String registrationId, TestFormSharePolicy.Expiry requested) {
-        if (context == null || !canonical(workflowId) || !uuid(registrationId) || requested == null)
+                                   TestFormSharePolicy.Expiry requested) {
+        return issueCurrentDraftInternal(context, workflowId, null, requested);
+    }
+
+    /** Internal compatibility assertion, never authority to choose a particular registration. */
+    IssueOutcome issueCurrentDraft(SourceAuthorityPreparation.BoundContext context, String workflowId,
+                                   String assertedRegistrationId, TestFormSharePolicy.Expiry requested) {
+        if (!uuid(assertedRegistrationId)) return noIssue(Decision.DENIED);
+        return issueCurrentDraftInternal(context, workflowId, assertedRegistrationId, requested);
+    }
+
+    private IssueOutcome issueCurrentDraftInternal(SourceAuthorityPreparation.BoundContext context, String workflowId,
+                                   String assertedRegistrationId, TestFormSharePolicy.Expiry requested) {
+        if (context == null || !canonical(workflowId) || requested == null)
             return noIssue(Decision.DENIED);
         if (!schemaIndexes()) return noIssue(Decision.UNAVAILABLE);
+        try {
+            requireIndex(CollectionNames.FORM_REGISTRATIONS, FORM_WORKFLOW_ENV_INDEX,
+                    new Document("workflowDefinitionId", 1).append("environment", 1), true);
+        } catch (RuntimeException unavailable) {
+            return noIssue(Decision.UNAVAILABLE);
+        }
         String candidateId = UUID.randomUUID().toString();
         var result = runner.run((session, now) -> {
             requireMarker(session);
             requireSourceCutover(session);
             if (!authority.hasCurrentOrganizationAdmin(session, context, now)) return noIssue(Decision.DENIED);
             String org = context.organization();
+            // Authoritative registration discovery is part of this transaction.
+            // Never accept a caller-selected registration or separately read mutable row.
+            String registrationId = resolveCurrentTestRegistration(session, org, workflowId);
+            if (registrationId == null || (assertedRegistrationId != null
+                    && !assertedRegistrationId.equals(registrationId))) return noIssue(Decision.DENIED);
             var policy = policy(session, org);
             var source = currentSource(session, org, workflowId, registrationId, now);
             if (policy == null || source == null || !policy.rules().externalEnabled()) return noIssue(Decision.DENIED);
@@ -188,6 +220,107 @@ final class TestFormShareStore {
         // Uncertain commit may leave an orphan grant/pin, never return or regenerate
         // its bearer; reconcile via the authorized list/revocation path.
         return noIssue(failed(result));
+    }
+
+    /**
+     * Current organization's administrator policy read. Missing namespace means
+     * disabled/revision zero; malformed data requires reconciliation, not silent defaults.
+     */
+    PolicyOutcome readPolicy(SourceAuthorityPreparation.BoundContext context) {
+        if (context == null) return noPolicy(Decision.DENIED);
+        if (!schemaIndexes()) return noPolicy(Decision.UNAVAILABLE);
+        String operation = UUID.randomUUID().toString();
+        var result = runner.run((session, now) -> {
+            requireMarker(session);
+            requireSourceCutover(session);
+            if (!authority.hasCurrentOrganizationAdmin(session, context, now)) return noPolicy(Decision.DENIED);
+            PolicySource source = policySource(session, context.organization());
+            require(source != null);
+            fence.fenceAdmission(session, context.actor(), context.organization());
+            String org = context.organization(), actor = context.actor().toHexString();
+            String key = hmac.digest("test-form-share-policy-read-v1", org, actor, operation);
+            canonicalEvent(session, org, null, "ORGANIZATION_TEST_FORM_SHARE_POLICY", org,
+                    "TEST_FORM_SHARE_POLICY_ACCESS_AUTHORIZED", "USER", actor, key, operation,
+                    source.metadata().revision() == 0 ? null : source.metadata().revision(), now);
+            return new PolicyOutcome(Decision.POLICY_READ, source.metadata());
+        });
+        return committedPolicy(result);
+    }
+
+    /**
+     * Compare-and-set the same policy consumed by issue/readLanding; no whole
+     * settings replacement, including when initializing an absent namespace.
+     * The canonical change event and delivery commit with the typed update.
+     * No API activation, DDL or READY creation is implied.
+     */
+    PolicyOutcome updatePolicy(SourceAuthorityPreparation.BoundContext context, long expectedRevision,
+                               boolean enabled, Long maximumLifetimeSeconds) {
+        if (context == null || expectedRevision < 0 || expectedRevision >= Long.MAX_VALUE
+                || (maximumLifetimeSeconds != null && maximumLifetimeSeconds <= 0))
+            return noPolicy(Decision.DENIED);
+        if (!schemaIndexes()) return noPolicy(Decision.UNAVAILABLE);
+        String operation = UUID.randomUUID().toString();
+        var result = runner.run((session, now) -> {
+            requireMarker(session);
+            requireSourceCutover(session);
+            if (!authority.hasCurrentOrganizationAdmin(session, context, now)) return noPolicy(Decision.DENIED);
+            // A positive finite cap must be representable as a persisted BSON date.
+            if (maximumLifetimeSeconds != null) {
+                try {
+                    now.plusSeconds(maximumLifetimeSeconds).toEpochMilli();
+                } catch (java.time.DateTimeException | ArithmeticException invalid) {
+                    return noPolicy(Decision.DENIED);
+                }
+            }
+            String org = context.organization(), actor = context.actor().toHexString();
+            PolicySource current = policySource(session, org);
+            require(current != null);
+            PolicyMetadata before = current.metadata();
+            if (before.revision() != expectedRevision) return noPolicy(Decision.CONFLICT);
+            if (before.revision() > 0 && before.enabled() == enabled
+                    && Objects.equals(before.maximumLifetimeSeconds(), maximumLifetimeSeconds))
+                return noPolicy(Decision.POLICY_UNCHANGED);
+            require(current.globalRevision() == null || current.globalRevision() < Long.MAX_VALUE);
+            long nextGlobal = current.globalRevision() == null ? 1L : Math.addExact(current.globalRevision(), 1L);
+            var after = new PolicyMetadata(enabled, maximumLifetimeSeconds, Math.addExact(expectedRevision, 1L));
+            Document namespace = policyDocument(after);
+            // Policy changes are source mutations, not merely admission reads.
+            // Include the authenticated actor and org guard so concurrent account,
+            // membership and external landing authority serialize with this update.
+            fence.fenceMutation(session, List.of(ScopedSourceWriteFence.Scope.actor(context.actor()),
+                    ScopedSourceWriteFence.Scope.organization(org)));
+            Bson exact = and(eq("_id", current.id()), bsonType("settings", current.settingsType()),
+                    bsonType("settingsRevision", current.globalRevisionType()),
+                    eq("settingsRevision", current.globalRevision()),
+                    bsonType("settings.testFormExternalShare", current.namespaceType()));
+            if (current.namespace() != null)
+                exact = and(exact, eq("settings.testFormExternalShare", current.namespace()));
+            Bson mutation = "object".equals(current.settingsType())
+                    ? combine(set("settings.testFormExternalShare", namespace), set("settingsRevision", nextGlobal),
+                        set("updatedAt", date(now)))
+                    : combine(set("settings", new Document("testFormExternalShare", namespace)),
+                        set("settingsRevision", nextGlobal), set("updatedAt", date(now)));
+            require(db.getCollection(CollectionNames.ORGANIZATIONS)
+                    .updateOne(session, exact, mutation).getModifiedCount() == 1L);
+            // Revision-bound identity makes duplicate policy revision journals a
+            // reconciliation failure rather than a second grant of authority.
+            String eventKey = hmac.digest("test-form-share-policy-change-v1", org, Long.toString(after.revision()));
+            canonicalEvent(session, org, null, "ORGANIZATION_TEST_FORM_SHARE_POLICY", org,
+                    "TEST_FORM_SHARE_POLICY_CHANGED", "USER", actor, eventKey, operation,
+                    after.revision(), now, new Document("before", policyDocument(before))
+                            .append("after", policyDocument(after)));
+            return new PolicyOutcome(Decision.POLICY_UPDATED, after);
+        });
+        return committedPolicy(result);
+    }
+
+    static PolicyOutcome committedPolicy(AdmissionTransactionRunner.Result<PolicyOutcome> result) {
+        if (result instanceof AdmissionTransactionRunner.Committed<PolicyOutcome> committed) return committed.value();
+        return noPolicy(failed(result));
+    }
+
+    private static PolicyOutcome noPolicy(Decision decision) {
+        return new PolicyOutcome(decision, null);
     }
 
     Decision revoke(SourceAuthorityPreparation.BoundContext context, String workflowId, String shareId) {
@@ -324,6 +457,9 @@ final class TestFormShareStore {
     }
 
     private record PolicyRead(TestFormSharePolicy.Policy rules, long revision) {}
+    private record PolicySource(Object id, String settingsType, String namespaceType,
+                                String globalRevisionType, Long globalRevision,
+                                Document namespace, PolicyMetadata metadata) {}
     private record CurrentSource(int draftVersion, Date registrationUpdatedAt, String slug) {}
     private record Pin(String organizationId, String workflowId, String registrationId,
                        String snapshotId, CurrentSource source) {
@@ -337,10 +473,14 @@ final class TestFormShareStore {
         Document source = exactId(session, CollectionNames.ORGANIZATIONS, org,
                 include("_id", "settings.testFormExternalShare"));
         if (source == null || !(source.get("settings") instanceof Document settings)
-                || !(settings.get("testFormExternalShare") instanceof Document policy)
+                || !(settings.get("testFormExternalShare") instanceof Document namespace)) return null;
+        return parsePolicy(namespace);
+    }
+
+    private static PolicyRead parsePolicy(Document policy) {
+        if (!policy.keySet().equals(Set.of("enabled", "revision", "maximumLifetimeSeconds"))
                 || !(policy.get("enabled") instanceof Boolean enabled)
-                || !(policy.get("revision") instanceof Long revision) || revision < 1
-                || !policy.containsKey("maximumLifetimeSeconds")) return null;
+                || !(policy.get("revision") instanceof Long revision) || revision < 1) return null;
         Object max = policy.get("maximumLifetimeSeconds");
         if (max != null && (!(max instanceof Long seconds) || seconds <= 0)) return null;
         try {
@@ -349,6 +489,60 @@ final class TestFormShareStore {
         } catch (RuntimeException malformed) {
             return null;
         }
+    }
+
+    private PolicySource policySource(ClientSession session, String org) {
+        // Computed metadata-only projection: never fetch appearance, integrations,
+        // encrypted credentials or any other organization settings namespace.
+        Document projection = new Document("_id", 1).append("settingsRevision", 1)
+                .append("settingsType", new Document("$type", "$settings"))
+                .append("namespaceType", new Document("$type", "$settings.testFormExternalShare"))
+                .append("globalRevisionType", new Document("$type", "$settingsRevision"))
+                .append("namespace", "$settings.testFormExternalShare");
+        Document source = exactId(session, CollectionNames.ORGANIZATIONS, org, projection);
+        if (source == null) return null;
+        String parentType = source.getString("settingsType"), childType = source.getString("namespaceType"),
+                revisionType = source.getString("globalRevisionType");
+        if (!Set.of("missing", "null", "object").contains(parentType)
+                || !Set.of("missing", "object").contains(childType)
+                || !Set.of("missing", "null", "long").contains(revisionType)) return null;
+        Long globalRevision = source.getLong("settingsRevision");
+        if (globalRevision != null && globalRevision < 0) return null;
+        if ("missing".equals(childType)) {
+            return new PolicySource(source.get("_id"), parentType, childType, revisionType, globalRevision,
+                    null, new PolicyMetadata(false, null, 0L));
+        }
+        if (!"object".equals(parentType) || !(source.get("namespace") instanceof Document namespace)) return null;
+        PolicyRead policy = parsePolicy(namespace);
+        if (policy == null) return null;
+        Duration max = policy.rules().maximumLifetime();
+        return new PolicySource(source.get("_id"), parentType, childType, revisionType, globalRevision, namespace,
+                new PolicyMetadata(policy.rules().externalEnabled(), max == null ? null : max.getSeconds(), policy.revision()));
+    }
+
+    private static Document policyDocument(PolicyMetadata metadata) {
+        return new Document("enabled", metadata.enabled()).append("revision", metadata.revision())
+                .append("maximumLifetimeSeconds", metadata.maximumLifetimeSeconds());
+    }
+
+    private static Bson bsonType(String name, String expected) {
+        // Query $type may match an array element; expression $type tests the
+        // BSON field itself, never treating a malformed array as a settings object.
+        return expr(new Document("$eq", List.of(new Document("$type", "$" + name), expected)));
+    }
+
+    private String resolveCurrentTestRegistration(ClientSession session, String org, String workflowId) {
+        var rows = db.getCollection(CollectionNames.FORM_REGISTRATIONS)
+                .find(session, and(eq("workflowDefinitionId", workflowId), eq("environment", "TEST")))
+                .projection(include("_id", "workflowDefinitionId", "organizationId", "environment", "active"))
+                .collation(BINARY).hintString(FORM_WORKFLOW_ENV_INDEX).limit(2)
+                .maxTime(5, TimeUnit.SECONDS).into(new ArrayList<>());
+        if (rows.size() != 1) return null;
+        var row = rows.getFirst();
+        if (!(row.get("_id") instanceof String id) || !uuid(id) || !org.equals(row.get("organizationId"))
+                || !workflowId.equals(row.get("workflowDefinitionId")) || !"TEST".equals(row.get("environment"))
+                || !Boolean.TRUE.equals(row.get("active"))) return null;
+        return id;
     }
 
     private Document pointerRow(ClientSession session, String registrationId) {
@@ -491,17 +685,27 @@ final class TestFormShareStore {
     private void canonicalEvent(ClientSession session, String org, String workflowId, String resourceType,
                                 String resourceId, String action, String kind, String actor, String key,
                                 String operation, Long policyRevision, Instant now) {
+        canonicalEvent(session, org, workflowId, resourceType, resourceId, action, kind, actor,
+                key, operation, policyRevision, now, null);
+    }
+
+    private void canonicalEvent(ClientSession session, String org, String workflowId, String resourceType,
+                                String resourceId, String action, String kind, String actor, String key,
+                                String operation, Long policyRevision, Instant now, Document policyChange) {
         String event = UUID.randomUUID().toString();
         Date time = Date.from(now);
         Document journal = new Document("_id", event).append("eventId", event).append("schemaVersion", 1)
                 .append("partitionType", "VERIFIED_ORG").append("partitionScopeId", org)
                 .append("organizationId", org).append("operationEventKey", key)
-                .append("operationId", operation).append("correlationId", operation).append("domain", "SECURITY")
+                .append("operationId", operation).append("correlationId", operation)
+                .append("domain", "ORGANIZATION_TEST_FORM_SHARE_POLICY".equals(resourceType) ? "POLICY" : "SECURITY")
                 .append("action", action).append("source", "FORM_TEST_SHARE").append("producer", "test-form-share")
                 .append("actorKind", kind).append("actorRef", actor).append("resourceType", resourceType)
-                .append("resourceId", resourceId).append("workflowId", workflowId)
+                .append("resourceId", resourceId)
                 .append("outcome", "ACCEPTED").append("occurredAt", time).append("recordedAt", time);
+        if (workflowId != null) journal.append("workflowId", workflowId);
         if (policyRevision != null) journal.append("policyVersion", policyRevision);
+        if (policyChange != null) journal.append("policyChange", policyChange);
         db.getCollection(AcceptedRootPublication.JOURNAL).insertOne(session, journal);
         db.getCollection(AcceptedRootPublication.DELIVERY).insertOne(session,
                 new Document("_id", event).append("schemaVersion", 1).append("partitionType", "VERIFIED_ORG")

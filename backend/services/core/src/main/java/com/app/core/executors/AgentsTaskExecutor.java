@@ -88,6 +88,10 @@ public class AgentsTaskExecutor implements TaskExecutor {
     private int maxDecodedBytesPerTurn = 262_144;
     @org.springframework.beans.factory.annotation.Value("${workflow.ai.max-decoded-provider-bytes-per-run:1048576}")
     private int maxDecodedBytesPerRun = 1_048_576;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.provider-turn-timeout-seconds:120}")
+    private int providerTurnTimeoutSeconds = 120;
+    @org.springframework.beans.factory.annotation.Value("${workflow.ai.provider-body-idle-timeout-seconds:20}")
+    private int providerBodyIdleTimeoutSeconds = 20;
 
     @org.springframework.beans.factory.annotation.Autowired
     public AgentsTaskExecutor(CredentialProvider credentialProvider, VariableResolver variableResolver,
@@ -291,7 +295,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
 
                 ProviderTurnBudget turnBudget = new ProviderTurnBudget(runBudget, maxResponseBytesPerTurn, maxDecodedBytesPerTurn);
                 if (isStream) {
-                    HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                    HttpResponse<InputStream> response = sendProvider(request, runBudget);
                     
                     StringBuilder accumulatedText = new StringBuilder();
                     List<ObjectNode> toolCalls = new ArrayList<>();
@@ -383,7 +387,7 @@ public class AgentsTaskExecutor implements TaskExecutor {
                         break;
                     }
                 } else {
-                    HttpResponse<InputStream> response = httpClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+                    HttpResponse<InputStream> response = sendProvider(request, runBudget);
                     String responseText;
                     try (var body = new BufferedInputStream(response.body())) {
                         requireSuccessfulStatus(response.statusCode());
@@ -589,11 +593,19 @@ public class AgentsTaskExecutor implements TaskExecutor {
     }
 
 
+    private HttpResponse<InputStream> sendProvider(HttpRequest request, ProviderRunBudget budget)
+            throws IOException, InterruptedException {
+        return ProviderResponseTransport.send(httpClient, request,
+                Duration.ofSeconds(providerTurnTimeoutSeconds), Duration.ofSeconds(providerBodyIdleTimeoutSeconds),
+                Math.min(maxResponseBytesPerTurn, budget.maxRaw - budget.raw));
+    }
+
     private boolean validProviderByteLimits() {
         // Deployment may tune within fixed safety ceilings; invalid values fail before credentials/network.
         return between(maxResponseBytesPerTurn, 8_388_608) && between(maxResponseBytesPerRun, 33_554_432)
                 && between(maxSseLineBytes, 262_144) && between(maxDecodedBytesPerTurn, 2_097_152)
-                && between(maxDecodedBytesPerRun, 8_388_608);
+                && between(maxDecodedBytesPerRun, 8_388_608)
+                && between(providerTurnTimeoutSeconds, 300) && between(providerBodyIdleTimeoutSeconds, 120);
     }
 
     private static boolean between(int value, int ceiling) {

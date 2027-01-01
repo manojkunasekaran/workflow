@@ -32,6 +32,8 @@ import java.lang.reflect.Method;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Flow;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -198,6 +200,65 @@ class AgentsTaskExecutorTest {
     }
 
     @Test
+    void invalidProviderDeadlineDeniesBeforeCredentialResolution() throws Exception {
+        setLimit(executor, "providerTurnTimeoutSeconds", 301);
+        assertThat(executor.execute(aiTask(false), new WorkflowExecution(), authorizedContext()).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        verifyNoInteractions(credentialProvider, variableResolver, adapters, eventPublisher, mcpToolInvoker);
+    }
+
+    @Test
+    void responseHeaderDeadlineCancelsPendingRequestWithoutParsingOrTools() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        var pending = new CompletableFuture<java.net.http.HttpResponse<InputStream>>();
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(pending);
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "providerTurnTimeoutSeconds", 1);
+
+        var result = bounded.execute(aiTask(false), new WorkflowExecution(), ctx);
+
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).isEqualTo("AGENTS request failed");
+        assertThat(pending.isCancelled()).isTrue();
+        verify(adapter, never()).parseResponse(any());
+        verifyNoInteractions(eventPublisher, mcpToolInvoker);
+    }
+
+    @Test
+    void stalledBodyCancelsPublisherAndNeverParsesOrInvokesTools() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        var subscription = mock(Flow.Subscription.class);
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        when(response.statusCode()).thenReturn(200);
+        when(client.<InputStream>sendAsync(any(), any())).thenAnswer(invocation -> {
+            java.net.http.HttpResponse.BodyHandler<InputStream> handler = invocation.getArgument(1);
+            var subscriber = handler.apply(mock(java.net.http.HttpResponse.ResponseInfo.class));
+            subscriber.onSubscribe(subscription);
+            when(response.body()).thenReturn(subscriber.getBody().toCompletableFuture().join());
+            return CompletableFuture.completedFuture(response);
+        });
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "providerTurnTimeoutSeconds", 4);
+        setLimit(bounded, "providerBodyIdleTimeoutSeconds", 1);
+
+        var result = bounded.execute(aiTask(true), new WorkflowExecution(), ctx);
+
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).isEqualTo("AGENTS request failed");
+        verify(subscription).request(1);
+        verify(subscription).cancel();
+        verify(adapter, never()).parseStreamChunk(any());
+        verifyNoInteractions(eventPublisher, mcpToolInvoker);
+    }
+
+    @Test
     void oversizedSseLineNeverReachesProviderParserAndClosesBody() throws Exception {
         var ctx = authorizedContext();
         stubOwnedCredential(ctx);
@@ -208,7 +269,7 @@ class AgentsTaskExecutorTest {
         var closed = new AtomicBoolean();
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn(trackedBody("x".repeat(65), closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         var bounded = withTransport(client, adapter);
         setLimit(bounded, "maxSseLineBytes", 64);
         assertThat(bounded.execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
@@ -229,7 +290,7 @@ class AgentsTaskExecutorTest {
         var closed = new AtomicBoolean();
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn(trackedBody("private-synthetic".repeat(10), closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         var bounded = withTransport(client, adapter);
         setLimit(bounded, "maxResponseBytesPerTurn", 64);
         var result = bounded.execute(aiTask(false), new WorkflowExecution(), ctx);
@@ -251,7 +312,7 @@ class AgentsTaskExecutorTest {
         String chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"éééé\"}}]}";
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn(trackedBody(chunk + "\r\n" + chunk, closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         var bounded = withTransport(client, adapter);
         setLimit(bounded, "maxDecodedBytesPerTurn", 15);
         var result = bounded.execute(aiTask(true), new WorkflowExecution(), ctx);
@@ -273,7 +334,7 @@ class AgentsTaskExecutorTest {
         String delta = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"" + "x".repeat(40) + "\"}}]}}]}";
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn(trackedBody(delta + "\n" + delta, closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         var bounded = withTransport(client, adapter);
         setLimit(bounded, "maxDecodedBytesPerTurn", 79);
         assertThat(bounded.execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
@@ -293,7 +354,7 @@ class AgentsTaskExecutorTest {
         var closed = new AtomicBoolean();
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn(trackedBody("{\"choices\":[{\"message\":{\"content\":\"éééé\"}}]}", closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         var bounded = withTransport(client, adapter);
         setLimit(bounded, "maxDecodedBytesPerTurn", 7);
         var result = bounded.execute(aiTask(false), new WorkflowExecution(), ctx);
@@ -345,13 +406,13 @@ class AgentsTaskExecutorTest {
         var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
         @SuppressWarnings("unchecked")
         java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenAnswer(ignored -> body("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"));
         assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
                 .isEqualTo(TaskExecutionResult.Status.COMPLETED);
         ArgumentCaptor<java.net.http.HttpRequest> request = ArgumentCaptor.forClass(java.net.http.HttpRequest.class);
-        verify(client).<InputStream>send(request.capture(), any());
+        verify(client).<InputStream>sendAsync(request.capture(), any());
         assertThat(request.getValue().uri().toString()).isEqualTo("https://api.openai.com/v1/chat/completions");
         assertThat(request.getValue().headers().firstValue("Authorization")).contains("Bearer synthetic-token");
         verify(adapter).parseResponse(any());
@@ -366,7 +427,7 @@ class AgentsTaskExecutorTest {
         var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
         @SuppressWarnings("unchecked")
         java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         when(response.statusCode()).thenReturn(status);
         var closed = new AtomicBoolean();
         when(response.body()).thenReturn(trackedBody("ignored", closed));
@@ -375,7 +436,7 @@ class AgentsTaskExecutorTest {
         verify(response).body();
         assertThat(closed.get()).isTrue();
         verify(adapter, never()).parseResponse(any());
-        verify(client).<InputStream>send(any(), any());
+        verify(client).<InputStream>sendAsync(any(), any());
     }
 
     @Test
@@ -389,12 +450,12 @@ class AgentsTaskExecutorTest {
         var closed = new java.util.concurrent.atomic.AtomicBoolean();
         when(response.statusCode()).thenReturn(307);
         when(response.body()).thenReturn(trackedBody("data: synthetic", closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         assertThat(withTransport(client, adapter).execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
                 .isEqualTo(TaskExecutionResult.Status.FAILED);
         assertThat(closed.get()).isTrue();
         verify(adapter, never()).parseStreamChunk(any());
-        verify(client).<InputStream>send(any(), any());
+        verify(client).<InputStream>sendAsync(any(), any());
     }
 
 
@@ -423,7 +484,7 @@ class AgentsTaskExecutorTest {
         var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
         @SuppressWarnings("unchecked")
         java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenAnswer(ignored -> body("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"));
         var task = aiTask(false);
@@ -453,7 +514,7 @@ class AgentsTaskExecutorTest {
         var closed = new java.util.concurrent.atomic.AtomicBoolean();
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenReturn(trackedBody("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":" + index + "}]}}]}", closed));
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         assertThat(withTransport(client, adapter).execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
                 .isEqualTo(TaskExecutionResult.Status.FAILED);
         assertThat(closed.get()).isTrue();
@@ -495,7 +556,7 @@ class AgentsTaskExecutorTest {
         when(second.body()).thenReturn(trackedBody(String.join("\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}",
                 "data: {\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":4}}"), secondClosed));
-        when(client.<InputStream>send(any(), any())).thenReturn(first, second);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(first), CompletableFuture.completedFuture(second));
         var bounded = withTransport(client, adapter);
         if (scenario.equals("decoded-limit")) setLimit(bounded, "maxDecodedBytesPerRun", 24);
         if (scenario.equals("raw-limit")) setLimit(bounded, "maxResponseBytesPerRun", firstPayload.getBytes(StandardCharsets.UTF_8).length + 10);
@@ -521,7 +582,7 @@ class AgentsTaskExecutorTest {
         var adapter = new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper);
         @SuppressWarnings("unchecked")
         java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
-        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(client.<InputStream>sendAsync(any(), any())).thenReturn(CompletableFuture.completedFuture(response));
         when(response.statusCode()).thenReturn(200);
         when(response.body()).thenAnswer(ignored -> body("{\"usage\":{\"prompt_tokens\":2147483647,\"completion_tokens\":1}}"));
         assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
