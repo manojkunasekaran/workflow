@@ -14,6 +14,9 @@ import com.app.common.entity.IntegrationCredential;
 import com.app.common.model.task.parameters.AgentsTaskParameters;
 import com.app.common.model.task.parameters.BranchTaskParameters;
 import com.app.common.model.task.parameters.ConnectorTaskParameters;
+import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.model.task.parameters.TransformOperation;
+import com.app.common.util.DataTransformUtils;
 import com.app.common.model.form.FormFieldDefinition;
 import com.app.common.model.form.FormPageDefinition;
 import com.app.common.model.form.FormSchema;
@@ -112,6 +115,15 @@ public class WorkflowDefinitionValidator {
             } else if (task.getType() == TaskType.ITERATOR_TASK
                     && task.getParameters() instanceof IteratorTaskParameters params) {
                 validateIteratorTask(task.getTaskId(), params);
+            } else if (task.getType() == TaskType.DATA_TRANSFORM
+                    && task.getParameters() instanceof DataTransformTaskParameters params) {
+                if (params.getOperation() == TransformOperation.CALCULATE_HASH) {
+                    try {
+                        DataTransformUtils.requireSupportedHashAlgorithm(params.getExpression());
+                    } catch (IllegalArgumentException rejected) {
+                        throw new ValidationException(DataTransformUtils.HASH_ALGORITHM_ERROR);
+                    }
+                }
             } else if (task.getType() == TaskType.FORM
                     && task.getParameters() instanceof FormTaskParameters params) {
                 validateFormTask(task.getTaskId(), params);

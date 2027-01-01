@@ -12,6 +12,9 @@ import com.app.common.model.task.parameters.McpToolTaskParameters;
 import com.app.common.model.task.parameters.AgentsTaskParameters;
 import com.app.common.model.task.parameters.BranchTaskParameters;
 import com.app.common.model.task.parameters.HttpTaskParameters;
+import com.app.common.model.task.parameters.DataTransformTaskParameters;
+import com.app.common.model.task.parameters.TransformOperation;
+import com.app.common.util.DataTransformUtils;
 import com.app.common.model.task.parameters.JoinTaskParameters;
 import com.app.common.model.task.parameters.JoinWaitPolicy;
 import com.app.common.model.trigger.PollHttpConfig;
@@ -64,6 +67,30 @@ class WorkflowDefinitionValidatorTest {
         WorkflowApiProperties apiProperties = new WorkflowApiProperties();
         validator = new WorkflowDefinitionValidator(
                 connectorRegistry, apiProperties, integrationCredentialRepository, definitionRepository);
+    }
+
+    @Test
+    void validateRejectsUnsupportedChecksumAlgorithmsWithoutSilentlyRewriting() {
+        var params=new DataTransformTaskParameters();
+        params.setOperation(TransformOperation.CALCULATE_HASH);
+        params.setInputData("secret-input");
+        var task=new WorkflowTask();
+        task.setTaskId("hash_task"); task.setType(TaskType.DATA_TRANSFORM); task.setParameters(params);
+        var definition=new WorkflowDefinition();
+        definition.setName("Hash workflow"); definition.setOrganizationId("org-a"); definition.setTasks(List.of(task));
+        for(String unsupported:List.of("MD5"," sha-1 ","secret-algorithm")) {
+            params.setExpression(unsupported);
+            assertThatThrownBy(()->validator.validate(definition)).isInstanceOf(ValidationException.class)
+                    .hasMessage(DataTransformUtils.HASH_ALGORITHM_ERROR);
+            org.assertj.core.api.Assertions.assertThat(params.getExpression()).isEqualTo(unsupported);
+        }
+        params.setExpression(null);
+        assertThatCode(()->validator.validate(definition)).doesNotThrowAnyException();
+        params.setExpression(" sha-256 ");
+        assertThatCode(()->validator.validate(definition)).doesNotThrowAnyException();
+        params.setOperation(TransformOperation.JSON_EXTRACT);
+        params.setExpression("$.value");
+        assertThatCode(()->validator.validate(definition)).doesNotThrowAnyException();
     }
 
     @Test

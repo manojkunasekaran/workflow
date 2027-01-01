@@ -367,31 +367,30 @@ public final class DataTransformUtils {
         }
     }
 
+    public static final String HASH_ALGORITHM_ERROR =
+            "CALCULATE_HASH supports only SHA-256. Select SHA-256 in the task configuration.";
+
+    /** Missing/blank expression uses SHA-256; no arbitrary algorithm is selected from input. */
+    public static void requireSupportedHashAlgorithm(String expression) {
+        if (expression != null && !expression.trim().isEmpty()
+                && !"SHA-256".equalsIgnoreCase(expression.trim())) {
+            throw new IllegalArgumentException(HASH_ALGORITHM_ERROR);
+        }
+    }
+
     /**
-     * Workflow data-transformation checksum. MD5 is retained only for explicitly
-     * selected legacy interoperability; it is collision-prone and MUST NOT be
-     * used for authentication, signatures, integrity or other security decisions.
-     * Existing default/unknown expression behavior is SHA-256.
+     * Workflow data-transformation SHA-256 checksum. Not a password hashing or signature API.
+     * An explicit legacy or unsupported algorithm is rejected, never silently substituted.
      */
     public static Object calculateStringHash(Object rawInput, String expression) {
-        if (!(rawInput instanceof String)) {
+        requireSupportedHashAlgorithm(expression);
+        if (!(rawInput instanceof String input)) {
             throw new IllegalArgumentException("Input data for CALCULATE_HASH must be a String.");
         }
-        String algorithm = (expression != null && expression.trim().equalsIgnoreCase("MD5")) ? "MD5" : "SHA-256";
         try {
-            MessageDigest digest = MessageDigest.getInstance(algorithm);
-            byte[] hashBytes = digest.digest(((String) rawInput).getBytes(StandardCharsets.UTF_8));
-            StringBuilder hexString = new StringBuilder(2 * hashBytes.length);
-            for (byte b : hashBytes) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) {
-                    hexString.append('0');
-                }
-                hexString.append(hex);
-            }
-            return hexString.toString();
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to calculate hash (" + algorithm + ")");
+            return sha256Hex(input);
+        } catch (RuntimeException failure) {
+            throw new IllegalStateException("Failed to calculate SHA-256 hash.");
         }
     }
 }

@@ -17,6 +17,7 @@ import { filterTaskPickCandidates, taskLabelById } from '@/features/workflow-stu
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { SimpleSelect } from '@/components/ui/select';
+import { CHECKSUM_ALGORITHM_ERROR, isSupportedChecksumAlgorithm } from '@/features/workflow-studio/task-type-schema/plugins/shared';
 import { Textarea } from '@/components/ui/textarea';
 import type { TaskFieldSchema, TaskParameterErrors } from '@/features/workflow-studio/task-type-schema/types';
 import { useTaskConfigContext } from '@/features/workflow-studio/task-config/TaskConfigContext';
@@ -73,6 +74,46 @@ export function TaskFieldRenderer({
 
     if (field.hideIf?.(parameters)) {
         return null;
+    }
+
+    // CALCULATE_HASH uses a closed algorithm selector, not an arbitrary expression editor.
+    if (field.key === 'expression' && field.type === 'textarea' && parameters.operation === 'CALCULATE_HASH') {
+        const supported = isSupportedChecksumAlgorithm(value);
+        return (
+            <div className="space-y-1.5">
+                <label className="text-xs font-medium text-foreground" htmlFor={field.key}>Hash algorithm</label>
+                {readOnly ? (
+                    <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs text-foreground">
+                        {supported ? 'SHA-256' : 'Unsupported algorithm'}
+                    </div>
+                ) : (
+                    <SimpleSelect
+                        id={field.key}
+                        value={supported ? 'SHA-256' : ''}
+                        options={[{ value: 'SHA-256', label: 'SHA-256' }]}
+                        onValueChange={(next) => {
+                            if (next === 'SHA-256') onChange(writeFieldValue(parameters, field.key, next));
+                        }}
+                        placeholder="Select SHA-256"
+                    />
+                )}
+                <p className="text-[11px] text-muted-foreground">
+                    SHA-256 is the only supported checksum algorithm.
+                </p>
+                {!supported && (
+                    <>
+                        <p role="alert" className="text-xs text-destructive">{CHECKSUM_ALGORITHM_ERROR}</p>
+                        {!readOnly && (
+                            <Button type="button" variant="outline" size="sm"
+                                onClick={() => onChange(writeFieldValue(parameters, field.key, 'SHA-256'))}>
+                                Use SHA-256
+                            </Button>
+                        )}
+                    </>
+                )}
+                {supported && error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+            </div>
+        );
     }
 
     if (readOnly && field.type !== 'wiredRef') {
