@@ -16,18 +16,11 @@ import {
 import { TaskExecutionDialog } from '@/features/executions/TaskExecutionDialog';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
-import type { AuthMeResponse } from '@/api/authApi';
+import { getExecutionScope } from './lib/executionScope';
 import { useAuthStore } from '@/auth/authStore';
 import { isLiveExecutionStatus, useExecutionLiveUpdates } from './lib/useExecutionLiveUpdates';
 
 const noop = () => {};
-
-/** Client-side presentation scope; server endpoints remain the authority. */
-function getExecutionScope(me: AuthMeResponse | null): string | null {
-    if (!me?.userId || !me.activeOrganizationId) return null;
-    const role = me.organizations?.find(org => org.id === me.activeOrganizationId)?.role ?? null;
-    return JSON.stringify([me.userId, me.activeOrganizationId, me.authMode ?? null, role, me.platformAdmin]);
-}
 
 interface ExecutionViewProps {
     executionId: string;

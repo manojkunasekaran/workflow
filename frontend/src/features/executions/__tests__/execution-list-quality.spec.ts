@@ -66,30 +66,30 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
 test.describe('narrow touch viewport', () => {
     test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
-    test('virtualized table scrolls within its region and the leading action is a touch target', async ({ page }) => {
+    test('execution cards keep meaningful facts within the viewport and open detail by touch', async ({ page }) => {
         await page.goto('/executions');
         expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
         const region = page.getByRole('region', { name: 'Execution history' });
         const action = region.getByRole('link', { name: /Orders release.*View execution details/ });
         await expect(action).toBeVisible();
+        await expect(region.getByRole('table')).toHaveCount(0);
+        const card = page.getByTestId('execution-row-exec-1');
+        await expect(card.getByText('Started', { exact: true })).toBeVisible();
+        await expect(card.getByText('Duration', { exact: true })).toBeVisible();
+        await expect(card.getByText('Current / failed step', { exact: true })).toBeVisible();
         const dimensions = await region.evaluate(el => ({
             clientWidth: el.clientWidth, scrollWidth: el.scrollWidth,
             viewport: window.innerWidth, x: el.getBoundingClientRect().x, right: el.getBoundingClientRect().right,
         }));
-        expect(dimensions.scrollWidth).toBeGreaterThan(dimensions.clientWidth);
+        expect(dimensions.scrollWidth).toBeLessThanOrEqual(dimensions.clientWidth + 1);
         expect(dimensions.x).toBeGreaterThanOrEqual(0);
         expect(dimensions.right).toBeLessThanOrEqual(dimensions.viewport + 1);
         const box = await action.boundingBox();
         expect(box!.width).toBeGreaterThanOrEqual(44);
         expect(box!.height).toBeGreaterThanOrEqual(44);
         expect(box!.x + box!.width).toBeLessThanOrEqual(dimensions.right + 1);
-        await region.focus();
-        await region.evaluate(el => { el.scrollLeft = el.scrollWidth; });
-        await expect.poll(() => region.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
-        const lastHeader = region.getByRole('columnheader', { name: 'Current / Failed Step' });
-        const headerBounds = await lastHeader.boundingBox();
-        expect(headerBounds!.x + headerBounds!.width).toBeLessThanOrEqual(dimensions.right + 1);
-        await region.evaluate(el => { el.scrollLeft = 0; });
+        const refresh = page.getByTestId('refresh-executions-btn');
+        expect((await refresh.boundingBox())!.height).toBeGreaterThanOrEqual(44);
         await action.tap();
         await expect(page).toHaveURL('/executions/exec-1');
     });
@@ -121,4 +121,122 @@ test('initial loading, recoverable error and truthful empty state', async ({ pag
     await error.getByRole('button', { name: 'Retry' }).click();
     await expect(page.getByTestId('executions-empty-state')).toHaveText(/No executions found/);
     await expect(page.getByTestId('executions-table-container')).toHaveCount(0);
+});
+
+
+test('keyboard uses actual bounded pages, refreshes that page and changes supported chronological sort', async ({ page }) => {
+    const runs = Array.from({ length: 31 }, (_, index) => {
+        const start = Date.UTC(2026, 11, 24, 10, index);
+        return buildExecution({
+            id: `paged-${index}`, startTime: new Date(start).toISOString(),
+            endTime: new Date(start + 5_000).toISOString(),
+        });
+    });
+    const requests: Array<{ page: number; size: number; sort: string | null }> = [];
+    await page.route(/\/rest\/executions\?/, route => {
+        const url = new URL(route.request().url());
+        const pageNumber = Number(url.searchParams.get('page') ?? '0');
+        const size = Number(url.searchParams.get('size') ?? '0');
+        const sort = url.searchParams.get('sort');
+        requests.push({ page: pageNumber, size, sort });
+        if (size !== 30 || (sort !== 'startTime,desc' && sort !== 'startTime,asc')) {
+            return route.fulfill({ status: 400, json: { message: 'Unexpected history request' } });
+        }
+        const ordered = sort === 'startTime,desc' ? [...runs].reverse() : runs;
+        return route.fulfill({ json: {
+            content: ordered.slice(pageNumber * size, (pageNumber + 1) * size),
+            totalElements: runs.length, totalPages: Math.ceil(runs.length / size), number: pageNumber, size,
+        } });
+    });
+    await page.goto('/executions');
+    await expect(page.getByTestId('execution-row-paged-30')).toBeVisible();
+    await expect(page.getByTestId('execution-row-paged-0')).toHaveCount(0);
+    await expect(page.getByTestId('execution-page-summary')).toContainText('Showing 1–30 of 31');
+    const next = page.getByRole('button', { name: 'Next page' });
+    await next.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('execution-row-paged-0')).toBeVisible();
+    await expect(page.getByTestId('execution-row-paged-30')).toHaveCount(0);
+    await expect(page.getByTestId('execution-page-summary')).toContainText('Showing 31–31 of 31');
+    await expect(next).toHaveAttribute('aria-disabled', 'true');
+    expect(requests.at(-1)).toEqual({ page: 1, size: 30, sort: 'startTime,desc' });
+
+    const previous = page.getByRole('button', { name: 'Previous page' });
+    await previous.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('execution-row-paged-30')).toBeVisible();
+    await next.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('execution-row-paged-0')).toBeVisible();
+
+    const refresh = page.getByTestId('refresh-executions-btn');
+    const before = requests.length;
+    await refresh.focus();
+    await page.keyboard.press('Enter');
+    await expect.poll(() => requests.length).toBeGreaterThan(before);
+    await expect(page.getByTestId('execution-row-paged-0')).toBeVisible();
+    expect(requests.at(-1)).toEqual({ page: 1, size: 30, sort: 'startTime,desc' });
+
+    await page.getByRole('combobox', { name: 'Execution order' }).selectOption('asc');
+    await expect(page.getByTestId('execution-row-paged-0')).toBeVisible();
+    await expect(page.getByTestId('execution-row-paged-30')).toHaveCount(0);
+    await expect(page.getByTestId('execution-page-summary')).toContainText('Showing 1–30 of 31');
+    expect(requests.at(-1)).toEqual({ page: 0, size: 30, sort: 'startTime,asc' });
+});
+
+test('real organization switch discards old rows and late pinned metadata even for the same workflow/version', async ({ page }) => {
+    let activeOrganizationId = 'org-alpha';
+    let oldVersionReads = 0;
+    let releaseOldVersion!: () => void;
+    const oldVersion = new Promise<void>(resolve => { releaseOldVersion = resolve; });
+    const me = () => ({
+        userId: 'synthetic-operator', displayName: 'Synthetic operator', signInRequired: true,
+        platformAdmin: false, authMode: 'OAUTH', activeOrganizationId,
+        organizations: [
+            { id: 'org-alpha', name: 'Alpha workspace', role: 'MEMBER' },
+            { id: 'org-beta', name: 'Beta workspace', role: 'MEMBER' },
+        ],
+    });
+    await page.route('**/rest/auth/me', route => route.fulfill({ json: me() }));
+    await page.route('**/rest/auth/session/organization', async route => {
+        const request = route.request().postDataJSON() as { organizationId?: string };
+        if (route.request().method() !== 'POST' || request.organizationId !== 'org-beta') return route.abort('blockedbyclient');
+        activeOrganizationId = 'org-beta';
+        await route.fulfill({ json: me() });
+    });
+    await page.route(/\/rest\/executions\?/, route => route.fulfill({ json: {
+        content: [buildExecution({ id: activeOrganizationId === 'org-alpha' ? 'alpha-run' : 'beta-run' })],
+        totalElements: 1, totalPages: 1, number: 0, size: 30,
+    } }));
+    await page.route('**/rest/workflows/wf-1/versions/1', async route => {
+        const scopeAtRequest = activeOrganizationId;
+        if (scopeAtRequest === 'org-alpha') {
+            oldVersionReads++;
+            await oldVersion;
+        }
+        const name = scopeAtRequest === 'org-alpha' ? 'Private alpha snapshot' : 'Current beta snapshot';
+        // The real switch reloads the document, so the former request may have
+        // been canceled before the synthetic response is released.
+        if (scopeAtRequest === 'org-alpha') {
+            try { await route.fulfill({ json: buildVersionDetail('wf-1', 1, { name }) }); }
+            catch { /* old browser request canceled by scope change/reload */ }
+            return;
+        }
+        await route.fulfill({ json: buildVersionDetail('wf-1', 1, { name }) });
+    });
+
+    try {
+        await page.goto('/executions', { waitUntil: 'domcontentloaded' });
+        await expect(page.getByTestId('execution-row-alpha-run')).toBeVisible();
+        await expect.poll(() => oldVersionReads).toBeGreaterThanOrEqual(1);
+        await page.getByRole('button', { name: 'Switch organization' }).click();
+        await page.getByRole('menuitem', { name: 'Beta workspace' }).click();
+        await expect(page.getByTestId('execution-row-beta-run')).toBeVisible();
+        await expect(page.getByTestId('execution-workflow-name-beta-run')).toHaveText('Current beta snapshot');
+        await expect(page.getByTestId('execution-row-alpha-run')).toHaveCount(0);
+    } finally {
+        releaseOldVersion();
+    }
+    await expect(page.getByText('Private alpha snapshot', { exact: true })).toHaveCount(0);
+    await expect(page.getByTestId('execution-workflow-name-beta-run')).toHaveText('Current beta snapshot');
 });

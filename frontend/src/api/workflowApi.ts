@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { type AxiosRequestConfig } from 'axios';
 import type {
     PageResponse,
     GuardedUnpublishReceipt,
@@ -34,8 +34,14 @@ export const workflowApi = {
         return response.data ?? [];
     },
 
-    getById: async (id: string): Promise<WorkflowDefinition> => {
-        const response = await axios.get<WorkflowDefinition>(`${API_BASE_URL}/workflows/${id}`);
+    getById: async (
+        id: string,
+        readOptions?: Pick<AxiosRequestConfig, 'signal' | 'timeout'>,
+    ): Promise<WorkflowDefinition> => {
+        const url = `${API_BASE_URL}/workflows/${id}`;
+        const response = readOptions
+            ? await axios.get<WorkflowDefinition>(url, readOptions)
+            : await axios.get<WorkflowDefinition>(url);
         return response.data;
     },
 
@@ -115,10 +121,15 @@ export const workflowApi = {
         };
     },
 
-    getVersion: async (id: string, version: number): Promise<WorkflowVersionDetail> => {
-        const response = await axios.get<WorkflowVersionDetail>(
-            `${API_BASE_URL}/workflows/${id}/versions/${version}`,
-        );
+    getVersion: async (
+        id: string,
+        version: number,
+        readOptions?: Pick<AxiosRequestConfig, 'signal' | 'timeout'>,
+    ): Promise<WorkflowVersionDetail> => {
+        const url = `${API_BASE_URL}/workflows/${id}/versions/${version}`;
+        const response = readOptions
+            ? await axios.get<WorkflowVersionDetail>(url, readOptions)
+            : await axios.get<WorkflowVersionDetail>(url);
         return response.data;
     },
 

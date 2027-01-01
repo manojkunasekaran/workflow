@@ -1,5 +1,18 @@
 // Should read the rules before creating/updating the test files
 import { test, expect, type Page } from '@playwright/test';
+import { setupAuthenticatedSession } from '@/test-utils/e2e/setupAuthenticatedSession';
+import { isLiveBackendMode } from '../../../../tests/e2e-versioning-helpers';
+
+test.beforeEach(async ({ page, baseURL }) => {
+  if (isLiveBackendMode()) throw new Error('Execution detail fixtures are synthetic only');
+  const origin = new URL(baseURL!).origin;
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== origin || url.pathname === '/rest' || url.pathname.startsWith('/rest/')) return route.abort('blockedbyclient');
+    return route.continue();
+  });
+  await setupAuthenticatedSession(page);
+});
 
 /**
  * Tests for the Executions List (/executions) and Execution Detail (/executions/:id).
@@ -88,14 +101,15 @@ async function mockExecutionApis(page: Page) {
 }
 
 async function mockExecutionDetailApis(page: Page, executionId = 'exec-001') {
+  const execution = MOCK_EXECUTIONS_PAGE.content.find(item => item.id === executionId);
   await page.route(`**/rest/executions/${executionId}`, (route) =>
-    route.fulfill({ json: MOCK_EXECUTIONS_PAGE.content[0], headers }),
+    execution ? route.fulfill({ json: execution, headers }) : route.fulfill({ status: 404 }),
   );
   await page.route(`**/rest/workflows/wf-001`, (route) =>
     route.fulfill({ json: MOCK_DEFINITION, headers }),
   );
   await page.route(`**/rest/executions/${executionId}/tasks`, (route) =>
-    route.fulfill({ json: MOCK_TASK_EXECUTIONS, headers }),
+    route.fulfill({ json: MOCK_TASK_EXECUTIONS.map(task => ({ ...task, workflowExecutionId: executionId })), headers }),
   );
   await page.route(`**/rest/executions/${executionId}/stream`, (route) =>
     route.fulfill({ status: 200, contentType: 'text/event-stream', body: '', headers }),
@@ -146,11 +160,11 @@ test.describe('Executions List Page', () => {
       await expect(page.getByTestId('execution-status-cell-exec-002')).toBeVisible();
     });
 
-    test('[Happy] should display failed step ID in the Failed step column', async ({ page }) => {
+    test('[Happy] should display the recorded step ID for an unpinned draft run', async ({ page }) => {
       await mockExecutionApis(page);
       await page.goto('/executions');
       // exec-002 is FAILED and its taskExecutionSummary has task_http as FAILED
-      await expect(page.getByTestId('execution-failed-step-exec-002')).toContainText('HTTP');
+      await expect(page.getByTestId('execution-failed-step-exec-002')).toHaveText('Recorded ID: task_http');
     });
 
     test('[Happy] clicking a row should navigate to execution detail', async ({ page }) => {

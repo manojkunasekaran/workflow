@@ -186,7 +186,7 @@ jobs:
         run: yarn eslint src/api/organizationApi.ts src/features/admin/components/PlatformOrganizationsManagement.tsx --max-warnings 0
 
       - name: Strict lint (execution list presentation)
-        run: yarn eslint src/features/executions/ExecutionsList.tsx src/features/executions/__tests__/ExecutionsList.test.tsx --max-warnings 0
+        run: yarn eslint src/features/executions/ExecutionsList.tsx src/features/executions/__tests__/ExecutionsList.test.tsx src/features/executions/lib/executionHistoryModel.ts src/features/executions/lib/useExecutionHistory.ts src/features/executions/lib/executionScope.ts src/api/__tests__/executionHistoryReadOptions.test.ts --max-warnings 0
 
       - name: Strict lint (verified webhook policy scope)
         run: yarn eslint src/api/orgWebhookSettingsApi.ts src/features/settings/components/OrgWebhookSettings.tsx src/features/settings/__tests__/OrgWebhookSettings.test.tsx src/features/workflow-studio/task-config/__tests__/ReceiveWebhookTab.test.tsx --max-warnings 0

@@ -13,6 +13,7 @@ export default defineConfig({
         '**/src/features/audits/__tests__/audits-navigation.spec.ts',
         '**/src/features/workflow-studio/__tests__/studio-catalog-flow.spec.ts',
         '**/src/features/executions/__tests__/execution-monitoring-flow.spec.ts',
+        '**/src/features/executions/__tests__/execution-list-quality.spec.ts',
     ],
     retries: 0,
     reporter: [['line'], ['html', { open: 'never' }]],

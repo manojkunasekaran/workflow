@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { type AxiosRequestConfig } from 'axios';
 import type { ExecutionType, PageResponse, TriggerType } from '@/types/api';
 import { API_BASE_URL } from '@/api/config';
 
@@ -99,9 +99,13 @@ export const executionApi = {
     /**
      * Get all workflow executions (paginated API — returns content array)
      */
-    getPage: async (params: ExecutionPageParams = {}): Promise<PageResponse<ExecutionListSummary>> => {
+    getPage: async (
+        params: ExecutionPageParams = {},
+        readOptions?: Pick<AxiosRequestConfig, 'signal' | 'timeout'>,
+    ): Promise<PageResponse<ExecutionListSummary>> => {
         const response = await axios.get<PageResponse<ExecutionListSummary>>(`${API_BASE_URL}/executions`, {
             params,
+            ...readOptions,
         });
         return {
             content: response.data.content ?? [],
