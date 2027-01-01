@@ -37,7 +37,7 @@ import static com.mongodb.client.model.Projections.include;
 public final class CanonicalRequestAuditStore {
     private static final TransactionOptions TX = TransactionOptions.builder()
             .readPreference(ReadPreference.primary()).readConcern(ReadConcern.SNAPSHOT)
-            .writeConcern(WriteConcern.MAJORITY.withJournal(true)).maxCommitTime(5, TimeUnit.SECONDS).build();
+            .writeConcern(WriteConcern.MAJORITY.withJournal(true)).maxCommitTime(5L, TimeUnit.SECONDS).build();
     private final MongoDatabaseFactory factory;
     private final Clock clock;
     private final RequestAuditIndexReadiness readiness;
