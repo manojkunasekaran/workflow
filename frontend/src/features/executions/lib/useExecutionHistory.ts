@@ -66,7 +66,8 @@ export function useExecutionHistory(scope: string) {
         active.current = true;
         return () => {
             active.current = false;
-            generation.current++;
+            // Aborting the exact request invalidates its signal even if Strict Mode
+            // immediately remounts this scope; no old result can become current.
             activeRequest.current?.abort();
             activeRequest.current = null;
             pageBusy.current = false;
@@ -112,7 +113,13 @@ export function useExecutionHistory(scope: string) {
     }, [isCurrentScope]);
 
     useEffect(() => {
-        void fetchPage(0, 'desc');
+        let cancelled = false;
+        // Start the external read after the effect, including when an adapter
+        // can fail synchronously. Strict Mode cleanup cancels the first setup.
+        queueMicrotask(() => {
+            if (!cancelled) void fetchPage(0, 'desc');
+        });
+        return () => { cancelled = true; };
     }, [fetchPage]);
 
     const requestPage = useCallback((requestedPage: number, requestedSort: HistorySort, supersede = false) => {
