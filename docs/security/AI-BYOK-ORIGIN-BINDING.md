@@ -63,3 +63,50 @@ Chromium browser first). It runs a separate loopback-only Vite server, denies
 unmatched REST and external browser requests, and checks provider options,
 keyboard selection and directory navigation, and required/migration feedback.
 It does not contact the backend or any provider.
+
+## AI execution request limits
+
+The core service enforces AI-specific ceilings before any credential lookup or
+tool discovery. Deployment operators can configure them using Spring properties:
+
+| Property | Default | Meaning |
+|---|---:|---|
+| workflow.ai.max-loops | 20 | Maximum model requests in a ReAct invocation |
+| workflow.ai.max-output-tokens | 8192 | Maximum requested output tokens per model request |
+| workflow.ai.max-tools-per-call | 64 | Maximum offered tools and returned tool-call entries per model response |
+| workflow.ai.max-mcp-calls | 50 | Maximum outbound MCP calls configured for an agent run |
+| workflow.ai.max-mcp-timeout-seconds | 120 | Maximum configured outbound MCP call timeout |
+
+Existing defaults (10 ReAct loops, 20 MCP calls and 30-second MCP timeout)
+remain. SINGLE_CALL executes one provider request; an omitted maxTokens is now
+explicitly bounded to 1024 output tokens for every supported provider rather
+than allowing unbounded provider defaults. An explicit allowed maxTokens is
+passed unchanged. Invalid/over-limit parameters fail before credential and
+network work; zero MCP calls remains a valid way to disallow MCP invocation.
+
+Streaming tool indices are checked before list allocation, with invalid/oversized
+indices failing the invocation. Successful response streams are always closed;
+per-turn usage snapshots are consolidated once per provider turn, then summed
+with checked arithmetic across turns. Non-streamed usage receives the same
+overflow/non-negative checks. No new provider or platform-owned credentials
+are enabled. This is not a distributed token reservation ledger, and providers
+that do not report usage still cannot be reliably billed from these counters.
+Provider request timeout and MCP invocation timeout do not establish a strict
+whole-agent wall-clock deadline; further work is needed to enforce body-stream
+duration, total input budget, and provider-specific streaming usage semantics.
+
+## Provider response byte budgets
+
+The executor no longer uses unbounded JDK `ofLines` or `ofString` body handlers. It owns the streamed input body, closes it on success, parse failure, non-success status or budget exhaustion, caps bytes before accumulation/decoding (with bounded 8 KiB buffered read-ahead), and decodes only strict UTF-8. SSE uses byte-level line framing (LF, CR or CRLF) and a separate line ceiling, including an unterminated line. Raw response bytes include metadata/usage and line delimiters. Per-turn and cumulative run budgets apply even when a provider lies about token counts. Provider-generated text, tool IDs/types/names and arguments are charged by UTF-8 bytes across chunks and turns before appending or publishing; malformed text is denied. Streaming arguments use builders and are materialized once after a successful bounded stream, not repeatedly concatenated. No tool invocation follows an overflow in the current response. Earlier completed tool effects or previously streamed text cannot be undone; the executor fails generically, does not automatically repeat them, and preserves interrupt status. Tool failure diagnostics no longer forward raw exception or downstream task error messages.
+
+| Property | Default | Hard upper safety ceiling |
+|---|---:|---:|
+| workflow.ai.max-response-bytes-per-turn | 1048576 | 8388608 |
+| workflow.ai.max-response-bytes-per-run | 4194304 | 33554432 |
+| workflow.ai.max-sse-line-bytes | 65536 | 262144 |
+| workflow.ai.max-decoded-provider-bytes-per-turn | 262144 | 2097152 |
+| workflow.ai.max-decoded-provider-bytes-per-run | 1048576 | 8388608 |
+
+Invalid configured values fail closed before credential lookup. All ceilings are positive; a run ceiling may intentionally be tighter than a turn ceiling. Tests cover oversized unterminated line and nonstream body before parsing, multi-byte decoded text and fragmented arguments, cross-turn cumulative raw/decoded budgets with actual ReAct continuation, closure on rejection and existing valid responses. No real credentials or provider calls.
+
+The JDK request timeout is provider-adapter configured and does not reliably bound a body after headers when using an input-stream body handler. This change deliberately makes **no hard body idle/wall deadline claim**; a tested cancellable transport/subscriber that aborts a stalled body and prevents late callbacks remains a required release gate. Provider return-body retention is still bounded by raw-byte limit but must be classified/encrypted or disabled under the separate audit/privacy policy. Input/model prompts, tool discovery and tool-return payload sizes, overall agent deadline, distributed token admission and actual provider quotas remain separate gates.

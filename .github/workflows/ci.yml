@@ -181,6 +181,9 @@ jobs:
       - name: Strict lint (organization overview scope)
         run: yarn eslint src/features/landing/LandingPage.tsx src/features/landing/__tests__/LandingPageNavigation.test.tsx src/features/landing/__tests__/landing.test.tsx --max-warnings 0
 
+      - name: Strict lint (organization admin metadata scope)
+        run: yarn eslint src/api/organizationApi.ts src/features/admin/components/PlatformOrganizationsManagement.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

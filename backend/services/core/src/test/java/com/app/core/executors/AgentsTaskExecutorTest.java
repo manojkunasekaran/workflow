@@ -29,6 +29,10 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.lang.reflect.Method;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -176,6 +180,128 @@ class AgentsTaskExecutorTest {
                 List.of(adapter), mcpToolDiscoveryService, mcpToolInvoker, client);
     }
 
+
+    private static InputStream body(String text) {
+        return new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static InputStream trackedBody(String text, AtomicBoolean closed) {
+        return new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8)) {
+            @Override public void close() { closed.set(true); }
+        };
+    }
+
+    private static void setLimit(AgentsTaskExecutor target, String field, int value) throws Exception {
+        var property = AgentsTaskExecutor.class.getDeclaredField(field);
+        property.setAccessible(true);
+        property.setInt(target, value);
+    }
+
+    @Test
+    void oversizedSseLineNeverReachesProviderParserAndClosesBody() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        var closed = new AtomicBoolean();
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(trackedBody("x".repeat(65), closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "maxSseLineBytes", 64);
+        assertThat(bounded.execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(closed.get()).isTrue();
+        verify(adapter, never()).parseStreamChunk(any());
+        verifyNoInteractions(eventPublisher, mcpToolInvoker);
+    }
+
+    @Test
+    void oversizedNonStreamingBodyNeverReachesParserAndClosesBody() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        var closed = new AtomicBoolean();
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(trackedBody("private-synthetic".repeat(10), closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "maxResponseBytesPerTurn", 64);
+        var result = bounded.execute(aiTask(false), new WorkflowExecution(), ctx);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(result.getErrorMessage()).isEqualTo("AGENTS request failed");
+        assertThat(closed.get()).isTrue();
+        verify(adapter, never()).parseResponse(any());
+    }
+
+    @Test
+    void streamingDecodedByteLimitCountsUtf8AcrossChunksBeforePublishing() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        var closed = new AtomicBoolean();
+        String chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"éééé\"}}]}";
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(trackedBody(chunk + "\r\n" + chunk, closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "maxDecodedBytesPerTurn", 15);
+        var result = bounded.execute(aiTask(true), new WorkflowExecution(), ctx);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(closed.get()).isTrue();
+        verify(eventPublisher, org.mockito.Mockito.times(1)).publish(any());
+        verifyNoInteractions(mcpToolInvoker);
+    }
+
+    @Test
+    void fragmentedToolArgumentsCannotExceedCumulativeDecodedBudget() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        var closed = new AtomicBoolean();
+        String delta = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"" + "x".repeat(40) + "\"}}]}}]}";
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(trackedBody(delta + "\n" + delta, closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "maxDecodedBytesPerTurn", 79);
+        assertThat(bounded.execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(closed.get()).isTrue();
+        verifyNoInteractions(mcpToolInvoker);
+    }
+
+    @Test
+    void nonStreamingDecodedTextIsBoundedEvenWhenProviderIgnoresMaxTokens() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        var closed = new AtomicBoolean();
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(trackedBody("{\"choices\":[{\"message\":{\"content\":\"éééé\"}}]}", closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        var bounded = withTransport(client, adapter);
+        setLimit(bounded, "maxDecodedBytesPerTurn", 7);
+        var result = bounded.execute(aiTask(false), new WorkflowExecution(), ctx);
+        assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(closed.get()).isTrue();
+        verifyNoInteractions(mcpToolInvoker, eventPublisher);
+    }
+
     @Test
     void invalidContextFailsBeforeCredentialResolution() {
         assertThat(executor.execute(aiTask(false), new WorkflowExecution(), null).getStatus())
@@ -218,14 +344,14 @@ class AgentsTaskExecutorTest {
         var client = mock(java.net.http.HttpClient.class);
         var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
         @SuppressWarnings("unchecked")
-        java.net.http.HttpResponse<String> response = mock(java.net.http.HttpResponse.class);
-        when(client.<String>send(any(), any())).thenReturn(response);
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
         when(response.statusCode()).thenReturn(200);
-        when(response.body()).thenReturn("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}");
+        when(response.body()).thenAnswer(ignored -> body("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"));
         assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
                 .isEqualTo(TaskExecutionResult.Status.COMPLETED);
         ArgumentCaptor<java.net.http.HttpRequest> request = ArgumentCaptor.forClass(java.net.http.HttpRequest.class);
-        verify(client).<String>send(request.capture(), any());
+        verify(client).<InputStream>send(request.capture(), any());
         assertThat(request.getValue().uri().toString()).isEqualTo("https://api.openai.com/v1/chat/completions");
         assertThat(request.getValue().headers().firstValue("Authorization")).contains("Bearer synthetic-token");
         verify(adapter).parseResponse(any());
@@ -239,14 +365,17 @@ class AgentsTaskExecutorTest {
         var client = mock(java.net.http.HttpClient.class);
         var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
         @SuppressWarnings("unchecked")
-        java.net.http.HttpResponse<String> response = mock(java.net.http.HttpResponse.class);
-        when(client.<String>send(any(), any())).thenReturn(response);
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
         when(response.statusCode()).thenReturn(status);
+        var closed = new AtomicBoolean();
+        when(response.body()).thenReturn(trackedBody("ignored", closed));
         assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
                 .isEqualTo(TaskExecutionResult.Status.FAILED);
-        verify(response, never()).body();
+        verify(response).body();
+        assertThat(closed.get()).isTrue();
         verify(adapter, never()).parseResponse(any());
-        verify(client).<String>send(any(), any());
+        verify(client).<InputStream>send(any(), any());
     }
 
     @Test
@@ -256,16 +385,147 @@ class AgentsTaskExecutorTest {
         var client = mock(java.net.http.HttpClient.class);
         var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
         @SuppressWarnings("unchecked")
-        java.net.http.HttpResponse<java.util.stream.Stream<String>> response = mock(java.net.http.HttpResponse.class);
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
         var closed = new java.util.concurrent.atomic.AtomicBoolean();
         when(response.statusCode()).thenReturn(307);
-        when(response.body()).thenReturn(java.util.stream.Stream.of("data: synthetic").onClose(() -> closed.set(true)));
-        when(client.<java.util.stream.Stream<String>>send(any(), any())).thenReturn(response);
+        when(response.body()).thenReturn(trackedBody("data: synthetic", closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
         assertThat(withTransport(client, adapter).execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
                 .isEqualTo(TaskExecutionResult.Status.FAILED);
         assertThat(closed.get()).isTrue();
         verify(adapter, never()).parseStreamChunk(any());
-        verify(client).<java.util.stream.Stream<String>>send(any(), any());
+        verify(client).<InputStream>send(any(), any());
+    }
+
+
+    @Test
+    void overLimitParametersFailBeforeCredentialsToolsOrProvider() {
+        var ctx = authorizedContext();
+        for (var field : List.<java.util.function.Consumer<AgentsTaskParameters>>of(
+                p -> p.setMaxLoops(21), p -> p.setMaxLoops(0),
+                p -> p.setMaxTokens(8193), p -> p.setMaxTokens(0),
+                p -> p.setMaxMcpToolCallsPerRun(51),
+                p -> p.setMcpToolCallTimeoutSeconds(121))) {
+            var task = aiTask(false);
+            field.accept((AgentsTaskParameters) task.getParameters());
+            var result = executor.execute(task, new WorkflowExecution(), ctx);
+            assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+            assertThat(result.getErrorMessage()).contains("execution limits");
+        }
+        verifyNoInteractions(credentialProvider, variableResolver, adapters, mcpToolDiscoveryService);
+    }
+
+    @Test
+    void configuredBoundaryPassesAndDefaultOutputTokensAreBounded() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenAnswer(ignored -> body("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}"));
+        var task = aiTask(false);
+        var params = (AgentsTaskParameters) task.getParameters();
+        params.setMaxLoops(20);
+        params.setMaxTokens(8192);
+        assertThat(withTransport(client, adapter).execute(task, new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.COMPLETED);
+        params.setMaxTokens(null);
+        assertThat(withTransport(client, adapter).execute(task, new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.COMPLETED);
+        var captured = ArgumentCaptor.forClass(com.app.core.model.llm.LlmRequestContext.class);
+        verify(adapter, org.mockito.Mockito.times(2)).buildRequest(captured.capture());
+        assertThat(captured.getAllValues()).extracting(com.app.core.model.llm.LlmRequestContext::getMaxTokens)
+                .containsExactly(8192, 1024);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {-1, 64, Integer.MAX_VALUE})
+    void invalidStreamingToolIndexFailsAndClosesBody(int index) throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = spy(new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper));
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenReturn(trackedBody("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":" + index + "}]}}]}", closed));
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        assertThat(withTransport(client, adapter).execute(aiTask(true), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
+        assertThat(closed.get()).isTrue();
+        verifyNoInteractions(mcpToolInvoker);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"success", "decoded-limit", "raw-limit"})
+    void streamingUsageAndCumulativeBudgetsAcrossToolTurns(String scenario) throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var toolCredential = new IntegrationCredential();
+        toolCredential.setName("Server");
+        toolCredential.setCredentials(Map.of("token", "synthetic"));
+        when(variableResolver.resolveString("tool-cred", ctx)).thenReturn("tool-cred");
+        when(credentialProvider.resolveCredential("tool-cred", null, ctx)).thenReturn(Optional.of(toolCredential));
+        when(mcpToolDiscoveryService.listTools(eq(toolCredential), anyMap())).thenReturn(List.of(
+                new McpToolDescriptor("search", "Search docs", Map.of("type", "object"))));
+        when(mcpToolInvoker.callTool(eq(toolCredential), anyMap(), eq("search"), anyMap(), eq(30)))
+                .thenReturn(McpSchema.CallToolResult.builder().content(List.of(
+                        McpSchema.TextContent.builder("found").build())).isError(false).build());
+        var task = aiTask(true);
+        ((AgentsTaskParameters) task.getParameters()).setTools(List.of(mcpTool("tool-cred", "search")));
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper);
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> first = mock(java.net.http.HttpResponse.class);
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> second = mock(java.net.http.HttpResponse.class);
+        when(first.statusCode()).thenReturn(200);
+        when(second.statusCode()).thenReturn(200);
+        String firstPayload = String.join("\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"server__search\",\"arguments\":\"{}\"}}]}}]}",
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}",
+                "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}");
+        var firstClosed = new AtomicBoolean();
+        var secondClosed = new AtomicBoolean();
+        when(first.body()).thenReturn(trackedBody(firstPayload, firstClosed));
+        when(second.body()).thenReturn(trackedBody(String.join("\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}",
+                "data: {\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":4}}"), secondClosed));
+        when(client.<InputStream>send(any(), any())).thenReturn(first, second);
+        var bounded = withTransport(client, adapter);
+        if (scenario.equals("decoded-limit")) setLimit(bounded, "maxDecodedBytesPerRun", 24);
+        if (scenario.equals("raw-limit")) setLimit(bounded, "maxResponseBytesPerRun", firstPayload.getBytes(StandardCharsets.UTF_8).length + 10);
+        var result = bounded.execute(task, new WorkflowExecution(), ctx);
+        assertThat(firstClosed.get()).isTrue();
+        assertThat(secondClosed.get()).isTrue();
+        verify(mcpToolInvoker, org.mockito.Mockito.times(1)).callTool(eq(toolCredential), anyMap(), eq("search"), anyMap(), eq(30));
+        if (scenario.equals("success")) {
+            assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.COMPLETED);
+            assertThat(result.getOutput()).containsEntry("promptTokens", 25).containsEntry("completionTokens", 7)
+                    .containsEntry("totalTokens", 32);
+        } else {
+            assertThat(result.getStatus()).isEqualTo(TaskExecutionResult.Status.FAILED);
+            verifyNoInteractions(eventPublisher);
+        }
+    }
+
+    @Test
+    void providerUsageOverflowFailsRatherThanPublishingWrappedTotals() throws Exception {
+        var ctx = authorizedContext();
+        stubOwnedCredential(ctx);
+        var client = mock(java.net.http.HttpClient.class);
+        var adapter = new com.app.core.executors.llm.OpenAiProviderAdapter(objectMapper);
+        @SuppressWarnings("unchecked")
+        java.net.http.HttpResponse<InputStream> response = mock(java.net.http.HttpResponse.class);
+        when(client.<InputStream>send(any(), any())).thenReturn(response);
+        when(response.statusCode()).thenReturn(200);
+        when(response.body()).thenAnswer(ignored -> body("{\"usage\":{\"prompt_tokens\":2147483647,\"completion_tokens\":1}}"));
+        assertThat(withTransport(client, adapter).execute(aiTask(false), new WorkflowExecution(), ctx).getStatus())
+                .isEqualTo(TaskExecutionResult.Status.FAILED);
     }
 
     @Test
