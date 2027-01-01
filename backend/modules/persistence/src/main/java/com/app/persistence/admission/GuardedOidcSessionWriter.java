@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 import static com.mongodb.client.model.Filters.and;
 import static com.mongodb.client.model.Filters.eq;
@@ -59,12 +60,17 @@ public final class GuardedOidcSessionWriter {
     }
 
     GuardedOidcSessionWriter(MongoClient client, String database, Clock clock, AdmissionTransactionRunner.Limits limits) {
+        this(client, database, clock, limits, System::nanoTime);
+    }
+
+    GuardedOidcSessionWriter(MongoClient client, String database, Clock clock, AdmissionTransactionRunner.Limits limits,
+                             LongSupplier indexMonotonicNanos) {
         if (database == null || database.isBlank()) throw new IllegalArgumentException("OIDC restriction unavailable");
         db = Objects.requireNonNull(client).getDatabase(database).withReadPreference(ReadPreference.primary())
                 .withReadConcern(ReadConcern.MAJORITY).withWriteConcern(WriteConcern.MAJORITY.withJournal(true));
         runner = new AdmissionTransactionRunner(client, Objects.requireNonNull(clock), Objects.requireNonNull(limits));
         fence = new ScopedSourceWriteFence(client, database);
-        indexes = new RequestAuditIndexReadiness(System::nanoTime);
+        indexes = new RequestAuditIndexReadiness(indexMonotonicNanos);
     }
 
     public enum Status { REVOKED, ALREADY_INACTIVE, UNAVAILABLE, RECONCILIATION_REQUIRED }

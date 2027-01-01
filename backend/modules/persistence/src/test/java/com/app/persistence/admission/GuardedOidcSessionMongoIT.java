@@ -20,6 +20,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.app.persistence.admission.GuardedOidcSessionWriter.Status.*;
 import static com.mongodb.client.model.Filters.eq;
@@ -51,7 +52,10 @@ class GuardedOidcSessionMongoIT {
             var db = client.getDatabase("wap_qa_oidc_restriction_" + UUID.randomUUID().toString().replace("-", ""));
             var clock = Clock.fixed(NOW, ZoneOffset.UTC);
             var limits = new AdmissionTransactionRunner.Limits(2, 2, Duration.ofSeconds(15));
-            var writer = new GuardedOidcSessionWriter(client, db.getName(), clock, limits);
+            // Only the readiness lease uses a synthetic monotonic ticker. The real
+            // transaction runner, database calls and retry budget are unchanged.
+            var readinessNanos = new AtomicLong();
+            var writer = new GuardedOidcSessionWriter(client, db.getName(), clock, limits, readinessNanos::get);
             String org = "retired-organization";
             ObjectId actor = new ObjectId();
             String actorGuard = "actor:" + actor.toHexString();
@@ -74,6 +78,11 @@ class GuardedOidcSessionMongoIT {
                 assertEquals(UNAVAILABLE, writer.revokeCookieSession(first));
                 assertNotNull(sessions.find(eq("_id", first)).first());
                 db.getCollection(AcceptedRootPublication.SCHEMA).insertOne(GuardedOidcSessionWriter.schemaMarker());
+                // Missing-schema failure invalidates the index lease and results in a
+                // real five-second fail-closed cooldown; do not accidentally skip the
+                // deterministic late-write test by calling inside that cooldown.
+                assertEquals(UNAVAILABLE, writer.revokeCookieSession(first));
+                readinessNanos.addAndGet(RequestAuditIndexReadiness.FAILURE_COOLDOWN_NANOS);
 
                 // A duplicate delivery write injects a deterministic late failure after
                 // the guard CAS, session delete and journal insert all ran.
@@ -85,6 +94,8 @@ class GuardedOidcSessionMongoIT {
                 assertEquals(0L, journal.countDocuments());
                 delivery.dropIndex("status_1");
                 delivery.deleteOne(eq("_id", "qa-conflict"));
+                assertEquals(UNAVAILABLE, writer.revokeCookieSession(first));
+                readinessNanos.addAndGet(RequestAuditIndexReadiness.FAILURE_COOLDOWN_NANOS);
 
                 assertEquals(REVOKED, writer.revokeCookieSession(first));
                 assertEquals(ALREADY_INACTIVE, writer.revokeCookieSession(first));
