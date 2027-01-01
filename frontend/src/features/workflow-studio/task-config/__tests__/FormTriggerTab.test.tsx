@@ -36,6 +36,7 @@ describe('Form link audiences', () => {
         expect(await screen.findByText('Organization test URL copied.')).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Copy public URL' }));
         expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/f/contact`);
+        expect(await screen.findByText('Public URL copied.')).toBeInTheDocument();
     });
 
     it('does not surface clipboard exceptions', async () => {

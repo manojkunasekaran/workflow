@@ -457,9 +457,14 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
                 Map.of("answers", Map.of("customerName", "Alice")), Map.of(), Map.of(), false);
         assertEquals(200, prodSubmit.status(), prodSubmit.body());
 
-        // 2. TEST form submission runs Draft
-        E2eResponse testSubmit = client.raw("POST", "/rest/forms/public/test/" + slug + "/submit",
-                Map.of("answers", Map.of("customerName", "Bob")), Map.of(), Map.of(), false);
+        // 2. TEST form submission requires an authenticated current organization member.
+        // An anonymous attempt must not create a run; the signed-in client sends its
+        // normal session cookie and trusted Origin on the actual TEST route.
+        E2eResponse deniedTest = client.raw("POST", "/rest/forms/public/test/" + slug + "/submit",
+                Map.of("answers", Map.of("customerName", "Anonymous")), Map.of(), Map.of(), false);
+        assertEquals(401, deniedTest.status(), deniedTest.body());
+        E2eResponse testSubmit = client.post("/rest/forms/public/test/" + slug + "/submit",
+                Map.of("answers", Map.of("customerName", "Bob")));
         assertEquals(200, testSubmit.status(), testSubmit.body());
 
         // 3. Studio test-node runs Draft
