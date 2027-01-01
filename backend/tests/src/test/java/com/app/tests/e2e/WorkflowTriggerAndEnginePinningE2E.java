@@ -231,10 +231,22 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
         assertEquals(200, taskList.status());
         String humanTaskExecId = taskList.str("[0].id");
 
-        E2eResponse respond = client.post(
-                "/rest/executions/" + exec.getId() + "/tasks/" + humanTaskExecId + "/respond",
-                Map.of("actionId", "approve", "respondedBy", "orgadmin@workflow.local"));
+        String realActor = client.get("/rest/auth/me").str("userId");
+        String responsePath = "/rest/executions/" + exec.getId() + "/tasks/" + humanTaskExecId + "/respond";
+        E2eResponse unsupported = client.post(responsePath,
+                Map.of("actionId", "approve", "formData", Map.of("secret", "do-not-persist")));
+        assertEquals(400, unsupported.status(), unsupported.body());
+        assertEquals("PAUSED", client.get("/rest/executions/" + exec.getId()).str("status"));
+        E2eResponse oversized = client.post(responsePath, Map.of("actionId", "a".repeat(5000)));
+        assertEquals(413, oversized.status(), oversized.body());
+        assertEquals("PAUSED", client.get("/rest/executions/" + exec.getId()).str("status"));
+        E2eResponse respond = client.post(responsePath,
+                Map.of("actionId", "approve", "respondedBy", "forged@example.com"));
         assertEquals(200, respond.status(), respond.body());
+        assertEquals(realActor, respond.str("respondedBy"));
+        assertTrue(respond.isNullOrMissing("executionData"));
+        assertTrue(respond.isNullOrMissing("errorMessage"));
+        assertTrue(respond.isNullOrMissing("formData"));
 
         E2eResponse completed = awaitExecutionTerminalOrPaused(client, exec.getId(), Duration.ofSeconds(5));
         assertEquals("COMPLETED", completed.str("status"));

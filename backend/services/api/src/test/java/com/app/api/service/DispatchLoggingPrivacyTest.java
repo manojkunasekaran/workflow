@@ -31,7 +31,6 @@ import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
-import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
@@ -100,26 +99,33 @@ class DispatchLoggingPrivacyTest {
         var root = new WorkflowExecution();
         root.setId(EXECUTION);
         root.setOrganizationId("org");
+        root.setWorkflowDefinitionId(DEFINITION);
         root.setStatus(WorkflowExecutionStatus.PAUSED);
         root.setExecutionType(ExecutionType.ASYNC);
         root.setCurrentTaskId("current");
         var task = new WorkflowTaskExecution();
         task.setId(TASK);
         task.setWorkflowExecutionId(EXECUTION);
+        task.setWorkflowDefinitionId(DEFINITION);
         task.setTaskDefinitionId("current");
         var response = new HumanTaskResponse();
         response.setActionId("approve");
-        response.setRespondedBy("actor");
-        response.setFormData(Map.of("answer", "value"));
-        when(executions.findById(EXECUTION)).thenReturn(Optional.of(root));
-        when(tasks.findById(TASK)).thenReturn(Optional.of(task));
-        when(responseService.recordResponse(EXECUTION, TASK, response.getActionId(),
-                response.getRespondedBy(), response.getFormData())).thenReturn(task);
+        // This test isolates dispatch logging after the verified response-service boundary.
+        // Preserve the original forged identifiers in the synthetic accepted response; the
+        // real response service rejects malformed IDs in its separate security regressions.
+        var verifiedActor = mock(HumanTaskResponseService.VerifiedActor.class);
+        when(access.requireOrganizationId()).thenReturn("org");
+        when(executions.findByIdAndOrganizationId(EXECUTION, "org")).thenReturn(Optional.of(root));
+        when(responseService.requireActor("org")).thenReturn(verifiedActor);
+        when(responseService.recordResponse(verifiedActor, root, TASK, response)).thenReturn(task);
         when(responseService.isTerminalOutcome(task)).thenReturn(true);
 
         assertFixedLog(WorkflowExecutionService.class, "Human task response dispatched",
                 () -> assertThat(service.respondToHumanTask(EXECUTION, TASK, response)).isSameAs(task));
-        verify(access).assertSameOrganization("org");
+        verify(access).requireOrganizationId();
+        verify(responseService).requireActor("org");
+        verify(responseService).recordResponse(verifiedActor, root, TASK, response);
+        verify(executions).findByIdAndOrganizationId(EXECUTION, "org");
         verify(executions).save(root);
         verify(registry).dispatch(ExecutionType.ASYNC, EXECUTION);
         assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.QUEUED);

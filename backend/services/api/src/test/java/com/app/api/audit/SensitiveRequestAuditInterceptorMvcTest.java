@@ -156,6 +156,16 @@ class SensitiveRequestAuditInterceptorMvcTest {
     }
 
     @Test
+    void humanResponseDoesNotInvokeHandlerWithoutCommittedAudit() throws Exception {
+        when(writer.record(Route.HUMAN_TASK_RESPONSE, ACTOR, ORG, DIGEST)).thenReturn(Result.UNAVAILABLE);
+        mvc.perform(post("/executions/id/tasks/task/respond").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"actionId\":\"approve\"}"))
+                .andExpect(status().isServiceUnavailable()).andExpect(header().string("Cache-Control", "no-store"));
+        verify(writer).record(Route.HUMAN_TASK_RESPONSE, ACTOR, ORG, DIGEST);
+        verifyNoInteractions(executions, streams);
+    }
+
+    @Test
     void missingSessionCannotReachAuditOrHandler() throws Exception {
         when(sessions.readSessionTokenFromCookie(any())).thenReturn(Optional.empty());
         mvc.perform(get("/executions/id")).andExpect(status().isUnauthorized());

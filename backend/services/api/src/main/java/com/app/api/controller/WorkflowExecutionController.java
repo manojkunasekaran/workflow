@@ -4,6 +4,7 @@ import com.app.api.audit.AuditedRequestHandoff;
 import com.app.persistence.admission.CanonicalRequestAuditStore.Route;
 
 import com.app.api.dto.HumanTaskResponse;
+import com.app.api.dto.HumanTaskResponseReceipt;
 import com.app.api.service.ExecutionStreamService;
 import com.app.api.service.WorkflowExecutionService;
 import com.app.common.constant.ExecutionType;
@@ -135,13 +136,14 @@ public class WorkflowExecutionController {
     /**
      * Respond to a pending human task.
      */
-    @PostMapping("/{executionId}/tasks/{taskExecutionId}/respond")
-    public ResponseEntity<WorkflowTaskExecution> respondToHumanTask(
+    @PostMapping(value = "/{executionId}/tasks/{taskExecutionId}/respond", consumes = MediaType.APPLICATION_JSON_VALUE)
+    @AuditedRequestHandoff(Route.HUMAN_TASK_RESPONSE)
+    public ResponseEntity<HumanTaskResponseReceipt> respondToHumanTask(
             @PathVariable String executionId,
             @PathVariable String taskExecutionId,
             @RequestBody HumanTaskResponse response) {
         WorkflowTaskExecution updated = executionService.respondToHumanTask(
                 executionId, taskExecutionId, response);
-        return ResponseEntity.ok(updated);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(HumanTaskResponseReceipt.from(updated));
     }
 }

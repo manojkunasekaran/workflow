@@ -1,5 +1,6 @@
 package com.app.api.dto;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import lombok.Data;
 
 import java.util.Map;
@@ -8,6 +9,7 @@ import java.util.Map;
  * Request body for responding to a human task.
  */
 @Data
+@JsonIgnoreProperties({"respondedBy"}) // legacy client claim is ignored, never trusted or persisted
 public class HumanTaskResponse {
     /**
      * Which action was selected (must match an action ID from the task's configured
@@ -15,9 +17,6 @@ public class HumanTaskResponse {
      */
     private String actionId;
 
-    /** Who is responding to this task */
-    private String respondedBy;
-
-    /** Optional: form data submitted with the response (future use) */
+    /** Compatibility detection only: nonempty unclassified payload is rejected. */
     private Map<String, Object> formData;
 }

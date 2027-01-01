@@ -317,21 +317,15 @@ public class WorkflowExecutionService {
 
     public WorkflowTaskExecution respondToHumanTask(String executionId, String taskExecutionId,
                                                     HumanTaskResponse response) {
-        WorkflowExecution execution = executionRepository.findById(executionId)
+        String organization = organizationAccess.requireOrganizationId();
+        var actor = humanTaskResponseService.requireActor(organization);
+        WorkflowExecution execution = executionRepository.findByIdAndOrganizationId(executionId, organization)
                 .orElseThrow(() -> new ResourceNotFoundException("WorkflowExecution", executionId));
-        organizationAccess.assertSameOrganization(execution.getOrganizationId());
-
-        // Validate the root and current task before recording even a non-terminal
-        // response. The response service independently checks ownership/type/status.
+        if (!executionId.equals(execution.getId()) || !organization.equals(execution.getOrganizationId())) {
+            throw new ResourceNotFoundException("WorkflowExecution", executionId);
+        }
         assertPaused(execution);
-        requireCurrentTask(execution, executionId, taskExecutionId);
-
-        WorkflowTaskExecution taskExecution = humanTaskResponseService.recordResponse(
-                executionId,
-                taskExecutionId,
-                response.getActionId(),
-                response.getRespondedBy(),
-                response.getFormData());
+        WorkflowTaskExecution taskExecution = humanTaskResponseService.recordResponse(actor, execution, taskExecutionId, response);
 
         if (!humanTaskResponseService.isTerminalOutcome(taskExecution)) {
             return taskExecution;
@@ -349,9 +343,7 @@ public class WorkflowExecutionService {
 
         log.info("Human task response dispatched");
 
-        return taskExecutionRepository.findById(taskExecutionId)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "WorkflowTaskExecution", taskExecutionId));
+        return taskExecution; // recorded response, not a post-dispatch mutable task reload
     }
 
     private static void assertPaused(WorkflowExecution execution) {

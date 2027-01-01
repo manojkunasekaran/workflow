@@ -21,6 +21,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 
@@ -82,14 +83,26 @@ public class HumanTaskExecutor implements TaskExecutor {
                     .build();
         }
 
-        log.info("Human task '{}' requires input. Assignee: {}, Actions: {}",
-                params.getTitle(),
-                params.getAssignee(),
-                params.getActions().stream().map(HumanTaskAction::getId).toList());
+        if (params.getFormSchema() != null && !params.getFormSchema().isEmpty()) {
+            return rejectedPolicy("Human approval extra fields require a governed form task");
+        }
+        String assignee = params.getAssignee();
+        if (assignee != null && assignee.isBlank()) assignee = null;
+        if (assignee != null && !assignee.matches("[0-9a-f]{24}")) {
+            return rejectedPolicy("Human approval assignee must be an internal account ID");
+        }
+        var ids = new HashSet<String>();
+        if (params.getActions().size() > 50 || params.getActions().stream().anyMatch(action -> action == null
+                || action.getId() == null || !action.getId().matches("[A-Za-z0-9_-]{1,128}")
+                || action.getOutcome() == null || !ids.add(action.getId()))) {
+            return rejectedPolicy("Human approval action configuration is invalid");
+        }
+        log.info("Human approval waiting for response");
 
         HumanTaskExecutionData executionData = HumanTaskExecutionData.builder()
                 .title(params.getTitle())
-                .assignee(params.getAssignee())
+                .assignee(assignee)
+                .responsePolicyVersion(1)
                 .availableActions(params.getActions())
                 .currentOutcome(null)
                 .build();
@@ -99,6 +112,10 @@ public class HumanTaskExecutor implements TaskExecutor {
                 .executionData(executionData)
                 .output(buildOutput(executionData))
                 .build();
+    }
+
+    private static TaskExecutionResult rejectedPolicy(String fixedMessage) {
+        return TaskExecutionResult.builder().status(TaskExecutionResult.Status.FAILED).errorMessage(fixedMessage).build();
     }
 
     /**
@@ -129,8 +146,7 @@ public class HumanTaskExecutor implements TaskExecutor {
 
         String resolvedNextTaskId = resolveNextTaskId(action, definition, task.getTaskId());
 
-        log.info("Human task '{}' re-entry: outcome={}, nextTask={}",
-                task.getTaskId(), outcome, resolvedNextTaskId);
+        log.info("Human approval response routing evaluated");
 
         if (outcome == HumanTaskOutcome.REJECTED && resolvedNextTaskId == null) {
             return TaskExecutionResult.builder()

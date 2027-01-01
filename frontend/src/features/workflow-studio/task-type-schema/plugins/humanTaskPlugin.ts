@@ -36,7 +36,8 @@ export const humanTaskPlugin = defineTaskPlugin({
             key: 'assignee',
             label: 'Assignee',
             type: 'text',
-            placeholder: 'user@example.com',
+            placeholder: 'Internal member account ID',
+            description: 'Optional 24-character member ID. Leave empty for any explicit organization member.',
             defaultValue: '',
         },
         {
@@ -49,10 +50,11 @@ export const humanTaskPlugin = defineTaskPlugin({
         },
         {
             key: 'formSchema',
-            label: 'Extra fields for reviewer (optional)',
+            label: 'Legacy extra fields (remove before use)',
             type: 'formSchema',
             defaultValue: null,
-            description: 'Collect structured input when the reviewer responds (comments, dropdowns, etc.).',
+            description: 'Human approval accepts only a decision. Remove legacy fields and use a separate governed FORM step.',
+            hideIf: (parameters) => parameters.formSchema == null || (typeof parameters.formSchema === 'object' && Object.keys(parameters.formSchema).length === 0),
         },
     ],
     validate(parameters, context, errors) {

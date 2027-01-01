@@ -203,6 +203,9 @@ jobs:
       - name: Strict lint for root admission error UX
         run: yarn eslint src/api/apiErrors.ts src/api/__tests__/apiErrors.test.ts --max-warnings 0
 
+      - name: Strict lint for human action approval boundary
+        run: yarn eslint src/features/executions/HumanTaskRespondForm.tsx src/features/executions/__tests__/HumanTaskRespondForm.test.tsx src/features/workflow-studio/task-type-schema/humanTask.ts src/features/workflow-studio/task-type-schema/plugins/humanTaskPlugin.ts --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

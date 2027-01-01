@@ -314,7 +314,7 @@ public abstract class E2eTestBase {
         Map<String, Object> params = new LinkedHashMap<>();
         params.put("type", "HUMAN_TASK");
         params.put("title", title);
-        params.put("assignee", "reviewer@workflow.local");
+        params.put("assignee", ""); // explicit unassigned approval; actor must still be an organization member
         params.put("actions", List.of(approve, reject));
 
         Map<String, Object> task = new LinkedHashMap<>();

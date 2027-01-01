@@ -90,15 +90,13 @@ describe('API Client Layer', () => {
     });
 
     it('C-013: executionApi.respondToHumanTask() sends POST to respond path', async () => {
-      mockedAxios.post.mockResolvedValueOnce({ data: { id: 'task-1', status: 'COMPLETED' } });
-      const res = await executionApi.respondToHumanTask('exec-1', 'task-1', {
-        actionId: 'approve',
-        respondedBy: 'test@example.com',
-      });
-      expect(res.status).toBe('COMPLETED');
+      const receipt = { id: 'task-1', status: 'COMPLETED', outcome: 'APPROVED',
+        actionId: 'approve', respondedBy: '0123456789abcdef01234567', respondedAt: '2027-01-01T00:00:00Z' };
+      mockedAxios.post.mockResolvedValueOnce({ data: receipt });
+      const res = await executionApi.respondToHumanTask('exec-1', 'task-1', { actionId: 'approve' });
+      expect(res).toEqual(receipt);
       expect(mockedAxios.post).toHaveBeenCalledWith(expect.stringContaining('/rest/executions/exec-1/tasks/task-1/respond'), {
         actionId: 'approve',
-        respondedBy: 'test@example.com',
       });
     });
   });

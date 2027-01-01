@@ -69,7 +69,7 @@ class HumanTaskExecutorTest {
 
         params = new HumanTaskParameters();
         params.setTitle("Review request");
-        params.setAssignee("reviewer@example.com");
+        params.setAssignee("0123456789abcdef01234567");
         params.setActions(List.of(approve));
 
         task = new WorkflowTask();
@@ -93,6 +93,18 @@ class HumanTaskExecutorTest {
         HumanTaskExecutionData data = (HumanTaskExecutionData) result.getExecutionData();
         assertEquals("Review request", data.getTitle());
         assertEquals(1, data.getAvailableActions().size());
+        assertEquals(1, data.getResponsePolicyVersion());
+        assertEquals("0123456789abcdef01234567", data.getAssignee());
+    }
+
+    @Test
+    void execute_rejectsUnclassifiedExtraFieldsAndUnsupportedAssigneeWithoutPausing() {
+        when(taskExecutionRepository.findAllByWorkflowExecutionId("exec-1")).thenReturn(List.of());
+        params.setFormSchema(java.util.Map.of("comment", "unclassified"));
+        assertEquals(TaskExecutionResult.Status.FAILED, executor.execute(task, execution, context).getStatus());
+        params.setFormSchema(null);
+        params.setAssignee("reviewer@example.com");
+        assertEquals(TaskExecutionResult.Status.FAILED, executor.execute(task, execution, context).getStatus());
     }
 
     @Test
@@ -152,7 +164,7 @@ class HumanTaskExecutorTest {
 
         HumanTaskParameters pinnedParams = new HumanTaskParameters();
         pinnedParams.setTitle("Review request");
-        pinnedParams.setAssignee("reviewer@example.com");
+        pinnedParams.setAssignee("0123456789abcdef01234567");
         pinnedParams.setActions(List.of(actionWithoutNext));
         pinnedParams.setApprovedNextTaskId("pinned_next");
 
@@ -206,7 +218,7 @@ class HumanTaskExecutorTest {
 
         HumanTaskParameters pinnedParams = new HumanTaskParameters();
         pinnedParams.setTitle("Review request");
-        pinnedParams.setAssignee("reviewer@example.com");
+        pinnedParams.setAssignee("0123456789abcdef01234567");
         pinnedParams.setActions(List.of(actionWithoutNext));
         pinnedParams.setApprovedNextTaskId("v2_approved_next");
 

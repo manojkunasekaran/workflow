@@ -64,8 +64,15 @@ export interface ExecutionPageParams {
 
 export interface HumanTaskRespondRequest {
     actionId: string;
+}
+
+export interface HumanTaskResponseReceipt extends Pick<WorkflowTaskExecution,
+    'id' | 'workflowExecutionId' | 'workflowDefinitionId' | 'taskDefinitionId' | 'taskType' | 'status' | 'startTime' | 'endTime'
+> {
+    actionId: string;
+    outcome: 'APPROVED' | 'REJECTED' | 'PENDING';
     respondedBy: string;
-    formData?: Record<string, unknown>;
+    respondedAt: string;
 }
 
 export const executionApi = {
@@ -130,8 +137,8 @@ export const executionApi = {
         executionId: string,
         taskExecutionId: string,
         body: HumanTaskRespondRequest,
-    ): Promise<WorkflowTaskExecution> => {
-        const response = await axios.post<WorkflowTaskExecution>(
+    ): Promise<HumanTaskResponseReceipt> => {
+        const response = await axios.post<HumanTaskResponseReceipt>(
             `${API_BASE_URL}/executions/${executionId}/tasks/${taskExecutionId}/respond`,
             body,
         );

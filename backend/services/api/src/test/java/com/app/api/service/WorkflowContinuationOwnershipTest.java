@@ -1,12 +1,17 @@
 package com.app.api.service;
 
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.context.AuthContext;
+import com.app.api.context.OrganizationContext;
 import com.app.api.dto.HumanTaskResponse;
 import com.app.api.service.organization.OrganizationAccess;
+import com.app.common.auth.OrganizationRole;
 import com.app.common.constant.ExecutionType;
 import com.app.common.constant.TaskExecutionStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.entity.AuthSession;
+import com.app.common.entity.OrganizationMembership;
 import com.app.common.entity.WorkflowTaskExecution;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.exception.ValidationException;
@@ -15,9 +20,13 @@ import com.app.common.model.task.HumanTaskOutcome;
 import com.app.common.model.task.execution.HumanTaskExecutionData;
 import com.app.messaging.dispatch.ExecutionMessageDispatcherRegistry;
 import com.app.persistence.repository.WorkflowDefinitionRepository;
+import com.app.persistence.repository.AuthSessionRepository;
+import com.app.persistence.repository.OrganizationMembershipRepository;
 import com.app.persistence.repository.WorkflowExecutionRepository;
 import com.app.persistence.repository.WorkflowTaskExecutionRepository;
 import com.app.persistence.repository.WorkflowVersionRepository;
+import org.bson.types.ObjectId;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -28,7 +37,6 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,6 +53,11 @@ class WorkflowContinuationOwnershipTest {
     @Mock private ExecutionMessageDispatcherRegistry dispatcher;
     @Mock private ExecutionSyncWaiter waiter;
     @Mock private OrganizationAccess organizationAccess;
+    @Mock private AuthSessionRepository sessions;
+    @Mock private OrganizationMembershipRepository memberships;
+
+    private final ObjectId actor = new ObjectId();
+    private static final String SESSION = "a".repeat(64);
 
     private WorkflowExecutionService service;
 
@@ -52,8 +65,31 @@ class WorkflowContinuationOwnershipTest {
     void setUp() {
         // Use the real response service: invalid requests must not reach its writes.
         service = new WorkflowExecutionService(roots, definitions, tasks, versions,
-                dispatcher, waiter, new HumanTaskResponseService(tasks),
+                dispatcher, waiter, new HumanTaskResponseService(tasks, sessions, memberships),
                 new WorkflowApiProperties(), organizationAccess);
+    }
+
+    @AfterEach
+    void clearContext() {
+        AuthContext.clear();
+        OrganizationContext.clear();
+    }
+
+    private void prepareHumanAuthority() {
+        AuthContext.set(actor, SESSION, false);
+        OrganizationContext.setOrganizationId("org");
+        when(organizationAccess.requireOrganizationId()).thenReturn("org");
+        var session = new AuthSession();
+        session.setId(SESSION);
+        session.setUserId(actor);
+        session.setActiveOrganizationId("org");
+        session.setExpiresAt(Instant.now().plusSeconds(120));
+        when(sessions.findById(SESSION)).thenReturn(Optional.of(session));
+        var member = new OrganizationMembership();
+        member.setUserId(actor);
+        member.setOrganizationId("org");
+        member.setRole(OrganizationRole.MEMBER);
+        when(memberships.findByUserIdAndOrganizationId(actor, "org")).thenReturn(Optional.of(member));
     }
 
     @Test
@@ -110,9 +146,10 @@ class WorkflowContinuationOwnershipTest {
     @ParameterizedTest
     @EnumSource(value = WorkflowExecutionStatus.class, names = "PAUSED", mode = EnumSource.Mode.EXCLUDE)
     void humanResponseRejectsNonPausedRootBeforeReadingOrWritingTask(WorkflowExecutionStatus status) {
+        prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("human-node");
         root.setStatus(status);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
 
         assertThrows(ValidationException.class,
                 () -> service.respondToHumanTask("root", "task", response()));
@@ -123,12 +160,13 @@ class WorkflowContinuationOwnershipTest {
     @ParameterizedTest
     @EnumSource(HumanTaskOutcome.class)
     void humanResponseRejectsSameRootWrongCurrentNodeWithoutMutatingData(HumanTaskOutcome outcome) {
+        prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("new-node");
         WorkflowTaskExecution task = humanTask("root", "old-node", outcome);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
-        assertThrows(ValidationException.class,
+        assertThrows(ResourceNotFoundException.class,
                 () -> service.respondToHumanTask("root", "task", response()));
         assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
         assertUnanswered(task);
@@ -136,9 +174,10 @@ class WorkflowContinuationOwnershipTest {
 
     @Test
     void humanResponseRejectsForeignRootWithoutMutatingData() {
+        prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("human-node");
         WorkflowTaskExecution task = humanTask("other-root", "human-node", HumanTaskOutcome.APPROVED);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
 
         assertThrows(ResourceNotFoundException.class,
@@ -149,13 +188,14 @@ class WorkflowContinuationOwnershipTest {
 
     @Test
     void humanResponseRejectsMissingCurrentNodeWithoutMutatingData() {
+        prepareHumanAuthority();
         WorkflowExecution root = pausedRoot(null);
         WorkflowTaskExecution task = humanTask("root", "human-node", HumanTaskOutcome.APPROVED);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
-        when(tasks.findById("task")).thenReturn(Optional.of(task));
+        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
 
         assertThrows(ValidationException.class,
                 () -> service.respondToHumanTask("root", "task", response()));
+        verifyNoInteractions(tasks);
         assertNoWrites(root, WorkflowExecutionStatus.PAUSED);
         assertUnanswered(task);
     }
@@ -163,19 +203,24 @@ class WorkflowContinuationOwnershipTest {
     @ParameterizedTest
     @EnumSource(HumanTaskOutcome.class)
     void validHumanResponsePreservesPendingAndTerminalBehavior(HumanTaskOutcome outcome) {
+        prepareHumanAuthority();
         WorkflowExecution root = pausedRoot("human-node");
         WorkflowTaskExecution task = humanTask("root", "human-node", outcome);
-        when(roots.findById("root")).thenReturn(Optional.of(root));
+        when(roots.findByIdAndOrganizationId("root", "org")).thenReturn(Optional.of(root));
         when(tasks.findById("task")).thenReturn(Optional.of(task));
         when(tasks.save(task)).thenReturn(task);
 
         assertThat(service.respondToHumanTask("root", "task", response())).isSameAs(task);
-        verify(organizationAccess).assertSameOrganization("org");
+        verify(organizationAccess).requireOrganizationId();
+        verify(sessions).findById(SESSION);
+        verify(memberships).findByUserIdAndOrganizationId(actor, "org");
         verify(tasks).save(task);
         HumanTaskExecutionData data = (HumanTaskExecutionData) task.getExecutionData();
         assertThat(data.getCurrentOutcome()).isEqualTo(outcome);
         assertThat(data.getActionTaken()).isEqualTo("action");
-        assertThat(data.getFormData()).containsEntry("example", "answer");
+        assertThat(data.getFormData()).isEmpty();
+        assertThat(data.getRespondedBy()).isEqualTo(actor.toHexString());
+        assertThat(data.getRespondedAt()).isNotNull();
         if (outcome == HumanTaskOutcome.PENDING) {
             assertThat(task.getStatus()).isEqualTo(TaskExecutionStatus.PAUSED);
             assertThat(root.getStatus()).isEqualTo(WorkflowExecutionStatus.PAUSED);
@@ -207,12 +252,14 @@ class WorkflowContinuationOwnershipTest {
         assertThat(data.getCurrentOutcome()).isNull();
         assertThat(data.getFormData()).isEmpty();
         assertThat(data.getRespondedAt()).isNull();
+        assertThat(data.getRespondedBy()).isNull();
     }
 
     private static WorkflowExecution pausedRoot(String nodeId) {
         WorkflowExecution root = new WorkflowExecution();
         root.setId("root");
         root.setOrganizationId("org");
+        root.setWorkflowDefinitionId("workflow");
         root.setCurrentTaskId(nodeId);
         root.setExecutionType(ExecutionType.ASYNC);
         root.setStatus(WorkflowExecutionStatus.PAUSED);
@@ -224,6 +271,7 @@ class WorkflowContinuationOwnershipTest {
         WorkflowTaskExecution task = new WorkflowTaskExecution();
         task.setId("task");
         task.setWorkflowExecutionId(rootId);
+        task.setWorkflowDefinitionId("workflow");
         task.setTaskDefinitionId(nodeId);
         task.setTaskType(type);
         task.setStatus(status);
@@ -235,15 +283,13 @@ class WorkflowContinuationOwnershipTest {
         HumanTaskAction action = new HumanTaskAction();
         action.setId("action");
         action.setOutcome(outcome);
-        task.setExecutionData(HumanTaskExecutionData.builder().availableActions(List.of(action)).build());
+        task.setExecutionData(HumanTaskExecutionData.builder().responsePolicyVersion(1).availableActions(List.of(action)).build());
         return task;
     }
 
     private static HumanTaskResponse response() {
         HumanTaskResponse response = new HumanTaskResponse();
         response.setActionId("action");
-        response.setRespondedBy("test-responder");
-        response.setFormData(Map.of("example", "answer"));
         return response;
     }
 }

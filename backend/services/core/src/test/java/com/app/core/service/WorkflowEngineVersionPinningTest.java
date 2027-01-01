@@ -247,7 +247,7 @@ class WorkflowEngineVersionPinningTest {
 
         HumanTaskParameters humanParams = new HumanTaskParameters();
         humanParams.setTitle("Approve v2");
-        humanParams.setAssignee("reviewer@example.com");
+        humanParams.setAssignee("0123456789abcdef01234567");
         humanParams.setActions(List.of(approve));
 
         WorkflowTask humanTask = new WorkflowTask();
@@ -329,7 +329,10 @@ class WorkflowEngineVersionPinningTest {
                     .availableActions(List.of(approve))
                     .currentOutcome(HumanTaskOutcome.APPROVED)
                     .actionTaken("approve")
-                    .respondedBy("reviewer@example.com")
+                    .assignee("0123456789abcdef01234567")
+                    .responsePolicyVersion(1)
+                    .respondedBy("0123456789abcdef01234567")
+                    .respondedAt(java.time.Instant.EPOCH)
                     .build();
             WorkflowTaskExecution priorHuman = new WorkflowTaskExecution();
             priorHuman.setId("te-human-1");
