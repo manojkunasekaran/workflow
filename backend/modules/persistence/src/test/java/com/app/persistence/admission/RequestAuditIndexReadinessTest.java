@@ -82,7 +82,7 @@ class RequestAuditIndexReadinessTest {
         AtomicLong tick = new AtomicLong();
         var readiness = new RequestAuditIndexReadiness(tick::get);
         assertNull(readiness.acquire(() -> tick.addAndGet(MAX_REFRESH_NANOS)));
-        assertNull(readiness.acquire(() -> fail("cooldown must reject"));
+        assertNull(readiness.acquire(() -> fail("cooldown must reject")));
         tick.addAndGet(FAILURE_COOLDOWN_NANOS);
         var previous = readiness.acquire(() -> {});
         assertNotNull(previous);
