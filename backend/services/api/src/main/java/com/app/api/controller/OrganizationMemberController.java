@@ -80,7 +80,7 @@ public class OrganizationMemberController {
             @RequestBody UpdateMemberRoleRequest request, HttpServletRequest servletRequest) {
         orgAdminAccess.requireOrgAdmin();
         if (workflow.legacySourceWritesAvailable()) {
-            return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+            return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
                     .body(memberService.updateMemberRole(membershipId, request.getRole()));
         }
         return response(guarded.changeRole(servletRequest, membershipId, request.getExpectedRole(), request.getRole()),
@@ -109,7 +109,7 @@ public class OrganizationMemberController {
         if (result == null || result.status() == null) return unavailable();
         return switch (result.status()) {
             case ACCEPTED, REPLAYED -> canonicalUuid(result.eventId())
-                    ? ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                    ? ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.APPLICATION_JSON)
                         .body(new MutationReceipt(operation, result.status().name(), result.eventId()))
                     : unavailable();
             case DENIED -> reject(HttpStatus.NOT_FOUND, "Membership unavailable.");
