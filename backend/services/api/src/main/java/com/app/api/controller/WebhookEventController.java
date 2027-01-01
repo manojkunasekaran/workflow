@@ -73,11 +73,11 @@ public class WebhookEventController {
             rawBody = eventVerifier.readBody(request);
             eventVerifier.verifyPost(request, rawBody, resolved);
         } catch (WebhookInboundException ex) {
-            inboundExecutionService.recordVerificationFailure(resolved.getRegistration(), ex.getMessage());
+            inboundExecutionService.recordVerificationFailure(resolved.getRegistration(), ex.getStatus());
             throw ex;
         }
 
         inboundExecutionService.processInbound(resolved, rawBody);
-        return ResponseEntity.ok().build();
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).build();
     }
 }

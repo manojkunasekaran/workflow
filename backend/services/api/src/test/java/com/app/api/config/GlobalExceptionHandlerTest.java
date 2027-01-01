@@ -49,6 +49,14 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void webhookErrorResponseNeverEchoesCallerOrProviderDiagnostic() {
+        var response = handler.handleWebhookInbound(new com.app.api.exception.WebhookInboundException(
+                HttpStatus.FORBIDDEN, "synthetic-private-token"));
+        assertThat(response.getBody().getMessage()).isEqualTo("Webhook verification failed");
+        assertThat(response.getHeaders().getCacheControl()).isEqualTo("no-store");
+    }
+
+    @Test
     void handlesValidationAndBadRequestExceptionsCleanly() throws Exception {
         BeanPropertyBindingResult bindingResult = new BeanPropertyBindingResult(new Object(), "req");
         bindingResult.addError(new FieldError("req", "changeNote", "size must be between 0 and 500"));

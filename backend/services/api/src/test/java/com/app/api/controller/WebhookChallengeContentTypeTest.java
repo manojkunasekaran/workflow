@@ -2,7 +2,6 @@ package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
 import com.app.api.config.properties.WorkflowApiProperties;
-import com.app.api.service.settings.OrgWebhookSettingsService;
 import com.app.api.service.webhook.WebhookEventVerifier;
 import com.app.api.service.webhook.WebhookInboundExecutionService;
 import com.app.api.service.webhook.WebhookInboundResolver;
@@ -32,8 +31,7 @@ class WebhookChallengeContentTypeTest {
 
     @BeforeEach
     void setUp() {
-        WebhookEventVerifier verifier = new WebhookEventVerifier(mock(EncryptionService.class),
-                mock(OrgWebhookSettingsService.class), new WorkflowApiProperties());
+        WebhookEventVerifier verifier = new WebhookEventVerifier(mock(EncryptionService.class), new WorkflowApiProperties());
         mvc = MockMvcBuilders.standaloneSetup(new WebhookEventController(resolver, verifier, execution))
                 .setControllerAdvice(new GlobalExceptionHandler()).build();
     }

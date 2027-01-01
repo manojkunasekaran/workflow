@@ -47,6 +47,11 @@ public class TriggerRegistration extends Auditable {
     @Builder.Default
     private int consecutiveFailures = 0;
 
+    /** Bounded aggregate of rejected inbound verification, never a lifecycle failure count. */
+    private Long verificationFailureCount;
+    private Instant lastVerificationFailureAt;
+    private String lastVerificationFailureReason;
+
     /** AES-GCM encrypted platform signing secret for inbound verification. */
     private String signingSecret;
 

@@ -3,6 +3,9 @@ import { API_BASE_URL } from '@/api/config';
 
 export type OrgWebhookSettings = {
   allowOpenWebhooks: boolean;
+  configuredAllowOpenWebhooks?: boolean;
+  openWebhooksAvailable?: boolean;
+  openWebhooksUnavailableReason?: string;
 };
 
 export const orgWebhookSettingsApi = {

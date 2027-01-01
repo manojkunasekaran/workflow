@@ -17,7 +17,7 @@ import java.time.Instant;
 @AllArgsConstructor
 public class WebhookInboundConfig {
 
-    /** New and unset webhooks are verified with HMAC; NONE is an explicit opt-in. */
+    /** New and unset webhooks are verified with HMAC; historical NONE configurations are retained but not executable. */
     @Builder.Default
     private WebhookVerificationMode verificationMode = WebhookVerificationMode.HMAC_SHA256;
 

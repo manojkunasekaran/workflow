@@ -5,6 +5,10 @@ import com.app.common.constant.ExecutionType;
 import com.app.common.constant.TriggerRegistrationStatus;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.TriggerRegistration;
+import com.app.common.entity.Organization;
+import com.app.common.entity.WorkflowVersion;
+import com.app.persistence.repository.OrganizationRepository;
+import java.util.HashMap;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.enums.WorkflowStatus;
@@ -54,6 +58,65 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
     // =========================================================================
     // F5 — Tier 1 (Happy Path, >= 5)
     // =========================================================================
+
+    @Test
+    @DisplayName("Unsigned webhook preference and historical published NONE cannot authorize execution")
+    void unsignedWebhookIsDeniedWithoutErasingHistoricalPreferenceOrRegistration() {
+        // The historical unsafe document is deliberately constructed only in
+        // the isolated in-process fixture, never in a live deployment.
+        if (isLiveMode()) return;
+        signInAsOrgAdmin(client);
+        E2eResponse enable = client.put("/rest/settings/org-webhooks", Map.of("allowOpenWebhooks", true));
+        assertEquals(400, enable.status(), enable.body());
+        E2eResponse rejectedDraft = client.post("/rest/workflows", webhookWorkflowPayload(
+                "Unsigned rejected", List.of(dataTransformTask("t1", "unused")), "NONE", null));
+        assertEquals(400, rejectedDraft.status(), rejectedDraft.body());
+
+        String wfId = createWorkflow(client, webhookWorkflowPayload("Historical unsafe fixture",
+                List.of(dataTransformTask("t1", "never-run")), "HMAC_SHA256", "fixture-verified-secret"));
+        assertTrue(publishWorkflow(client, wfId, "fixture published").is2xx());
+        String callbackPath = extractWebhookCallbackPath(client, wfId);
+
+        // Simulate already-stored legacy NONE and explicit preference. New
+        // authoring cannot create this state, so use in-process repo fixtures.
+        OrganizationRepository orgRepo = bean(OrganizationRepository.class);
+        Organization org = orgRepo.findById("demo-org").orElseThrow();
+        Map<String, Object> settings = org.getSettings() == null ? new HashMap<>() : new HashMap<>(org.getSettings());
+        settings.put("webhooks", Map.of("allowOpenWebhooks", true));
+        org.setSettings(settings);
+        orgRepo.save(org);
+        WorkflowVersionRepository versions = bean(WorkflowVersionRepository.class);
+        WorkflowVersion snapshot = versions.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("demo-org", wfId, 1)
+                .orElseThrow();
+        var inbound = snapshot.getTrigger().getWebhook().getInbound();
+        inbound.setVerificationMode(WebhookVerificationMode.NONE);
+        inbound.setOpenAcceptedBy("historical-actor");
+        inbound.setOpenAcceptedAt(Instant.now());
+        versions.save(snapshot);
+
+        E2eResponse policy = client.get("/rest/settings/org-webhooks");
+        assertTrue(policy.is2xx(), policy.body());
+        assertTrue(policy.path("configuredAllowOpenWebhooks").asBoolean());
+        assertFalse(policy.path("allowOpenWebhooks").asBoolean());
+        assertFalse(policy.path("openWebhooksAvailable").asBoolean());
+
+        TriggerRegistrationRepository registrations = bean(TriggerRegistrationRepository.class);
+        TriggerRegistration before = registrations.findByWorkflowDefinitionId(wfId).orElseThrow();
+        WorkflowExecutionRepository executions = bean(WorkflowExecutionRepository.class);
+        long priorRuns = executions.findAll().stream().filter(run -> wfId.equals(run.getWorkflowDefinitionId())).count();
+        E2eResponse denied = client.raw("POST", callbackPath, "{\"private\":\"synthetic\"}", Map.of(), Map.of(), false);
+        assertEquals(404, denied.status(), denied.body());
+        assertEquals("Webhook not found", denied.str("message"));
+        assertEquals("no-store", denied.header("Cache-Control"));
+        assertEquals(priorRuns, executions.findAll().stream().filter(run -> wfId.equals(run.getWorkflowDefinitionId())).count());
+        TriggerRegistration after = registrations.findByWorkflowDefinitionId(wfId).orElseThrow();
+        assertEquals(TriggerRegistrationStatus.ACTIVE, after.getStatus());
+        assertEquals(before.getCallbackTokenHash(), after.getCallbackTokenHash());
+        assertEquals(before.getVerificationFailureCount(), after.getVerificationFailureCount());
+        assertEquals(before.getLastInboundAt(), after.getLastInboundAt());
+        assertEquals(WebhookVerificationMode.NONE, versions.findByOrganizationIdAndWorkflowDefinitionIdAndVersion(
+                "demo-org", wfId, 1).orElseThrow().getTrigger().getWebhook().getInbound().getVerificationMode());
+    }
 
     @Test
     @DisplayName("F5 Tier1: Live webhook execution pins workflowVersion=1 on WorkflowExecution")

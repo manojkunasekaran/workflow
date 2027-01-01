@@ -1,6 +1,10 @@
 package com.app.tests.e2e.support;
 
 import com.app.common.entity.WorkflowAuditLog;
+import com.app.common.entity.Organization;
+import com.app.common.entity.TriggerRegistration;
+import com.app.common.constant.TriggerRegistrationStatus;
+import com.app.common.model.trigger.TriggerType;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.model.ExecutionListSummary;
 import com.app.common.constant.WorkflowExecutionStatus;
@@ -214,6 +218,85 @@ public class InMemoryMongoRepositoryFactory {
             // Test-only history projection.
             if ("findHistorySummaries".equals(name) && entityClass == WorkflowExecution.class) {
                 return findHistorySummaries((String) args[0], (Pageable) args[1]);
+            }
+
+            // Test-only exact mirror of targeted webhook telemetry @Update methods.
+            // Actual mapping, saturation and rotation are verified against MongoDB
+            // by WebhookRegistrationTelemetryMongoIT, not by this in-memory fixture.
+            if (entityClass == TriggerRegistration.class
+                    && ("recordActiveWebhookInbound".equals(name) || "recordActiveWebhookVerificationFailure".equals(name))) {
+                synchronized (store) {
+                    TriggerRegistration registration = (TriggerRegistration) store.get(args[0]);
+                    if (registration == null || registration.getStatus() != TriggerRegistrationStatus.ACTIVE
+                            || registration.getTriggerType() != TriggerType.WEBHOOK
+                            || !Objects.equals(args[1], registration.getWorkflowDefinitionId())
+                            || !Objects.equals(args[2], registration.getCallbackTokenHash())) return 0L;
+                    TriggerRegistration updated = (TriggerRegistration) deepCopy(registration);
+                    if ("recordActiveWebhookVerificationFailure".equals(name)) {
+                        Long count = registration.getVerificationFailureCount();
+                        long current = count == null ? 0L : count;
+                        long limit = ((Number) args[5]).longValue();
+                        if (current < 0 || current >= limit || current == Long.MAX_VALUE) return 0L;
+                        updated.setVerificationFailureCount(current + 1L);
+                        updated.setLastVerificationFailureAt((Instant) args[3]);
+                        updated.setLastVerificationFailureReason((String) args[4]);
+                    } else {
+                        if (Objects.equals(registration.getLastInboundAt(), args[3])
+                                && registration.getConsecutiveFailures() == 0
+                                && registration.getLastErrorAt() == null
+                                && registration.getLastErrorMessage() == null) return 0L;
+                        updated.setLastInboundAt((Instant) args[3]);
+                        updated.setConsecutiveFailures(0);
+                        updated.setLastErrorAt(null);
+                        updated.setLastErrorMessage(null);
+                    }
+                    // Do not call saveOne: production @Update never overwrites
+                    // credentials, lifecycle/config or auditing timestamps.
+                    store.put(args[0], updated);
+                    return 1L;
+                }
+            }
+
+            // Typed organization settings changes/rename, same current-revision
+            // and null-parent conditions as OrganizationRepository @Update.
+            if (entityClass == Organization.class && "updateDisplayName".equals(name)) {
+                synchronized (store) {
+                    Organization org = (Organization) store.get(args[0]);
+                    if (org == null || (Objects.equals(org.getName(), args[1])
+                            && Objects.equals(org.getUpdatedAt(), args[2]))) return 0L;
+                    Organization updated = (Organization) deepCopy(org);
+                    updated.setName((String) args[1]);
+                    updated.setUpdatedAt((Instant) args[2]);
+                    store.put(args[0], updated);
+                    return 1L;
+                }
+            }
+            if (entityClass == Organization.class) {
+                String namespace = switch (name) {
+                    case "compareAndSetWebhookSettings", "initializeWebhookSettings" -> "webhooks";
+                    case "compareAndSetAppearanceSettings", "initializeAppearanceSettings" -> "appearance";
+                    case "compareAndSetMcpSettings", "initializeMcpSettings" -> "mcp";
+                    default -> null;
+                };
+                if (namespace != null) {
+                    synchronized (store) {
+                        Organization org = (Organization) store.get(args[0]);
+                        if (org == null || !Objects.equals(org.getSettingsRevision(), args[1])) return 0L;
+                        boolean initialize = name.startsWith("initialize");
+                        if (initialize && org.getSettings() != null) return 0L;
+                        if (!initialize && org.getSettings() == null)
+                            throw new IllegalStateException("Cannot update null settings parent");
+                        Organization updated = (Organization) deepCopy(org);
+                        Map<String, Object> settings = updated.getSettings() == null
+                                ? new LinkedHashMap<>() : new LinkedHashMap<>(updated.getSettings());
+                        settings.put(namespace, deepCopy(args[2]));
+                        updated.setSettings(settings);
+                        updated.setSettingsRevision(((Number) args[3]).longValue());
+                        updated.setUpdatedAt((Instant) args[4]);
+                        store.put(args[0], updated);
+                        return 1L;
+                    }
+                }
             }
 
             // Standard CrudRepository / ListCrudRepository / PagingAndSortingRepository / MongoRepository methods

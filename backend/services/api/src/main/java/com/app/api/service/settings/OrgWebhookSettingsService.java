@@ -38,6 +38,9 @@ public class OrgWebhookSettingsService {
         if (request.getAllowOpenWebhooks() == null) {
             throw new ValidationException("allowOpenWebhooks is required");
         }
+        if (Boolean.TRUE.equals(request.getAllowOpenWebhooks())) {
+            throw new ValidationException("Unsigned webhook delivery is unavailable. Choose a verified webhook mode.");
+        }
         Organization org = organizationAccess.requireOrganization();
         OrgWebhookSettings settings = load(org);
         settings.setAllowOpenWebhooks(request.getAllowOpenWebhooks());
@@ -56,13 +59,9 @@ public class OrgWebhookSettingsService {
      * Unknown organizations are treated as not allowing open webhooks.
      */
     public boolean isOpenWebhooksAllowed(String organizationId) {
-        if (organizationId == null || organizationId.isBlank()) {
-            return false;
-        }
-        return organizationRepository.findById(organizationId)
-                .map(this::load)
-                .map(OrgWebhookSettings::isAllowOpenWebhooks)
-                .orElse(false);
+        // Saved preference retained for administration, never runtime authority
+        // to admit an unsigned execution in the current release.
+        return false;
     }
 
     private OrgWebhookSettings load(Organization org) {
@@ -75,7 +74,10 @@ public class OrgWebhookSettingsService {
 
     private OrgWebhookSettingsResponse toResponse(OrgWebhookSettings settings) {
         return OrgWebhookSettingsResponse.builder()
-                .allowOpenWebhooks(settings.isAllowOpenWebhooks())
+                .allowOpenWebhooks(false)
+                .configuredAllowOpenWebhooks(settings.isAllowOpenWebhooks())
+                .openWebhooksAvailable(false)
+                .openWebhooksUnavailableReason("Unsigned webhook delivery is unavailable. Choose a verified webhook mode.")
                 .build();
     }
 }

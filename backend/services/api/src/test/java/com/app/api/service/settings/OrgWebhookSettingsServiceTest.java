@@ -67,12 +67,12 @@ class OrgWebhookSettingsServiceTest {
         AuthContext.set(new ObjectId(), "session-1", false);
 
         OrgWebhookSettingsUpdateRequest request = new OrgWebhookSettingsUpdateRequest();
-        request.setAllowOpenWebhooks(true);
+        request.setAllowOpenWebhooks(false);
         when(organizationRepository.initializeWebhookSettings(eq("org-1"), isNull(), any(OrgWebhookSettings.class),
                 eq(1L), any(Instant.class))).thenReturn(1L);
-        assertTrue(service.updateSettings(request).isAllowOpenWebhooks());
+        assertFalse(service.updateSettings(request).isConfiguredAllowOpenWebhooks());
         verify(organizationRepository).initializeWebhookSettings(eq("org-1"), isNull(),
-                argThat(OrgWebhookSettings::isAllowOpenWebhooks), eq(1L), any(Instant.class));
+                argThat(settings -> !settings.isAllowOpenWebhooks()), eq(1L), any(Instant.class));
         verify(organizationRepository, never()).save(any());
     }
 
@@ -84,23 +84,35 @@ class OrgWebhookSettingsServiceTest {
     }
 
     @Test
-    void isOpenWebhooksAllowed_readsStoredFlag() {
-        Map<String, Object> settings = new HashMap<>();
-        settings.put("webhooks", Map.of("allowOpenWebhooks", true));
-        when(organizationRepository.findById("org-1")).thenReturn(Optional.of(organization("org-1", settings)));
-
-        assertTrue(service.isOpenWebhooksAllowed("org-1"));
+    void storedTrueRemainsVisibleAsConfigurationButNotEffectiveAuthority() {
+        when(organizationAccess.requireOrganization()).thenReturn(
+                organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", true))));
+        var response = service.getSettings();
+        assertTrue(response.isConfiguredAllowOpenWebhooks());
+        assertFalse(response.isAllowOpenWebhooks());
+        assertFalse(response.isOpenWebhooksAvailable());
+        assertFalse(service.isOpenWebhooksAllowed("org-1"));
     }
 
     @Test
-    void malformedOrCoercedFlagsNeverEnableOpenWebhooks() {
-        when(organizationRepository.findById("org-1")).thenReturn(
-                Optional.of(organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", "true")))),
-                Optional.of(organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", 1)))),
-                Optional.of(organization("org-1", Map.of("webhooks", "true"))));
-        assertFalse(service.isOpenWebhooksAllowed("org-1"));
-        assertFalse(service.isOpenWebhooksAllowed("org-1"));
-        assertFalse(service.isOpenWebhooksAllowed("org-1"));
+    void malformedConfigurationCannotAppearAsEnabledPreferenceOrAuthority() {
+        when(organizationAccess.requireOrganization()).thenReturn(
+                organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", "true"))),
+                organization("org-1", Map.of("webhooks", Map.of("allowOpenWebhooks", 1))),
+                organization("org-1", Map.of("webhooks", "true")));
+        for (int i = 0; i < 3; i++) {
+            var response = service.getSettings();
+            assertFalse(response.isConfiguredAllowOpenWebhooks());
+            assertFalse(response.isAllowOpenWebhooks());
+        }
+    }
+
+    @Test
+    void enableRequestRejectedBeforeOrganizationOrRepositoryEffects() {
+        OrgWebhookSettingsUpdateRequest request = new OrgWebhookSettingsUpdateRequest();
+        request.setAllowOpenWebhooks(true);
+        assertThrows(ValidationException.class, () -> service.updateSettings(request));
+        org.mockito.Mockito.verifyNoInteractions(organizationRepository, organizationAccess);
     }
 
     @Test
@@ -109,17 +121,15 @@ class OrgWebhookSettingsServiceTest {
         org.setSettingsRevision(5L);
         when(organizationAccess.requireOrganization()).thenReturn(org);
         OrgWebhookSettingsUpdateRequest request = new OrgWebhookSettingsUpdateRequest();
-        request.setAllowOpenWebhooks(true);
+        request.setAllowOpenWebhooks(false);
         assertThrows(ValidationException.class, () -> service.updateSettings(request));
         verify(organizationRepository).compareAndSetWebhookSettings(eq("org-1"), eq(5L),
-                argThat(OrgWebhookSettings::isAllowOpenWebhooks), eq(6L), any(Instant.class));
+                argThat(settings -> !settings.isAllowOpenWebhooks()), eq(6L), any(Instant.class));
         verify(organizationRepository, never()).save(any());
     }
 
     @Test
     void isOpenWebhooksAllowed_falseForUnknownOrBlankOrganization() {
-        when(organizationRepository.findById("missing")).thenReturn(Optional.empty());
-
         assertFalse(service.isOpenWebhooksAllowed("missing"));
         assertFalse(service.isOpenWebhooksAllowed(" "));
         assertFalse(service.isOpenWebhooksAllowed(null));

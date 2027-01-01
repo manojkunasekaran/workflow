@@ -1,6 +1,5 @@
 package com.app.api.service.webhook;
 
-import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.dto.WebhookStateResponse;
 import com.app.api.exception.WebhookInboundException;
 import com.app.common.constant.ExecutionType;
@@ -11,6 +10,7 @@ import com.app.common.entity.TriggerWebhookLog;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.exception.ResourceNotFoundException;
 import com.app.common.model.trigger.TriggerType;
+import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.common.model.variable.VariableValue;
 import com.app.persistence.repository.TriggerRegistrationRepository;
 import com.app.persistence.repository.TriggerWebhookLogRepository;
@@ -48,11 +48,17 @@ public class WebhookInboundExecutionService {
     private final TriggerRegistrationRepository registrationRepository;
     private final TriggerWebhookLogRepository webhookLogRepository;
     private final WebhookUrlBuilder webhookUrlBuilder;
-    private final WorkflowApiProperties apiProperties;
 
     public InboundProcessResult processInbound(
             WebhookInboundResolver.ResolvedWebhookInbound resolved,
             byte[] rawBody) {
+        // Unsigned delivery and challenge-only handshakes cannot execute even
+        // if a caller bypasses the public resolver/verifier.
+        if (resolved.getInbound() == null
+                || (resolved.getInbound().effectiveVerificationMode() != WebhookVerificationMode.HMAC_SHA256
+                    && resolved.getInbound().effectiveVerificationMode() != WebhookVerificationMode.HEADER_SECRET)) {
+            throw new WebhookInboundException(HttpStatus.FORBIDDEN, WebhookEventVerifier.VERIFICATION_FAILED);
+        }
         // Verification failure audit remains independent; no verified event is consumed on denial.
         executionService.requireLegacyRootIngressAvailable();
         long start = System.currentTimeMillis();
@@ -63,10 +69,7 @@ public class WebhookInboundExecutionService {
         Optional<String> eventId = dedupService.extractEventId(parsedBody, resolved.getInbound());
 
         if (eventId.isPresent() && dedupService.isDuplicate(registration, eventId.get())) {
-            log.info(
-                    "Duplicate webhook event ignored: workflowId={}, eventId={}",
-                    registration.getWorkflowDefinitionId(),
-                    eventId.get());
+            log.info("Duplicate webhook event ignored");
             writeInboundLog(registration, definition.getId(), start, true, false, "Duplicate event ignored");
             recordInboundSuccess(registration);
             return InboundProcessResult.duplicate();
@@ -91,23 +94,16 @@ public class WebhookInboundExecutionService {
         return InboundProcessResult.triggered();
     }
 
-    public void recordVerificationFailure(TriggerRegistration registration, String error) {
-        long start = System.currentTimeMillis();
-        registration.setLastErrorAt(Instant.now());
-        registration.setLastErrorMessage(error);
-        int failures = registration.getConsecutiveFailures() + 1;
-        registration.setConsecutiveFailures(failures);
-        if (failures >= apiProperties.getWebhook().getMaxConsecutiveFailures()) {
-            registration.setStatus(TriggerRegistrationStatus.ERROR);
-        }
-        registrationRepository.save(registration);
-        writeInboundLog(
-                registration,
-                registration.getWorkflowDefinitionId(),
-                start,
-                false,
-                false,
-                error);
+    public void recordVerificationFailure(TriggerRegistration registration, HttpStatus status) {
+        // Unauthenticated traffic must not disable a legitimate verified
+        // registration or grow an unbounded diagnostic collection. Fixed
+        // aggregate only, scoped to the same currently ACTIVE callback.
+        String reason = status == HttpStatus.PAYLOAD_TOO_LARGE ? WebhookEventVerifier.PAYLOAD_TOO_LARGE
+                : status == HttpStatus.BAD_REQUEST ? "Webhook request rejected"
+                : WebhookEventVerifier.VERIFICATION_FAILED;
+        registrationRepository.recordActiveWebhookVerificationFailure(registration.getId(),
+                registration.getWorkflowDefinitionId(), registration.getCallbackTokenHash(), Instant.now(),
+                reason, Long.MAX_VALUE);
     }
 
     public WebhookStateResponse getWebhookState(String workflowDefinitionId) {
@@ -125,6 +121,10 @@ public class WebhookInboundExecutionService {
                 .status(registration.getStatus().name())
                 .lastInboundAt(registration.getLastInboundAt())
                 .consecutiveFailures(registration.getConsecutiveFailures())
+                .verificationFailureCount(registration.getVerificationFailureCount() != null
+                        && registration.getVerificationFailureCount() >= 0 ? registration.getVerificationFailureCount() : null)
+                .lastVerificationFailureAt(registration.getLastVerificationFailureAt())
+                .lastVerificationFailureReason(closedFailureReason(registration.getLastVerificationFailureReason()))
                 .build();
     }
 
@@ -143,15 +143,19 @@ public class WebhookInboundExecutionService {
                 workflowDefinitionId, TriggerWebhookEventType.INBOUND, clamped);
     }
 
+    private static String closedFailureReason(String stored) {
+        if (stored == null) return null;
+        if (WebhookEventVerifier.PAYLOAD_TOO_LARGE.equals(stored) || "Webhook request rejected".equals(stored))
+            return stored;
+        return WebhookEventVerifier.VERIFICATION_FAILED;
+    }
+
     private void recordInboundSuccess(TriggerRegistration registration) {
-        registration.setLastInboundAt(Instant.now());
-        registration.setConsecutiveFailures(0);
-        registration.setLastErrorMessage(null);
-        registration.setLastErrorAt(null);
-        if (registration.getStatus() == TriggerRegistrationStatus.ERROR) {
-            registration.setStatus(TriggerRegistrationStatus.ACTIVE);
-        }
-        registrationRepository.save(registration);
+        // Telemetry never restores registration status, tokens or signing secrets.
+        // If rotated/deactivated between resolution and completion, the CAS
+        // matches no record. Accepted dispatch cannot be undone by this update.
+        registrationRepository.recordActiveWebhookInbound(registration.getId(),
+                registration.getWorkflowDefinitionId(), registration.getCallbackTokenHash(), Instant.now());
     }
 
     private void writeInboundLog(

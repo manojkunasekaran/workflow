@@ -2,14 +2,12 @@ package com.app.api.service.webhook;
 
 import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.exception.WebhookInboundException;
-import com.app.api.service.settings.OrgWebhookSettingsService;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.model.trigger.WebhookInboundConfig;
 import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.crypto.util.EncryptionService;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import org.springframework.http.CacheControl;
 import org.springframework.http.MediaType;
@@ -37,7 +35,6 @@ import java.util.Locale;
  * configured, it is {@code HMAC-SHA256(secret, timestamp + "." + body)} and the timestamp must be
  * within {@code workflow.api.webhook.replay-tolerance-seconds} of the server clock.
  */
-@Slf4j
 @Component
 @RequiredArgsConstructor
 public class WebhookEventVerifier {
@@ -49,7 +46,6 @@ public class WebhookEventVerifier {
     private static final int MAX_TIMESTAMP_LENGTH = 32;
 
     private final EncryptionService encryptionService;
-    private final OrgWebhookSettingsService orgWebhookSettingsService;
     private final WorkflowApiProperties apiProperties;
 
     /**
@@ -83,8 +79,8 @@ public class WebhookEventVerifier {
         byte[] body = rawBody != null ? rawBody : new byte[0];
 
         if (mode == WebhookVerificationMode.NONE) {
-            verifyOpenDelivery(resolved);
-            return;
+            // Defense in depth even if a caller bypasses the public resolver.
+            throw verificationFailed(HttpStatus.FORBIDDEN);
         }
         if (mode == WebhookVerificationMode.CHALLENGE) {
             throw verificationFailed(HttpStatus.UNAUTHORIZED);
@@ -158,24 +154,6 @@ public class WebhookEventVerifier {
                 .body(json);
     }
 
-    /**
-     * Open delivery is accepted only when the organization allows it AND the workflow records who
-     * accepted it. Otherwise it fails closed, so turning the org setting off stops open webhooks at once.
-     */
-    private void verifyOpenDelivery(WebhookInboundResolver.ResolvedWebhookInbound resolved) {
-        WebhookInboundConfig inbound = resolved.getInbound();
-        if (inbound.getOpenAcceptedAt() == null || inbound.getOpenAcceptedBy() == null) {
-            throw verificationFailed(HttpStatus.FORBIDDEN);
-        }
-        String organizationId = resolved.getDefinition().getOrganizationId();
-        if (!orgWebhookSettingsService.isOpenWebhooksAllowed(organizationId)) {
-            throw verificationFailed(HttpStatus.FORBIDDEN);
-        }
-        log.warn(
-                "Accepting unverified webhook event (open delivery): workflowId={}",
-                resolved.getRegistration().getWorkflowDefinitionId());
-    }
-
     private byte[] buildSignedPayload(HttpServletRequest request, byte[] body, WebhookInboundConfig inbound) {
         String timestampHeader = inbound.getTimestampHeaderName();
         if (timestampHeader == null || timestampHeader.isBlank()) {
@@ -196,8 +174,15 @@ public class WebhookEventVerifier {
         } catch (NumberFormatException ex) {
             throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
-        long skewSeconds = Math.abs(Instant.now().getEpochSecond() - epochSeconds);
-        if (skewSeconds > apiProperties.getWebhook().getReplayToleranceSeconds()) {
+        long difference;
+        try {
+            difference = Math.subtractExact(Instant.now().getEpochSecond(), epochSeconds);
+        } catch (ArithmeticException overflow) {
+            throw verificationFailed(HttpStatus.UNAUTHORIZED);
+        }
+        // Math.abs(Long.MIN_VALUE) would remain negative and bypass the bound.
+        if (difference == Long.MIN_VALUE || apiProperties.getWebhook().getReplayToleranceSeconds() < 0
+                || Math.abs(difference) > apiProperties.getWebhook().getReplayToleranceSeconds()) {
             throw verificationFailed(HttpStatus.UNAUTHORIZED);
         }
 

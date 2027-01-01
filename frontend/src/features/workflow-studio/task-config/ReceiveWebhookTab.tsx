@@ -12,7 +12,6 @@ import {
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 import { webhookTriggerApi } from '@/api/webhookTriggerApi';
-import { orgWebhookSettingsApi } from '@/api/orgWebhookSettingsApi';
 import { WebhookActivityPanel } from '@/features/workflow-studio/task-config/WebhookActivityPanel';
 import {
     createDefaultSubscribeWebhookConfig,
@@ -30,7 +29,7 @@ import type {
 const MASKED_SECRET_PATTERN = /^[•*]+$/;
 
 const VERIFICATION_OPTIONS: Array<{ value: WebhookVerificationMode; label: string; description: string }> = [
-    { value: 'NONE', label: 'None', description: 'Anyone with the URL can send events.' },
+    { value: 'NONE', label: 'None', description: 'Unsigned delivery is unavailable.' },
     { value: 'HEADER_SECRET', label: 'Shared secret', description: 'Require a secret value in a header.' },
     { value: 'HMAC_SHA256', label: 'Signature', description: 'Verify a cryptographic signature header.' },
 ];
@@ -66,24 +65,6 @@ export function ReceiveWebhookTab({
     const [isSaving, setIsSaving] = useState(false);
     const [webhookUrl, setWebhookUrl] = useState<string | null>(null);
     const [urlLoading, setUrlLoading] = useState(false);
-    // Fails closed: until the organization setting is known (or if it cannot be read), open mode is off.
-    const [openWebhooksAllowed, setOpenWebhooksAllowed] = useState(false);
-
-    useEffect(() => {
-        let cancelled = false;
-        orgWebhookSettingsApi
-            .get()
-            .then((settings) => {
-                if (!cancelled) setOpenWebhooksAllowed(settings.allowOpenWebhooks);
-            })
-            .catch(() => {
-                if (!cancelled) setOpenWebhooksAllowed(false);
-            });
-        return () => {
-            cancelled = true;
-        };
-    }, []);
-
     const [secretEditState, setSecretEditState] = useState<{
         workflowId?: string;
         edited: boolean;
@@ -233,13 +214,9 @@ export function ReceiveWebhookTab({
             {verificationMode === 'NONE' && (
                 <div role="alert" className={CALLOUT_WARNING_SM}>
                     <p className="font-medium">
-                        This webhook is open: anyone who has the URL can trigger it. Keep the URL confidential.
+                        This webhook uses an old unsigned configuration. Events are refused.
                     </p>
-                    {!openWebhooksAllowed && (
-                        <p className="mt-1">
-                            Events are refused while open webhooks are off for your organization. Choose a verified mode.
-                        </p>
-                    )}
+                    <p className="mt-1">Choose a verified mode before saving or publishing.</p>
                 </div>
             )}
             <div className="flex items-center justify-between">
@@ -346,7 +323,7 @@ export function ReceiveWebhookTab({
                         <Label>Verify events are genuine</Label>
                         <div className="space-y-2">
                             {VERIFICATION_OPTIONS.map((option) => {
-                                const openDisabled = option.value === 'NONE' && !openWebhooksAllowed;
+                                const openDisabled = option.value === 'NONE';
                                 return (
                                     <label
                                         key={option.value}
@@ -368,8 +345,7 @@ export function ReceiveWebhookTab({
                                             <span className="block text-xs text-muted-foreground">{option.description}</span>
                                             {openDisabled && (
                                                 <span className="block text-xs text-warning">
-                                                    Turned off for your organization. An organization administrator can
-                                                    allow open webhooks in organization settings.
+                                                    Unavailable until secured admission is implemented. Choose a verified mode.
                                                 </span>
                                             )}
                                         </span>

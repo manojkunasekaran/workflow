@@ -7,8 +7,8 @@ import { orgWebhookSettingsApi } from '@/api/orgWebhookSettingsApi';
 import { cn } from '@/lib/utils';
 
 /**
- * Organization switch that permits open (unverified) webhooks. Only organization
- * administrators can change it; the server enforces that, and this UI reports the refusal.
+ * Existing unsigned-webhook preference is visible but never effective.
+ * Administrators may explicitly disable a previously stored preference.
  */
 export function OrgWebhookSettings() {
   const [allowOpen, setAllowOpen] = useState<boolean | null>(null);
@@ -25,7 +25,7 @@ export function OrgWebhookSettings() {
       .then((settings) => {
         if (cancelled) return;
         setError(null);
-        setAllowOpen(settings.allowOpenWebhooks);
+        setAllowOpen(settings.configuredAllowOpenWebhooks ?? settings.allowOpenWebhooks);
       })
       .catch(() => {
         if (!cancelled) setError('Unable to load webhook security settings. Please try again.');
@@ -38,13 +38,13 @@ export function OrgWebhookSettings() {
   const retry = () => setAttempt((n) => n + 1);
 
   const toggle = async () => {
-    if (allowOpen === null) return;
+    if (allowOpen !== true || isSaving) return;
     setError(null);
     setSaved(false);
     setIsSaving(true);
     try {
-      const updated = await orgWebhookSettingsApi.update({ allowOpenWebhooks: !allowOpen });
-      setAllowOpen(updated.allowOpenWebhooks);
+      const updated = await orgWebhookSettingsApi.update({ allowOpenWebhooks: false });
+      setAllowOpen(updated.configuredAllowOpenWebhooks ?? updated.allowOpenWebhooks);
       setSaved(true);
     } catch (err) {
       setError(
@@ -66,22 +66,22 @@ export function OrgWebhookSettings() {
       <div>
         <h3 className="text-base font-semibold">Webhook security</h3>
         <p className="text-sm text-muted-foreground">
-          Open webhooks accept events without any signature check. Allow them only when a sender cannot sign
-          requests.
+          Unsigned webhook delivery is unavailable. Use a verified signature or header-secret mode.
+          A previously stored preference does not enable execution.
         </p>
       </div>
       {error ? <ErrorBanner message={error} onRetry={retry} /> : null}
       {saved ? <p className="text-sm text-success">Webhook security settings saved.</p> : null}
       <div className="flex items-center justify-between gap-4">
         <Label htmlFor="org-allow-open-webhooks" className="text-sm font-medium">
-          Allow open webhooks (no verification)
+          Stored open-webhook preference (delivery unavailable)
         </Label>
         <button
           id="org-allow-open-webhooks"
           type="button"
           role="switch"
           aria-checked={allowOpen === true}
-          disabled={allowOpen === null || isSaving}
+          disabled={allowOpen !== true || isSaving}
           onClick={() => void toggle()}
           className={cn(
             'inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors disabled:cursor-not-allowed disabled:opacity-60',

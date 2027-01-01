@@ -103,6 +103,24 @@ class WebhookInboundResolverTest {
     }
 
     @Test
+    void knownTokenAndPublishedHistoricalAcceptanceCannotResolveUnsignedIngress() {
+        WorkflowDefinition draft = definition(WebhookVerificationMode.HMAC_SHA256);
+        draft.setStatus(WorkflowStatus.PUBLISHED);
+        draft.setPublishedVersion(2);
+        WorkflowDefinition unsigned = definition(WebhookVerificationMode.NONE);
+        unsigned.getTrigger().getWebhook().getInbound().setOpenAcceptedBy("historical");
+        unsigned.getTrigger().getWebhook().getInbound().setOpenAcceptedAt(java.time.Instant.now());
+        WorkflowVersion snapshot = WorkflowVersion.builder().organizationId("org-1").workflowDefinitionId("wf-1")
+                .version(2).snapshotType(WorkflowVersionSnapshotType.PUBLISHED).trigger(unsigned.getTrigger()).build();
+        stubRegistrationByToken("synthetic-open", registration(null), draft);
+        when(versionRepository.findByOrganizationIdAndWorkflowDefinitionIdAndVersion("org-1", "wf-1", 2))
+                .thenReturn(Optional.of(snapshot));
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class, () -> resolver.resolve("synthetic-open"));
+        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
+        assertEquals("Webhook not found", ex.getMessage());
+    }
+
+    @Test
     void knownToken_draftWorkflowRejectedWith404() {
         WorkflowDefinition draft = definition(WebhookVerificationMode.HMAC_SHA256);
         draft.setStatus(WorkflowStatus.DRAFT);

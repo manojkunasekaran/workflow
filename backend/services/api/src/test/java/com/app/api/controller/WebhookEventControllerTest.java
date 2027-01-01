@@ -2,7 +2,6 @@ package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
 import com.app.api.config.properties.WorkflowApiProperties;
-import com.app.api.service.settings.OrgWebhookSettingsService;
 import com.app.common.model.trigger.WebhookVerificationMode;
 import com.app.crypto.util.EncryptionService;
 import com.app.api.exception.WebhookInboundException;
@@ -84,7 +83,7 @@ class WebhookEventControllerTest {
                 .andExpect(status().isForbidden());
 
         verify(inboundExecutionService).recordVerificationFailure(
-                eq(resolved.getRegistration()), eq("Webhook verification failed"));
+                eq(resolved.getRegistration()), eq(HttpStatus.FORBIDDEN));
         verify(inboundExecutionService, never()).processInbound(any(), any());
     }
 
@@ -101,7 +100,7 @@ class WebhookEventControllerTest {
                 .andExpect(status().isPayloadTooLarge());
 
         verify(inboundExecutionService).recordVerificationFailure(
-                eq(resolved.getRegistration()), eq("Webhook payload too large"));
+                eq(resolved.getRegistration()), eq(HttpStatus.PAYLOAD_TOO_LARGE));
         verify(inboundExecutionService, never()).processInbound(any(), any());
     }
 
@@ -120,6 +119,17 @@ class WebhookEventControllerTest {
     }
 
     @Test
+    void unsignedResolverDenialNeverReadsBodyOrChangesRegistration() throws Exception {
+        when(inboundResolver.resolve("synthetic-unsigned-token"))
+                .thenThrow(new WebhookInboundException(HttpStatus.NOT_FOUND, "Webhook not found"));
+        mockMvc.perform(post("/webhook-events/synthetic-unsigned-token").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"private\":\"synthetic-secret\"}"))
+                .andExpect(status().isNotFound()).andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(jsonPath("$.message").value("Webhook not found"));
+        org.mockito.Mockito.verifyNoInteractions(eventVerifier, inboundExecutionService);
+    }
+
+    @Test
     void getChallengeUsesToken() throws Exception {
         WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
         when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
@@ -134,7 +144,7 @@ class WebhookEventControllerTest {
         var resolved = resolvedWebhook("wf-1");
         resolved.getInbound().setVerificationMode(WebhookVerificationMode.CHALLENGE);
         resolved.getInbound().setChallengeQueryParam("challenge");
-        var real = new WebhookEventVerifier(mock(EncryptionService.class), mock(OrgWebhookSettingsService.class),
+        var real = new WebhookEventVerifier(mock(EncryptionService.class),
                 new WorkflowApiProperties());
         when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
@@ -155,7 +165,7 @@ class WebhookEventControllerTest {
         resolved.getInbound().setVerificationMode(WebhookVerificationMode.CHALLENGE);
         resolved.getInbound().setChallengeQueryParam("challenge");
         resolved.getInbound().setChallengeResponseField("echo");
-        var real = new WebhookEventVerifier(mock(EncryptionService.class), mock(OrgWebhookSettingsService.class),
+        var real = new WebhookEventVerifier(mock(EncryptionService.class),
                 new WorkflowApiProperties());
         when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))

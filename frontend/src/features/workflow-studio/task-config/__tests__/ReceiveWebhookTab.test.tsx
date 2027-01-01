@@ -1,7 +1,7 @@
 // Should read the rules before creating/updating the test files
 import { useState } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ReceiveWebhookTab, createDefaultWebhookConfig } from '../ReceiveWebhookTab';
 import { orgWebhookSettingsApi } from '@/api/orgWebhookSettingsApi';
@@ -74,10 +74,10 @@ describe('ReceiveWebhookTab', () => {
 
         expect(
             screen.getByText(
-                'This webhook is open: anyone who has the URL can trigger it. Keep the URL confidential.',
+                'This webhook uses an old unsigned configuration. Events are refused.',
             ),
         ).toBeInTheDocument();
-        await waitFor(() => expect(orgWebhookSettingsApi.get).toHaveBeenCalled());
+        expect(orgWebhookSettingsApi.get).not.toHaveBeenCalled();
     });
 
     it('does not show the banner for a verified mode', () => {
@@ -89,16 +89,16 @@ describe('ReceiveWebhookTab', () => {
             />,
         );
 
-        expect(screen.queryByText(/This webhook is open/)).not.toBeInTheDocument();
+        expect(screen.queryByText(/This webhook uses an old unsigned/)).not.toBeInTheDocument();
     });
 
-    it('enables the NONE option when the organization allows open webhooks', async () => {
+    it('disables NONE even if historical organization preference allows open webhooks', async () => {
         render(<ReceiveWebhookTab workflowId="wf-1" webhook={createDefaultWebhookConfig()} onChange={() => {}} />);
         openSecurity();
 
-        await waitFor(() => expect(orgWebhookSettingsApi.get).toHaveBeenCalled());
-        expect(screen.getByRole('radio', { name: /^None/ })).toBeEnabled();
-        expect(screen.queryByText(/Turned off for your organization/)).not.toBeInTheDocument();
+        expect(orgWebhookSettingsApi.get).not.toHaveBeenCalled();
+        expect(screen.getByRole('radio', { name: /^None/ })).toBeDisabled();
+        expect(screen.getByText(/Unavailable until secured admission/)).toBeInTheDocument();
     });
 
     it('disables the NONE option with an explanation when the organization disallows it', async () => {
@@ -106,17 +106,17 @@ describe('ReceiveWebhookTab', () => {
         render(<ReceiveWebhookTab workflowId="wf-1" webhook={createDefaultWebhookConfig()} onChange={() => {}} />);
         openSecurity();
 
-        expect(await screen.findByText(/Turned off for your organization/)).toBeInTheDocument();
+        expect(await screen.findByText(/Unavailable until secured admission/)).toBeInTheDocument();
         expect(screen.getByRole('radio', { name: /^None/ })).toBeDisabled();
         expect(screen.getByRole('radio', { name: /Signature/ })).toBeEnabled();
     });
 
-    it('fails closed when the organization setting cannot be read', async () => {
+    it('does not depend on a policy request to disable unsigned mode', async () => {
         vi.mocked(orgWebhookSettingsApi.get).mockRejectedValue(new Error('network'));
         render(<ReceiveWebhookTab workflowId="wf-1" webhook={createDefaultWebhookConfig()} onChange={() => {}} />);
         openSecurity();
 
-        expect(await screen.findByText(/Turned off for your organization/)).toBeInTheDocument();
+        expect(await screen.findByText(/Unavailable until secured admission/)).toBeInTheDocument();
         expect(screen.getByRole('radio', { name: /^None/ })).toBeDisabled();
     });
 

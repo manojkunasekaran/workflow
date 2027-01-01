@@ -2,7 +2,6 @@ package com.app.api.service.webhook;
 
 import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.exception.WebhookInboundException;
-import com.app.api.service.settings.OrgWebhookSettingsService;
 import com.app.common.entity.TriggerRegistration;
 import com.app.common.entity.WorkflowDefinition;
 import com.app.common.model.trigger.WebhookInboundConfig;
@@ -38,16 +37,13 @@ class WebhookEventVerifierTest {
     @Mock
     private EncryptionService encryptionService;
 
-    @Mock
-    private OrgWebhookSettingsService orgWebhookSettingsService;
-
     private WorkflowApiProperties properties;
     private WebhookEventVerifier verifier;
 
     @BeforeEach
     void setUp() {
         properties = new WorkflowApiProperties();
-        verifier = new WebhookEventVerifier(encryptionService, orgWebhookSettingsService, properties);
+        verifier = new WebhookEventVerifier(encryptionService, properties);
     }
 
     @Test
@@ -152,34 +148,31 @@ class WebhookEventVerifierTest {
     }
 
     @Test
-    void none_rejectedWhenOrganizationDisallowsOpenWebhooks() {
-        when(orgWebhookSettingsService.isOpenWebhooksAllowed(ORG_ID)).thenReturn(false);
-        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE)
-                .openAcceptedBy("user-1").openAcceptedAt(Instant.now()).build();
-
-        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
-                () -> verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound)));
-        assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
-        assertEquals(WebhookEventVerifier.VERIFICATION_FAILED, ex.getMessage());
+    void noneDeniedEvenWithHistoricalAcceptanceAndWithoutReadingSecret() {
+        for (WebhookInboundConfig inbound : new WebhookInboundConfig[]{
+                inbound(WebhookVerificationMode.NONE).openAcceptedBy("historical").openAcceptedAt(Instant.now()).build(),
+                inbound(WebhookVerificationMode.NONE).build()}) {
+            WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                    () -> verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound)));
+            assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
+            assertEquals(WebhookEventVerifier.VERIFICATION_FAILED, ex.getMessage());
+        }
+        verifyNoInteractions(encryptionService);
     }
 
     @Test
-    void none_rejectedWithoutRecordedAcceptance() {
-        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE).build();
-
-        WebhookInboundException ex = assertThrows(WebhookInboundException.class,
-                () -> verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound)));
-        assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
-        verifyNoInteractions(orgWebhookSettingsService);
-    }
-
-    @Test
-    void none_acceptedWhenOrganizationAllowsAndAcceptanceRecorded() {
-        when(orgWebhookSettingsService.isOpenWebhooksAllowed(ORG_ID)).thenReturn(true);
-        WebhookInboundConfig inbound = inbound(WebhookVerificationMode.NONE)
-                .openAcceptedBy("user-1").openAcceptedAt(Instant.now()).build();
-
-        verifier.verifyPost(new MockHttpServletRequest(), BODY, resolved(inbound));
+    void extremeSignedTimestampsCannotBypassReplayArithmetic() {
+        for (String timestamp : new String[]{Long.toString(Long.MIN_VALUE), Long.toString(Long.MAX_VALUE),
+                Long.toString(Instant.now().getEpochSecond() ^ Long.MIN_VALUE)}) {
+            MockHttpServletRequest request = new MockHttpServletRequest();
+            request.addHeader("X-Timestamp", timestamp);
+            request.addHeader("X-Signature", hmac(SECRET, (timestamp + ".").getBytes(StandardCharsets.UTF_8), BODY));
+            WebhookInboundConfig inbound = inbound(WebhookVerificationMode.HMAC_SHA256)
+                    .headerName("X-Signature").timestampHeaderName("X-Timestamp").secret(SECRET).build();
+            WebhookInboundException ex = assertThrows(WebhookInboundException.class,
+                    () -> verifier.verifyPost(request, BODY, resolved(inbound)));
+            assertEquals(HttpStatus.UNAUTHORIZED, ex.getStatus());
+        }
     }
 
     @Test

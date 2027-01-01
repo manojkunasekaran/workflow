@@ -262,13 +262,22 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(WebhookInboundException.class)
     public ResponseEntity<ApiErrorResponse> handleWebhookInbound(WebhookInboundException ex) {
         log.warn("Webhook inbound rejected");
+        String message = switch (ex.getStatus()) {
+            case NOT_FOUND -> "Webhook not found";
+            case UNAUTHORIZED, FORBIDDEN -> "Webhook verification failed";
+            case PAYLOAD_TOO_LARGE -> "Webhook payload too large";
+            case METHOD_NOT_ALLOWED -> "Webhook method not supported";
+            case SERVICE_UNAVAILABLE -> "Webhook unavailable";
+            default -> "Webhook request rejected";
+        };
         ApiErrorResponse response = ApiErrorResponse.builder()
                 .status(ResponseStatus.FAILURE)
                 .errorCode("WEBHOOK_INBOUND_REJECTED")
                 .error(ex.getStatus().getReasonPhrase())
-                .message(ex.getMessage())
+                .message(message)
                 .build();
-        return ResponseEntity.status(ex.getStatus()).body(response);
+        return ResponseEntity.status(ex.getStatus()).cacheControl(CacheControl.noStore())
+                .contentType(MediaType.APPLICATION_JSON).body(response);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

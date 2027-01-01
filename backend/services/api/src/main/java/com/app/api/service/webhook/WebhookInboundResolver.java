@@ -28,7 +28,8 @@ import java.util.Optional;
  *
  * <p>The token is the only addressing key on the public path. A workflow id is accepted only when
  * {@code workflow.api.webhook.allow-legacy-workflow-id-urls} is enabled, for a registration that has
- * no token yet, and never for open (NONE) webhooks. Every miss returns the same generic 404.
+ * no token yet, and never for open (NONE) webhooks. Unsigned execution is unavailable regardless of stored preference.
+ * Every miss returns the same generic 404.
  */
 @Component
 @RequiredArgsConstructor
@@ -50,7 +51,6 @@ public class WebhookInboundResolver {
 
         Optional<TriggerRegistration> byToken =
                 registrationRepository.findByCallbackTokenHash(callbackTokens.hash(presentedToken));
-        boolean legacy = byToken.isEmpty();
         TriggerRegistration registration = byToken.orElseGet(() -> resolveLegacy(presentedToken));
 
         if (registration.getStatus() == TriggerRegistrationStatus.ERROR) {
@@ -79,7 +79,10 @@ public class WebhookInboundResolver {
 
         WebhookInboundConfig inbound = resolveInboundConfig(trigger);
         WebhookInboundConfig effective = inbound != null ? inbound : WebhookInboundConfig.builder().build();
-        if (legacy && effective.effectiveVerificationMode() == WebhookVerificationMode.NONE) {
+        // Historical acceptance/organization flag is not current audited
+        // admission, quota or replay authority. Reject before reading a body
+        // or writing verification-failure lifecycle state.
+        if (effective.effectiveVerificationMode() == WebhookVerificationMode.NONE) {
             throw notFound();
         }
 
