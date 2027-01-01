@@ -1,6 +1,7 @@
 package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
+import com.app.api.config.AuthProperties;
 import com.app.api.dto.WorkflowAuditLogResponse;
 import com.app.api.service.WorkflowAuditService;
 import com.app.common.enums.WorkflowAuditAction;
@@ -27,9 +28,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(WorkflowAuditController.class)
+@WebMvcTest(value = WorkflowAuditController.class, properties = "workflow.auth.mode=demo")
 @AutoConfigureMockMvc(addFilters = false)
-@Import(GlobalExceptionHandler.class)
+@Import({GlobalExceptionHandler.class, AuthProperties.class})
 class WorkflowAuditControllerTest {
 
     @Autowired

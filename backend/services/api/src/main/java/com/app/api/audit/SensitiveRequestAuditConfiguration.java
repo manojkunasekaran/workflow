@@ -16,8 +16,13 @@ public class SensitiveRequestAuditConfiguration implements WebMvcConfigurer {
     private final SensitiveRequestAuditInterceptor interceptor;
     private final AtomicReference<CanonicalRequestAuditStore> store = new AtomicReference<>();
 
-    public SensitiveRequestAuditConfiguration(AuthProperties auth, ObjectProvider<MongoDatabaseFactory> factory) {
-        interceptor = new SensitiveRequestAuditInterceptor(auth, (route, actor, org, sessionDigest) -> {
+    public SensitiveRequestAuditConfiguration(ObjectProvider<AuthProperties> auth, ObjectProvider<MongoDatabaseFactory> factory) {
+        interceptor = new SensitiveRequestAuditInterceptor(() -> {
+            // MVC slices may omit the authentication component. Annotated handlers must
+            // still fail closed; unrelated controllers do not require this audit store.
+            AuthProperties properties = auth.getIfAvailable();
+            return properties == null ? null : properties.getMode();
+        }, (route, actor, org, sessionDigest) -> {
             // Resolve only when needed; no automatic DDL/startup dependency for unrelated routes.
             // One stable store/cache per API application, not one cache per HTTP request.
             CanonicalRequestAuditStore current = store.get();

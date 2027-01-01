@@ -17,12 +17,13 @@ import org.springframework.web.servlet.HandlerInterceptor;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /** Handler identity rather than raw URI matching prevents matrix/path normalization bypasses. */
 final class SensitiveRequestAuditInterceptor implements HandlerInterceptor {
     private static final Logger LOG = LoggerFactory.getLogger(SensitiveRequestAuditInterceptor.class);
     private static final String HANDOFF_ATTRIBUTE = SensitiveRequestAuditInterceptor.class.getName() + ".committed";
-    private final AuthProperties auth;
+    private final Supplier<AuthMode> authMode;
     private final Writer writer;
 
     @FunctionalInterface
@@ -33,7 +34,11 @@ final class SensitiveRequestAuditInterceptor implements HandlerInterceptor {
     private record CommittedHandoff(Route route) {}
 
     SensitiveRequestAuditInterceptor(AuthProperties auth, Writer writer) {
-        this.auth = Objects.requireNonNull(auth);
+        this(Objects.requireNonNull(auth)::getMode, writer);
+    }
+
+    SensitiveRequestAuditInterceptor(Supplier<AuthMode> authMode, Writer writer) {
+        this.authMode = Objects.requireNonNull(authMode);
         this.writer = Objects.requireNonNull(writer);
     }
 
@@ -45,8 +50,9 @@ final class SensitiveRequestAuditInterceptor implements HandlerInterceptor {
         response.setHeader("Cache-Control", "no-store");
         // Existing explicit local DEMO mode is outside the OAuth production audit boundary.
         // Not a configurable audit-disable switch within OAuth.
-        if (auth.getMode() == AuthMode.DEMO) return true;
-        if (auth.getMode() != AuthMode.OAUTH) return unavailable(response);
+        AuthMode mode = authMode.get();
+        if (mode == AuthMode.DEMO) return true;
+        if (mode != AuthMode.OAUTH) return unavailable(response);
 
         // Initial dispatch must commit. The servlet's internal async result redispatch
         // (e.g. SSE) reuses its own request marker, not client-controlled input.
