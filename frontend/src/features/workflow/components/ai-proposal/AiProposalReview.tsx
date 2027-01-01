@@ -2,7 +2,7 @@ import { useId } from 'react';
 import { Clock3, FileJson, LockKeyhole, Sparkles } from 'lucide-react';
 import { decodeProposalPreview, type ProposalPreviewState } from './proposalPreview';
 
-export function AiProposalReview({ state }: { state: ProposalPreviewState }) {
+export function AiProposalReview({ state, supplied = false }: { state: ProposalPreviewState; supplied?: boolean }) {
     const title = useId();
     const proposal = state.status === 'available' ? decodeProposalPreview(state.projection) : null;
     const unavailable = state.status === 'unavailable' || (state.status === 'available' && !proposal);
@@ -11,7 +11,7 @@ export function AiProposalReview({ state }: { state: ProposalPreviewState }) {
             <header className="space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
                     <Sparkles aria-hidden className="h-5 w-5 shrink-0" />
-                    <h2 id={title} className="text-xl font-semibold tracking-tight">AI workflow proposal</h2>
+                    <h2 id={title} className="text-xl font-semibold tracking-tight">{supplied ? 'Supplied workflow proposal' : 'AI workflow proposal'}</h2>
                     <span className="rounded-md border px-2 py-1 text-xs font-medium">Review only</span>
                 </div>
                 <p className="text-sm">Inspect the suggested steps before any future editing. Nothing is saved, published or executed here.</p>

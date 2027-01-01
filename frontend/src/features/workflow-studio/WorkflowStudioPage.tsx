@@ -1265,6 +1265,7 @@ export default function WorkflowStudioPage() {
                 isRunning={isRunning}
                 status={savedDefinition?.status}
                 publishedVersion={savedDefinition?.publishedVersion}
+                proposalDraftVersion={savedDefinition?.status === 'DRAFT' ? savedDefinition.draftVersion : undefined}
                 hasUnpublishedChanges={savedDefinition?.hasUnpublishedChanges}
                 isPublishing={isPublishing}
                 isUnpublishing={isUnpublishing}

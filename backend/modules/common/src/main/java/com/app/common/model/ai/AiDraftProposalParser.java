@@ -21,7 +21,7 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Dormant provider-neutral untrusted model output boundary. Only a very small sequential
+ * Provider-neutral untrusted proposal output boundary. Only a very small sequential
  * native-task skeleton is accepted. This is not a WorkflowDefinition, persisted draft,
  * execution/publish permission, provider integration, credential or tool interface.
  */

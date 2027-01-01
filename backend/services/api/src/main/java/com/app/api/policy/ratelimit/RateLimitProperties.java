@@ -56,6 +56,9 @@ public class RateLimitProperties {
         // Anonymous external TEST link reads must be keyed only by client IP, never raw bearer or slug.
         rules.add(new RateLimitRule("test-share-landing", List.of("/forms/public/test-share/landing/**"),
                 RateLimitKeyType.CLIENT_IP, 60, 60, Duration.ofMinutes(1)));
+        // Review validation is deliberately narrower than general API requests (no provider spend).
+        rules.add(new RateLimitRule("ai-proposal-validation", List.of("/workflows/*/ai-proposal-validation"),
+                RateLimitKeyType.SESSION_OR_CLIENT_IP, 20, 20, Duration.ofMinutes(1)));
         rules.add(new RateLimitRule("api",
                 List.of("/**"),
                 RateLimitKeyType.SESSION_OR_CLIENT_IP, 600, 600, Duration.ofMinutes(1)));

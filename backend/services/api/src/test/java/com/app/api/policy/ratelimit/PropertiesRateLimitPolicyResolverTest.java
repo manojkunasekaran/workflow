@@ -24,6 +24,12 @@ class PropertiesRateLimitPolicyResolverTest {
         assertEquals("sign-in", resolver.resolveForPath("/auth/demo/sign-in").orElseThrow().getName());
         assertEquals("webhook", resolver.resolveForPath("/webhook-events/abc/x").orElseThrow().getName());
         assertEquals("api", resolver.resolveForPath("/workflows").orElseThrow().getName());
+        var review = resolver.resolveForPath("/workflows/wf-1/ai-proposal-validation").orElseThrow();
+        assertEquals("ai-proposal-validation", review.getName());
+        assertEquals(RateLimitKeyType.SESSION_OR_CLIENT_IP, review.getKeyType());
+        assertEquals(20, review.getCapacity());
+        assertEquals(20, review.getRefillTokens());
+        assertEquals(Duration.ofMinutes(1), review.getRefillPeriod());
         var share = resolver.resolveForPath("/forms/public/test-share/landing/intake").orElseThrow();
         assertEquals("test-share-landing", share.getName());
         assertEquals(RateLimitKeyType.CLIENT_IP, share.getKeyType());

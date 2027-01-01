@@ -8,6 +8,9 @@ import com.mongodb.client.model.IndexOptions;
 import org.bson.Document;
 import org.bson.types.ObjectId;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.mongodb.core.SimpleMongoClientDatabaseFactory;
+
+import java.nio.charset.StandardCharsets;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -129,6 +132,58 @@ class AiReviewMetadataPreflightMongoIT {
                 assertEquals(DENIED_OR_UNAVAILABLE,preflight.inspect(context,actor,request));
                 sessions.replaceOne(eq("_id",sessionHash),sessionRow);
                 assertEquals(MATCHED_METADATA_NOT_AUTHORIZED,preflight.inspect(context,actor,request));
+                // The new HTTP-facing store validates a caller-supplied skeleton only.
+                // Same factory/client, current scope and draft version, no credential or grant.
+                var validator = new AiProposalValidationStore(client,
+                        new SimpleMongoClientDatabaseFactory(client, dbName), Clock.fixed(now, ZoneOffset.UTC));
+                byte[] supplied = ("{\"schemaVersion\":1,\"trigger\":\"MANUAL\",\"tasks\":["
+                        + "{\"taskId\":\"step_1\",\"nextTaskId\":null,\"type\":\"WAIT\",\"parameters\":{\"duration\":1000}}]}")
+                        .getBytes(StandardCharsets.UTF_8);
+                byte[] malformed = "{\"schemaVersion\":1,\"schemaVersion\":1}".getBytes(StandardCharsets.UTF_8);
+                var accepted = assertInstanceOf(AiProposalValidationStore.Validated.class,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                assertEquals("WAIT", accepted.projection().tasks().getFirst().type());
+                assertEquals(AiProposalValidationStore.Invalid.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, malformed));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 8, malformed));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, "foreign-org", sessionHash, workflow.toHexString(), 7, supplied));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(new ObjectId(), org, sessionHash, workflow.toHexString(), 7, supplied));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, new ObjectId().toHexString(), 7, malformed));
+
+                credentials.updateOne(eq("_id",credential),set("connectionStatus","UNKNOWN"));
+                // A local schema validation does not select/decrypt or authorize a BYOK key.
+                assertInstanceOf(AiProposalValidationStore.Validated.class,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                credentials.replaceOne(eq("_id",credential),credentialRow);
+                workflows.insertOne(new Document(workflowRow).append("_id",workflow.toHexString()));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                workflows.deleteOne(eq("_id",workflow.toHexString()));
+                workflows.updateOne(eq("_id",workflow),set("status","PUBLISHED"));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                workflows.replaceOne(eq("_id",workflow),workflowRow);
+                members.updateOne(eq("_id",member),set("role","MEMBER"));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, malformed));
+                members.updateOne(eq("_id",member),set("role","ORGANIZATION_ADMIN"));
+                sessions.updateOne(eq("_id",sessionHash),set("expiresAt",Date.from(now)));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                sessions.replaceOne(eq("_id",sessionHash),sessionRow);
+                // OIDC grant provenance is checked by the reused source authority.
+                sessions.updateOne(eq("_id",sessionHash),set("authenticationGrantEpoch","00000000-0000-0000-0000-000000000002"));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                sessions.replaceOne(eq("_id",sessionHash),sessionRow);
+                sessions.updateOne(eq("_id",sessionHash),set("authenticationProtocol","LEGACY"));
+                assertEquals(AiProposalValidationStore.Denied.INSTANCE,
+                        validator.validate(owner, org, sessionHash, workflow.toHexString(), 7, supplied));
+                sessions.replaceOne(eq("_id",sessionHash),sessionRow);
                 assertEquals(workflowRow,workflows.find(eq("_id",workflow)).first());
                 assertEquals(credentialRow,credentials.find(eq("_id",credential)).first());
                 assertEquals(0,guards.countDocuments());

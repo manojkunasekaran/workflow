@@ -23,6 +23,7 @@ import {
 import { Hint } from '@/components/ui/hint';
 import { PageHeader } from '@/layouts/PageHeader';
 import { Button } from '@/components/ui/button';
+import { AiProposalValidationEntry } from '@/features/workflow/components/ai-proposal/AiProposalValidationEntry';
 import { StatusBadge } from '@/components/ui/status-badge';
 import { cn } from '@/lib/utils';
 import {
@@ -56,6 +57,7 @@ interface StudioHeaderProps {
     isRunning: boolean;
     status?: WorkflowStatus;
     publishedVersion?: number | null;
+    proposalDraftVersion?: number;
     hasUnpublishedChanges?: boolean;
     isPublishing?: boolean;
     isUnpublishing?: boolean;
@@ -83,6 +85,7 @@ export function StudioHeader({
     isRunning,
     status,
     publishedVersion,
+    proposalDraftVersion,
     hasUnpublishedChanges = false,
     isPublishing = false,
     isUnpublishing = false,
@@ -236,6 +239,10 @@ export function StudioHeader({
                     )}
                 </span>
             </Button>
+            {workflowId && effectiveStatus === 'DRAFT' && publishedVersion == null
+                && proposalDraftVersion != null && !isDirty && !isBusy ? (
+                    <AiProposalValidationEntry workflowId={workflowId} draftVersion={proposalDraftVersion} />
+                ) : null}
             {showFormSubmissions && onOpenFormSubmissions ? (
                 <Button
                     data-testid="form-submissions-btn"

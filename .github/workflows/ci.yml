@@ -212,6 +212,9 @@ jobs:
       - name: Strict lint for guarded manual unpublish UX
         run: yarn eslint src/api/workflowApi.ts src/types/api.ts src/features/workflow-studio/UnpublishWorkflowDialog.tsx src/features/workflow-studio/__tests__/workflowVersioningApi.test.ts --max-warnings 0
 
+      - name: Strict lint for Studio proposal review entry
+        run: yarn eslint src/features/workflow-studio/StudioHeader.tsx src/features/workflow-studio/__tests__/StudioHeader.test.tsx --max-warnings 0
+
       - name: Type-check and build
         run: yarn build
 

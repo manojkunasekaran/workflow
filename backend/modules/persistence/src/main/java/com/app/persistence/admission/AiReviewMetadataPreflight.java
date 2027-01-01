@@ -5,6 +5,8 @@ import com.app.common.entity.ConnectionStatus;
 import com.app.common.entity.CredentialScope;
 import com.app.common.enums.WorkflowStatus;
 import com.app.common.model.ai.AiReviewAuthority;
+import com.app.common.model.ai.AiDraftProposalParser;
+import com.app.common.model.ai.AiProposalPreviewProjection;
 import com.mongodb.ReadConcern;
 import com.mongodb.ReadPreference;
 import com.mongodb.WriteConcern;
@@ -19,6 +21,7 @@ import org.bson.types.ObjectId;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -27,10 +30,11 @@ import static com.mongodb.client.model.Filters.*;
 import static com.mongodb.client.model.Projections.include;
 
 /**
- * Dormant migration/preflight reader of the actual mapped source. No authorization,
- * grant, bean, API, provider call, credentials, full graph, or source write. The
- * current product has no coordinated draft/credential epochs or review grant.
- * Even an exact metadata match is permanently non-authorizing in this version.
+ * Mapped source preflight for proposal review. No provider authorization, grant,
+ * provider call, credential values, full graph or source write. The current product
+ * has no coordinated draft/credential epochs or AI review grant. An exact metadata
+ * match cannot authorize provider invocation; the local validation operation only
+ * returns a closed projection of the caller-supplied skeleton.
  */
 final class AiReviewMetadataPreflight {
     enum Result { DENIED_OR_UNAVAILABLE, MATCHED_METADATA_NOT_AUTHORIZED }
@@ -69,19 +73,8 @@ final class AiReviewMetadataPreflight {
 
     private boolean matches(ClientSession session, SourceAuthorityPreparation.BoundContext context,
                             AiReviewAuthority.Actor actor, AiReviewAuthority.Request request, Instant now) {
-        // Actual bounded current OAuth/session/org membership check. This restricts
-        // the first future slice to non-platform organization administrators; it
-        // is NOT yet an explicit AI permission or proof of coordinated auth.
-        if (!source.hasCurrentOrganizationAdmin(session,context,now)) return false;
+        if (!matchesDraft(session,context,request.workflowId(),request.draftVersion(),now)) return false;
         String org=actor.organizationId(), owner=actor.userId();
-
-        // Mongo projection intentionally excludes workflow tasks, name, inputs,
-        // layout, secret-bearing values and credential fields/maps/decryption.
-        Document draft=mapped(session,CollectionNames.WORKFLOW_DEFINITIONS,request.workflowId(),org,
-                "_id","organizationId","status","draftVersion","publishedVersion");
-        if (draft==null || !WorkflowStatus.DRAFT.name().equals(draft.get("status"))
-                || draft.get("publishedVersion")!=null
-                || !Integer.valueOf(request.draftVersion()).equals(draft.get("draftVersion"))) return false;
 
         Document credential=mapped(session,CollectionNames.INTEGRATION_CREDENTIALS,request.credentialId(),org,
                 "_id","organizationId","userId","credentialScope","connectorId","connectionStatus");
@@ -91,6 +84,48 @@ final class AiReviewMetadataPreflight {
                 // Same six exact connector IDs as the existing runtime binding, including azure_openai.
                 // Connection metadata does not prove key usability or provider authority.
                 && request.provider().name().toLowerCase(Locale.ROOT).equals(credential.get("connectorId"));
+    }
+
+    /**
+     * Validate a supplied skeleton only. No credential selection, provider call, authority
+     * ticket, graph read, source change or application. Parsing occurs in the same bounded
+     * read-only transaction as the current draft/session/organization-role observation.
+     */
+    AiProposalValidationStore.Result validateDraft(SourceAuthorityPreparation.BoundContext context,
+                                                   String workflowId, int draftVersion, byte[] proposal) {
+        if (context == null || workflowId == null || !workflowId.matches("[A-Za-z0-9_-]{1,128}")
+                || !canonical(workflowId) || draftVersion < 1 || proposal == null
+                || proposal.length > AiDraftProposalParser.Limits.defaults().maxBytes()) {
+            return AiProposalValidationStore.Denied.INSTANCE;
+        }
+        // Caller cannot mutate the bounded request bytes during the transaction.
+        byte[] bounded = proposal.clone();
+        try {
+            var result = transactions.run((session, now) -> {
+                if (!matchesDraft(session, context, workflowId, draftVersion, now))
+                    return (AiProposalValidationStore.Result) AiProposalValidationStore.Denied.INSTANCE;
+                return new AiDraftProposalParser(AiDraftProposalParser.Limits.defaults()).parse(bounded)
+                        .flatMap(AiProposalPreviewProjection::fromCandidate)
+                        .<AiProposalValidationStore.Result>map(AiProposalValidationStore.Validated::new)
+                        .orElse(AiProposalValidationStore.Invalid.INSTANCE);
+            });
+            return result instanceof AdmissionTransactionRunner.Committed<?> committed
+                    && committed.value() instanceof AiProposalValidationStore.Result validated
+                    ? validated : AiProposalValidationStore.Denied.INSTANCE;
+        } finally {
+            Arrays.fill(bounded, (byte) 0);
+        }
+    }
+
+    private boolean matchesDraft(ClientSession session, SourceAuthorityPreparation.BoundContext context,
+                                 String workflowId, int draftVersion, Instant now) {
+        // This is only a coherent snapshot, not a grant or a revocation fence.
+        if (!source.hasCurrentOrganizationAdmin(session,context,now)) return false;
+        Document draft=mapped(session,CollectionNames.WORKFLOW_DEFINITIONS,workflowId,context.organization(),
+                "_id","organizationId","status","draftVersion","publishedVersion");
+        return draft!=null && WorkflowStatus.DRAFT.name().equals(draft.get("status"))
+                && draft.get("publishedVersion")==null
+                && Integer.valueOf(draftVersion).equals(draft.get("draftVersion"));
     }
 
     private Document mapped(ClientSession session,String collection,String id,String org,String... fields) {

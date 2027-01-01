@@ -12,6 +12,11 @@ vi.mock('@/auth/authStore', () => ({
     useAuthStore: (selector: (state: { me: null }) => unknown) => selector({ me: null }),
 }));
 
+vi.mock('@/features/workflow/components/ai-proposal/AiProposalValidationEntry', () => ({
+    AiProposalValidationEntry: ({ workflowId, draftVersion }: { workflowId: string; draftVersion: number }) =>
+        <span data-testid="proposal-validation-entry">{workflowId}:{draftVersion}</span>,
+}));
+
 function renderHeader(props: Partial<React.ComponentProps<typeof StudioHeader>> = {}) {
     return render(
         <MemoryRouter>
@@ -42,6 +47,20 @@ function renderHeader(props: Partial<React.ComponentProps<typeof StudioHeader>> 
 
 describe('StudioHeader', () => {
     afterEach(cleanup);
+
+    it('mounts proposal review only for an idle clean persisted never-published draft', () => {
+        renderHeader({ proposalDraftVersion: 7 });
+        expect(screen.getByTestId('proposal-validation-entry')).toHaveTextContent('wf-1:7');
+        cleanup();
+        for (const blocked of [
+            { isDirty: true }, { isSaving: true }, { workflowId: null },
+            { status: 'PUBLISHED' as const, publishedVersion: 2 },
+        ]) {
+            renderHeader({ proposalDraftVersion: 7, ...blocked });
+            expect(screen.queryByTestId('proposal-validation-entry')).not.toBeInTheDocument();
+            cleanup();
+        }
+    });
 
     it('[Happy] renders Draft status badge and enables History & Publish for saved draft', () => {
         const onPublish = vi.fn();

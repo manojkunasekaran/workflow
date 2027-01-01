@@ -7,9 +7,9 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Dormant outbound review DTO, constructed from a parser-owned Candidate, never
- * raw model JSON. This is not an inbound deserializer, permission or workflow.
- * A future authorized controller must independently verify context and revision.
+ * Outbound review DTO, constructed from a parser-owned Candidate, never raw model JSON.
+ * This is not an inbound deserializer, permission or workflow. A caller must independently
+ * verify the context and current revision; supplied-proposal validation does not grant AI use.
  */
 public final class AiProposalPreviewProjection {
     private AiProposalPreviewProjection() {}
