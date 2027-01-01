@@ -78,7 +78,11 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
             return execs.is2xx() && execs.path("content").size() >= 1;
         });
 
-        String execId = client.get("/rest/executions?page=0&size=20").str("content[0].id");
+        E2eResponse history = client.get("/rest/executions?page=0&size=20");
+        assertEquals(200, history.status(), history.body());
+        JsonNode historyRow = history.path("content").get(0);
+        assertHistoryProjection(historyRow);
+        String execId = historyRow.path("id").asText();
         E2eResponse settled = awaitExecutionTerminalOrPaused(client, execId, Duration.ofSeconds(5));
         assertEquals("COMPLETED", settled.str("status"));
         assertEquals(1, settled.intVal("workflowVersion"));
@@ -399,7 +403,8 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
 
         E2eResponse exec = client.get("/rest/executions?page=0&size=10");
         assertEquals(1, exec.intVal("content[0].workflowVersion"));
-        assertEquals("live-v1", exec.str("content[0].taskOutputs.t1.result"));
+        assertEquals(200, exec.status(), exec.body());
+        assertEquals("live-v1", historyDetail(exec.path("content").get(0)).str("taskOutputs.t1.result"));
     }
 
     @Test
@@ -482,11 +487,12 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
         boolean sawPinnedV1 = false;
         boolean sawDraftNull = false;
         for (JsonNode ex : content) {
+            E2eResponse detail = historyDetail(ex);
             if (ex.path("workflowVersion").isInt() && ex.path("workflowVersion").asInt() == 1) {
-                assertEquals("published-v1", ex.path("taskOutputs").path("t1").path("result").asText());
+                assertEquals("published-v1", detail.str("taskOutputs.t1.result"));
                 sawPinnedV1 = true;
             } else if (ex.path("workflowVersion").isNull()) {
-                assertEquals("dirty-draft-v2", ex.path("taskOutputs").path("t1").path("result").asText());
+                assertEquals("dirty-draft-v2", detail.str("taskOutputs.t1.result"));
                 sawDraftNull = true;
             }
         }
@@ -725,13 +731,33 @@ class WorkflowTriggerAndEnginePinningE2E extends E2eTestBase {
                     if (legacyWfId.equals(ex.path("workflowDefinitionId").asText())
                             && "COMPLETED".equals(ex.path("status").asText())) {
                         assertEquals(1, ex.path("workflowVersion").asInt());
-                        assertEquals("legacy-ok", ex.path("taskOutputs").path("legacy_t1").path("result").asText());
+                        assertEquals("legacy-ok", historyDetail(ex).str("taskOutputs.legacy_t1.result"));
                         return true;
                     }
                 }
                 return false;
             });
         }
+    }
+
+    private void assertHistoryProjection(JsonNode row) {
+        assertNotNull(row);
+        assertFalse(row.has("triggerInputs"), "History must not include raw trigger inputs");
+        assertFalse(row.has("taskOutputs"), "History must not include raw task outputs");
+        assertFalse(row.has("organizationId"), "History must not include tenant identifiers");
+        assertTrue(row.path("id").isTextual() && !row.path("id").asText().isBlank());
+        for (JsonNode task : row.path("taskExecutionSummaries")) {
+            assertFalse(task.has("taskExecutionId"), "History must not include task execution IDs");
+        }
+    }
+
+    private E2eResponse historyDetail(JsonNode row) {
+        assertHistoryProjection(row);
+        E2eResponse detail = client.get("/rest/executions/" + row.path("id").asText());
+        assertEquals(200, detail.status(), detail.body());
+        assertEquals(row.path("id"), detail.path("id"));
+        assertEquals(row.path("workflowVersion"), detail.path("workflowVersion"));
+        return detail;
     }
 
     private String extractWebhookCallbackPath(E2eApiClient targetClient, String wfId) {

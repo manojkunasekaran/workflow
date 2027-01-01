@@ -217,7 +217,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
         // for the next test; otherwise its final save can resurrect a prior-test row.
         E2eResponse settled = awaitSettledWebhookExecutions(wfId, 1, "prior accepted webhook settles");
         assertEquals(1, settled.intVal("content[0].workflowVersion"));
-        assertEquals("v1-wh", settled.str("content[0].taskOutputs.t1.result"));
+        assertEquals("v1-wh", historyDetail(settled.path("content").get(0)).str("taskOutputs.t1.result"));
     }
 
     @Test
@@ -244,7 +244,8 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
 
         E2eResponse exec = client.get("/rest/executions?page=0&size=5");
         assertEquals(1, exec.intVal("content[0].workflowVersion"));
-        assertEquals("prod-v1", exec.str("content[0].taskOutputs.t1.result"));
+        assertEquals(200, exec.status(), exec.body());
+        assertEquals("prod-v1", historyDetail(exec.path("content").get(0)).str("taskOutputs.t1.result"));
     }
 
     @Test
@@ -388,7 +389,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
 
         E2eResponse first = awaitSettledWebhookExecutions(wfId, 1, "v1 webhook execution settles");
         assertEquals(1, first.intVal("content[0].workflowVersion"));
-        assertEquals("v1-payload", first.str("content[0].taskOutputs.t1.result"));
+        assertEquals("v1-payload", historyDetail(first.path("content").get(0)).str("taskOutputs.t1.result"));
 
         // Publish v2 -> future webhooks cut over to v2
         assertTrue(publishWorkflow(client, wfId, "v2 cutover").is2xx());
@@ -398,7 +399,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
 
         E2eResponse latest = awaitSettledWebhookExecutions(wfId, 2, "v2 webhook execution settles");
         assertEquals(2, latest.intVal("content[0].workflowVersion"));
-        assertEquals("v2-payload", latest.str("content[0].taskOutputs.t1.result"));
+        assertEquals("v2-payload", historyDetail(latest.path("content").get(0)).str("taskOutputs.t1.result"));
 
         // Unpublish -> rejects inbound webhooks while retaining version snapshots & audit logs
         assertTrue(unpublishWorkflow(client, wfId, "sunset").is2xx());
@@ -407,6 +408,26 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
                 Map.of("X-Webhook-Signature", computeHmacSha256Hex(secret, body3)), Map.of(), false);
         assertTrue(afterUnpub.status() >= 400);
         assertEquals(2, client.get("/rest/workflows/" + wfId + "/versions").path("content").size());
+    }
+
+    private void assertHistoryProjection(JsonNode row) {
+        assertNotNull(row);
+        assertFalse(row.has("triggerInputs"), "History must not include raw trigger inputs");
+        assertFalse(row.has("taskOutputs"), "History must not include raw task outputs");
+        assertFalse(row.has("organizationId"), "History must not include tenant identifiers");
+        assertTrue(row.path("id").isTextual() && !row.path("id").asText().isBlank());
+        for (JsonNode task : row.path("taskExecutionSummaries")) {
+            assertFalse(task.has("taskExecutionId"), "History must not include task execution IDs");
+        }
+    }
+
+    private E2eResponse historyDetail(JsonNode row) {
+        assertHistoryProjection(row);
+        E2eResponse detail = client.get("/rest/executions/" + row.path("id").asText());
+        assertEquals(200, detail.status(), detail.body());
+        assertEquals(row.path("id"), detail.path("id"));
+        assertEquals(row.path("workflowVersion"), detail.path("workflowVersion"));
+        return detail;
     }
 
     /** Keep the org-wide cardinality assertion: filtering away resurrected rows hides isolation failures. */
@@ -424,6 +445,7 @@ class WorkflowCrossFeatureAndScenariosE2E extends E2eTestBase {
                             || !"COMPLETED".equals(row.path("status").asText())) {
                         return false;
                     }
+                    assertHistoryProjection(row);
                 }
                 return true;
             });

@@ -2,6 +2,7 @@ package com.app.tests.e2e.support;
 
 import com.app.common.entity.WorkflowAuditLog;
 import com.app.common.entity.WorkflowExecution;
+import com.app.common.model.ExecutionListSummary;
 import com.app.common.constant.WorkflowExecutionStatus;
 import com.app.common.entity.WorkflowVersion;
 import com.app.common.enums.WorkflowAuditAction;
@@ -208,6 +209,11 @@ public class InMemoryMongoRepositoryFactory {
                     store.put(args[0], updated);
                     return 1L;
                 }
+            }
+
+            // Test-only history projection.
+            if ("findHistorySummaries".equals(name) && entityClass == WorkflowExecution.class) {
+                return findHistorySummaries((String) args[0], (Pageable) args[1]);
             }
 
             // Standard CrudRepository / ListCrudRepository / PagingAndSortingRepository / MongoRepository methods
@@ -605,6 +611,37 @@ public class InMemoryMongoRepositoryFactory {
                 return deepCopyList(matches);
             }
             return matches.isEmpty() ? null : deepCopy(matches.get(0));
+        }
+
+        private Page<ExecutionListSummary> findHistorySummaries(String organizationId, Pageable pageable) {
+            Objects.requireNonNull(organizationId);
+            Objects.requireNonNull(pageable);
+            if (pageable.isUnpaged()) throw new IllegalArgumentException("History requires pagination");
+            synchronized (store) {
+                List<Object> matches = new ArrayList<>();
+                for (Object value : store.values()) {
+                    WorkflowExecution execution = (WorkflowExecution) value;
+                    if (organizationId.equals(execution.getOrganizationId()) && execution.getTargetTaskId() == null) {
+                        matches.add(execution);
+                    }
+                }
+                applySort(matches, pageable.getSort(), idField, seqById);
+                int total = matches.size();
+                int start = (int) Math.min(pageable.getOffset(), total);
+                int end = (int) Math.min((long) start + pageable.getPageSize(), total);
+                List<ExecutionListSummary> content = matches.subList(start, end).stream()
+                        .map(value -> (WorkflowExecution) value)
+                        .map(execution -> new ExecutionListSummary(execution.getId(), execution.getWorkflowId(),
+                                execution.getWorkflowDefinitionId(), execution.getWorkflowVersion(),
+                                execution.getTriggeredBy(), execution.getStatus(), execution.getStartTime(),
+                                execution.getEndTime(), execution.getCurrentTaskId(), execution.getNextTaskId(),
+                                execution.getTaskExecutionSummaries() == null ? List.of()
+                                        : execution.getTaskExecutionSummaries().stream()
+                                                .map(task -> new ExecutionListSummary.TaskSummary(
+                                                        task.getTaskDefinitionId(), task.getStatus())).toList()))
+                        .toList();
+                return new PageImpl<>(content, pageable, total);
+            }
         }
 
         private Page<Object> toPage(List<Object> items, Pageable pageable, Sort fallbackSort) {
