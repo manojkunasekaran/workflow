@@ -277,7 +277,11 @@ public class GlobalExceptionHandler {
                 .message(message)
                 .build();
         return ResponseEntity.status(ex.getStatus()).cacheControl(CacheControl.noStore())
-                .contentType(MediaType.APPLICATION_JSON).body(response);
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Referrer-Policy", "no-referrer")
+                .header("Cross-Origin-Resource-Policy", "same-origin")
+                .body(response);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

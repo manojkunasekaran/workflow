@@ -29,6 +29,8 @@ public class McpToolInvocationService {
     private final WorkflowApiProperties apiProperties;
 
     public McpToolCallResponse invoke(McpToolCatalogService.ResolvedMcpTool resolved, Map<String, Object> arguments) {
+        // Do not inspect arguments or attempt either execution mode when admission is unavailable.
+        executionService.requireLegacyRootIngressAvailable();
         WorkflowDefinition definition = resolved.definition();
         McpTriggerConfig mcp = definition.getTrigger().getMcp();
         Map<String, VariableValue> inputs = convertArguments(arguments, definition.getInputs());

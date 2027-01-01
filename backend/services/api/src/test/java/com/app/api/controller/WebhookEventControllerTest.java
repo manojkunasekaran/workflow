@@ -132,7 +132,7 @@ class WebhookEventControllerTest {
     @Test
     void getChallengeUsesToken() throws Exception {
         WebhookInboundResolver.ResolvedWebhookInbound resolved = resolvedWebhook("wf-1");
-        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(inboundResolver.resolveChallenge("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
                 .thenReturn(org.springframework.http.ResponseEntity.ok().contentType(MediaType.TEXT_PLAIN).body("echo"));
 
@@ -146,7 +146,7 @@ class WebhookEventControllerTest {
         resolved.getInbound().setChallengeQueryParam("challenge");
         var real = new WebhookEventVerifier(mock(EncryptionService.class),
                 new WorkflowApiProperties());
-        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(inboundResolver.resolveChallenge("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
                 .thenAnswer(call -> real.handleChallengeGet(call.getArgument(0), call.getArgument(1)));
         String echo = "<script>alert(1)</script> ©";
@@ -167,7 +167,7 @@ class WebhookEventControllerTest {
         resolved.getInbound().setChallengeResponseField("echo");
         var real = new WebhookEventVerifier(mock(EncryptionService.class),
                 new WorkflowApiProperties());
-        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(inboundResolver.resolveChallenge("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
                 .thenAnswer(call -> real.handleChallengeGet(call.getArgument(0), call.getArgument(1)));
         String echo = "<script>alert(1)</script>\"\\\n";
@@ -183,7 +183,7 @@ class WebhookEventControllerTest {
     @Test
     void controllerRejectsUnexpectedHtmlVerifierResponseInsteadOfReflectingIt() throws Exception {
         var resolved = resolvedWebhook("wf-1");
-        when(inboundResolver.resolve("tok-1")).thenReturn(resolved);
+        when(inboundResolver.resolveChallenge("tok-1")).thenReturn(resolved);
         when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
                 .thenReturn(org.springframework.http.ResponseEntity.ok().contentType(MediaType.TEXT_HTML)
                         .body("<script>private</script>"));
@@ -192,6 +192,27 @@ class WebhookEventControllerTest {
                 .andExpect(content().contentType(new MediaType("text", "plain", StandardCharsets.UTF_8)))
                 .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(content().string("Webhook challenge unavailable."));
+    }
+
+    @Test
+    void controllerDoesNotForwardUnexpectedRedirectOrServiceHeaders() throws Exception {
+        var resolved = resolvedWebhook("wf-1");
+        when(inboundResolver.resolveChallenge("tok-1")).thenReturn(resolved);
+        when(eventVerifier.handleChallengeGet(any(), eq(resolved.getInbound())))
+                .thenReturn(org.springframework.http.ResponseEntity.status(HttpStatus.FOUND)
+                        .header("Location", "https://example.invalid/redirect")
+                        .contentType(MediaType.TEXT_PLAIN).body("private"));
+        mockMvc.perform(get("/webhook-events/tok-1").accept(MediaType.TEXT_HTML))
+                .andExpect(status().isInternalServerError())
+                .andExpect(header().doesNotExist("Location"))
+                .andExpect(header().string("Referrer-Policy", "no-referrer"))
+                .andExpect(header().string("Cross-Origin-Resource-Policy", "same-origin"))
+                .andExpect(header().string("Content-Security-Policy",
+                        "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string("Cache-Control", "no-store"))
+                .andExpect(content().string("Webhook challenge unavailable."));
+        verify(inboundExecutionService, never()).processInbound(any(), any());
     }
 
     private WebhookInboundResolver.ResolvedWebhookInbound resolvedWebhook(String workflowId) {

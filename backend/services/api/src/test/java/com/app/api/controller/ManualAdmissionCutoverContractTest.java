@@ -1,7 +1,10 @@
 package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
+import com.app.api.config.AuthProperties;
+import com.app.api.config.properties.DemoRootAdmissionFixture;
 import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.common.auth.AuthMode;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
 import com.app.api.dto.TestNodeRequest;
@@ -30,7 +33,12 @@ import com.app.api.service.organization.OrganizationAccess;
 import com.app.api.service.webhook.WebhookOpenModeGuard;
 import com.app.api.validation.WorkflowDefinitionValidator;
 import com.app.common.constant.ExecutionType;
+import com.app.common.auth.OrganizationRole;
+import com.app.common.entity.AuthSession;
+import com.app.common.entity.OrganizationMembership;
+import com.app.common.entity.UserAccount;
 import com.app.common.entity.WorkflowDefinition;
+import com.app.persistence.entity.FormRegistrationEntity;
 import com.app.common.entity.WorkflowExecution;
 import com.app.common.model.trigger.TriggerType;
 import com.app.common.model.trigger.WebhookInboundConfig;
@@ -42,10 +50,13 @@ import org.bson.types.ObjectId;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -69,7 +80,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 class ManualAdmissionCutoverContractTest {
 
-    private final WorkflowApiProperties properties = new WorkflowApiProperties();
+    private final WorkflowApiProperties properties = DemoRootAdmissionFixture.properties();
     private final WorkflowExecutionRepository executions = mock(WorkflowExecutionRepository.class);
     private final WorkflowDefinitionRepository definitions = mock(WorkflowDefinitionRepository.class);
     private final WorkflowTaskExecutionRepository tasks = mock(WorkflowTaskExecutionRepository.class);
@@ -203,7 +214,7 @@ class ManualAdmissionCutoverContractTest {
     }
 
     @Test
-    void legacyDefaultPreservesExistingManualCreationPath() throws Exception {
+    void explicitDemoPreservesExistingManualCreationPath() throws Exception {
         assertThat(properties.getExecution().getManualAdmissionMode()).isEqualTo(LEGACY);
         when(organizations.requireOrganizationId()).thenReturn("org-a");
         when(definitions.findByIdAndOrganizationId("wf", "org-a"))
@@ -260,7 +271,19 @@ class ManualAdmissionCutoverContractTest {
             assertThat(context).hasNotFailed();
             assertThat(context.getBean(WorkflowApiProperties.class).getExecution().getManualAdmissionMode())
                     .isEqualTo(LEGACY);
+            assertThat(context.getBean(WorkflowApiProperties.class).getExecution().legacyRootIngressAvailable()).isFalse();
         });
+        runner.withPropertyValues("workflow.auth.mode=demo", "workflow.api.execution.root-admission-mode=LEGACY")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(WorkflowApiProperties.class).getExecution().legacyRootIngressAvailable()).isTrue();
+                });
+        runner.withPropertyValues("workflow.auth.mode=oauth", "workflow.api.execution.root-admission-mode=LEGACY")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(WorkflowApiProperties.class).getExecution().legacyRootIngressAvailable()).isFalse();
+                });
+        assertThat(new WorkflowApiProperties().getExecution().legacyRootIngressAvailable()).isFalse();
         runner.withPropertyValues("workflow.api.execution.manual-admission-mode=DURABLE_REQUIRED")
                 .run(context -> {
                     assertThat(context).hasNotFailed();
@@ -280,9 +303,10 @@ class ManualAdmissionCutoverContractTest {
     }
 
 
-    @Test
-    void globalRequiredDeniesEveryApiRootOverloadBeforeWork() {
-        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void globalRequiredDeniesEveryApiRootOverloadBeforeWork(boolean oauth) {
+        requireDurableAdmission(oauth);
         for (TriggerType source : TriggerType.values()) {
             for (ExecutionType type : ExecutionType.values()) {
                 assertThrows(RootAdmissionUnavailableException.class,
@@ -302,9 +326,10 @@ class ManualAdmissionCutoverContractTest {
         assertNoExecutionWork();
     }
 
-    @Test
-    void globalRequiredHttpAndTemporaryDraftRetryAreFixedAndNoStore() throws Exception {
-        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void globalRequiredHttpAndTemporaryDraftRetryAreFixedAndNoStore(boolean oauth) throws Exception {
+        requireDurableAdmission(oauth);
         mvc.perform(post("/executions/wf-private").accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(header().string("Cache-Control", "no-store"))
@@ -325,9 +350,10 @@ class ManualAdmissionCutoverContractTest {
         verifyNoInteractions(integrations, insights, snapshotMapper, validator, triggers, forms, webhookGuard, audit);
     }
 
-    @Test
-    void productionPollReprocessFormLandingAndVerifiedWebhookDenyBeforeConsumption() {
-        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void productionPollReprocessFormLandingAndVerifiedWebhookDenyBeforeConsumption(boolean oauth) {
+        requireDurableAdmission(oauth);
         var registrations = mock(TriggerRegistrationService.class);
         var http = mock(PollHttpExecutor.class);
         var parser = mock(PollResponseParser.class);
@@ -344,8 +370,13 @@ class ManualAdmissionCutoverContractTest {
         var tokens = mock(FormSessionTokenService.class);
         var responseService = mock(FormStepResponseService.class);
         var submissions = mock(FormSubmissionStoreService.class);
-        var testFormGuard = new TestFormAccessGuard(mock(AuthSessionService.class), mock(UserAuthService.class),
-                mock(OrganizationMembershipRepository.class), mock(OrganizationRepository.class), new WorkflowSecurityProperties());
+        var authSessions = mock(AuthSessionService.class);
+        var users = mock(UserAuthService.class);
+        var memberships = mock(OrganizationMembershipRepository.class);
+        var organizationRepository = mock(OrganizationRepository.class);
+        var security = new WorkflowSecurityProperties();
+        security.setAllowedOrigins(java.util.List.of("https://forms.example.test"));
+        var testFormGuard = new TestFormAccessGuard(authSessions, users, memberships, organizationRepository, security);
         var publicForm = new FormPublicOrchestrationService(formRegistrations, definitions, versions,
                 snapshotMapper, executions, tasks, service, tokens, responseService, submissions, testFormGuard);
         assertThrows(RootAdmissionUnavailableException.class,
@@ -354,6 +385,38 @@ class ManualAdmissionCutoverContractTest {
         assertThrows(UnauthorizedException.class,
                 () -> publicForm.submitLanding("slug", FormEnvironment.TEST, new FormSubmitRequest()));
         verifyNoInteractions(formRegistrations, tokens, responseService, submissions);
+
+        // A currently authorized TEST actor is also denied before graph or answer processing.
+        var request = new MockHttpServletRequest("POST", "/forms/public/test/slug/submit");
+        request.addHeader("Origin", "https://forms.example.test");
+        var userId = new ObjectId();
+        var session = new AuthSession();
+        session.setUserId(userId);
+        session.setActiveOrganizationId("org");
+        var user = new UserAccount();
+        user.setId(userId);
+        var membership = new OrganizationMembership();
+        membership.setUserId(userId);
+        membership.setOrganizationId("org");
+        membership.setRole(OrganizationRole.MEMBER);
+        var testRegistration = new FormRegistrationEntity();
+        testRegistration.setSlug("slug-test");
+        testRegistration.setOrganizationId("org");
+        testRegistration.setWorkflowDefinitionId("wf");
+        testRegistration.setEnvironment(FormEnvironment.TEST);
+        testRegistration.setActive(true);
+        when(authSessions.readSessionTokenFromCookie(request)).thenReturn(Optional.of("fixture"));
+        when(authSessions.requireValidSession("fixture")).thenReturn(session);
+        when(users.requireUser(userId)).thenReturn(user);
+        when(organizationRepository.existsById("org")).thenReturn(true);
+        when(memberships.findByUserIdAndOrganizationId(userId, "org")).thenReturn(Optional.of(membership));
+        when(formRegistrations.findByEnvironmentAndSlugAndActiveTrue(FormEnvironment.TEST, "slug-test"))
+                .thenReturn(Optional.of(testRegistration));
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> publicForm.submitLanding("slug", FormEnvironment.TEST, new FormSubmitRequest(), request));
+        verify(formRegistrations).findByEnvironmentAndSlugAndActiveTrue(FormEnvironment.TEST, "slug-test");
+        verifyNoMoreInteractions(formRegistrations);
+        verifyNoInteractions(tokens, responseService, submissions);
 
         var dedup = mock(WebhookEventDedupService.class);
         var mapper = mock(WebhookPayloadMapper.class);
@@ -371,9 +434,10 @@ class ManualAdmissionCutoverContractTest {
         assertNoExecutionWork();
     }
 
-    @Test
-    void globalRequiredSchedulerTicksSkipBeforeLookupsLocksOrPollFetch() {
-        properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void globalRequiredSchedulerTicksSkipBeforeLookupsLocksOrPollFetch(boolean oauth) {
+        requireDurableAdmission(oauth);
         var lock = mock(LockingTaskExecutor.class);
         var registrar = mock(TriggerScheduleRegistrar.class);
         var normalizer = mock(PollScheduleNormalizer.class);
@@ -388,6 +452,34 @@ class ManualAdmissionCutoverContractTest {
             scheduler.shutdown();
         }
         verifyNoInteractions(lock, registrar, normalizer, registrations, poll, snapshotMapper);
+        assertNoExecutionWork();
+    }
+
+    private void requireDurableAdmission(boolean oauth) {
+        if (oauth) {
+            DemoRootAdmissionFixture.useMode(properties, AuthMode.OAUTH);
+            // Even an explicit legacy setting cannot authorize a secure deployment.
+            properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.LEGACY);
+        } else {
+            properties.getExecution().setRootAdmissionMode(WorkflowApiProperties.RootAdmissionMode.DURABLE_REQUIRED);
+        }
+        assertThat(properties.getExecution().legacyRootIngressAvailable()).isFalse();
+    }
+
+    @Test
+    void nullAndUnknownAuthenticationModeCannotAuthorizeLegacyAdmission() {
+        DemoRootAdmissionFixture.useMode(properties, null);
+        assertThat(properties.getExecution().legacyRootIngressAvailable()).isFalse();
+        assertThrows(RootAdmissionUnavailableException.class,
+                () -> service.triggerExecution("wf", null, ExecutionType.ASYNC));
+        assertNoExecutionWork();
+    }
+
+    @Test
+    void mcpInvocationRefusesBeforeArgumentConversionForOAuth() {
+        requireDurableAdmission(true);
+        var invocation = new com.app.api.service.mcp.McpToolInvocationService(service, properties);
+        assertThrows(RootAdmissionUnavailableException.class, () -> invocation.invoke(null, null));
         assertNoExecutionWork();
     }
 
@@ -425,7 +517,7 @@ class ManualAdmissionCutoverContractTest {
     }
 
     @Configuration(proxyBeanMethods = false)
-    @EnableConfigurationProperties(WorkflowApiProperties.class)
+    @EnableConfigurationProperties({WorkflowApiProperties.class, AuthProperties.class})
     static class Binding {
     }
 }

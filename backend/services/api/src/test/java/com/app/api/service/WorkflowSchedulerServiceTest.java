@@ -4,7 +4,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
-import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.properties.DemoRootAdmissionFixture;
 import com.app.api.schedule.PollScheduleNormalizer;
 import com.app.api.schedule.TriggerScheduleRegistrar;
 import com.app.api.service.poll.PollExecutionService;
@@ -76,7 +76,7 @@ class WorkflowSchedulerServiceTest {
                 new WorkflowVersionSnapshotMapper(),
                 executionService,
                 lockingTaskExecutor,
-                new WorkflowApiProperties(),
+                DemoRootAdmissionFixture.properties(),
                 new TriggerScheduleRegistrar(),
                 new PollScheduleNormalizer(),
                 triggerRegistrationService,

@@ -170,6 +170,28 @@ class WebhookInboundResolverTest {
     }
 
     @Test
+    void challengeRequiresRandomCallbackCapabilityEvenWhenLegacyWorkflowIdsEnabled() {
+        properties.getWebhook().setAllowLegacyWorkflowIdUrls(true);
+        when(registrationRepository.findByCallbackTokenHash(tokens.hash("wf-1"))).thenReturn(Optional.empty());
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class, () -> resolver.resolveChallenge("wf-1"));
+        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
+        assertEquals("Webhook not found", ex.getMessage());
+        verify(registrationRepository, never()).findByWorkflowDefinitionId(anyString());
+        org.mockito.Mockito.verifyNoInteractions(definitionRepository, versionRepository);
+    }
+
+    @Test
+    void challengeCallbackHashMustMatchPresentedCapability() {
+        String token = com.app.api.service.auth.AuthTokens.newToken();
+        stubRegistrationByToken(token, registration(tokens.hash(token)), definition(WebhookVerificationMode.CHALLENGE));
+        assertEquals(WebhookVerificationMode.CHALLENGE, resolver.resolveChallenge(token).getInbound().effectiveVerificationMode());
+        when(registrationRepository.findByCallbackTokenHash(tokens.hash(token)))
+                .thenReturn(Optional.of(registration("a".repeat(64))));
+        WebhookInboundException ex = assertThrows(WebhookInboundException.class, () -> resolver.resolveChallenge(token));
+        assertEquals(HttpStatus.NOT_FOUND, ex.getStatus());
+    }
+
+    @Test
     void legacyWorkflowId_rejectedForRegistrationThatHasAToken() {
         properties.getWebhook().setAllowLegacyWorkflowIdUrls(true);
         when(registrationRepository.findByCallbackTokenHash(tokens.hash("wf-1"))).thenReturn(Optional.empty());

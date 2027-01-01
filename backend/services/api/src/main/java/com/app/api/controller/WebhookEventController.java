@@ -31,37 +31,46 @@ import java.nio.charset.StandardCharsets;
 @RequiredArgsConstructor
 public class WebhookEventController {
 
+    private static final MediaType PLAIN_UTF8 = new MediaType("text", "plain", StandardCharsets.UTF_8);
+    // This endpoint emits protocol data, never an active document. A restrictive
+    // policy remains useful against content-type rewriting or browser embedding.
+    private static final String CHALLENGE_CSP =
+            "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
     private final WebhookInboundResolver inboundResolver;
     private final WebhookEventVerifier eventVerifier;
     private final WebhookInboundExecutionService inboundExecutionService;
 
     @GetMapping("/{callbackToken}")
     public ResponseEntity<String> handleGet(@PathVariable String callbackToken, HttpServletRequest request) {
-        WebhookInboundResolver.ResolvedWebhookInbound resolved = inboundResolver.resolve(callbackToken);
+        WebhookInboundResolver.ResolvedWebhookInbound resolved = inboundResolver.resolveChallenge(callbackToken);
         ResponseEntity<String> challenge = eventVerifier.handleChallengeGet(request, resolved.getInbound());
-        MediaType type = challenge.getHeaders().getContentType();
-        // Bind the final HTTP response at the controller boundary, independently from
-        // service headers and the caller's Accept header. Only the two handshake
-        // representations are supported; never forward an arbitrary media type.
-        if (type != null && "text".equals(type.getType()) && "plain".equals(type.getSubtype())) {
-            return ResponseEntity.status(challenge.getStatusCode())
-                    .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
-                    .cacheControl(CacheControl.noStore())
-                    .header("X-Content-Type-Options", "nosniff")
-                    .body(challenge.getBody());
+        // Bind the HTTP representation at the boundary; never forward arbitrary
+        // service status/headers or accept negotiation. Successful handshakes
+        // only use 200 and the two inert media types below.
+        if (challenge != null && challenge.getStatusCode().value() == HttpStatus.OK.value()
+                && challenge.getBody() != null) {
+            MediaType type = challenge.getHeaders().getContentType();
+            if (type != null && "text".equals(type.getType()) && "plain".equals(type.getSubtype())) {
+                return challengeResponse(HttpStatus.OK, PLAIN_UTF8).body(challenge.getBody());
+            }
+            if (type != null && "application".equals(type.getType()) && "json".equals(type.getSubtype())) {
+                return challengeResponse(HttpStatus.OK, MediaType.APPLICATION_JSON).body(challenge.getBody());
+            }
         }
-        if (type != null && "application".equals(type.getType()) && "json".equals(type.getSubtype())) {
-            return ResponseEntity.status(challenge.getStatusCode())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .cacheControl(CacheControl.noStore())
-                    .header("X-Content-Type-Options", "nosniff")
-                    .body(challenge.getBody());
-        }
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .contentType(new MediaType("text", "plain", StandardCharsets.UTF_8))
+        return challengeResponse(HttpStatus.INTERNAL_SERVER_ERROR, PLAIN_UTF8)
+                .body("Webhook challenge unavailable.");
+    }
+
+    private ResponseEntity.BodyBuilder challengeResponse(HttpStatus status, MediaType type) {
+        return ResponseEntity.status(status)
+                .contentType(type)
                 .cacheControl(CacheControl.noStore())
                 .header("X-Content-Type-Options", "nosniff")
-                .body("Webhook challenge unavailable.");
+                .header("Content-Security-Policy", CHALLENGE_CSP)
+                .header("Cross-Origin-Resource-Policy", "same-origin")
+                .header("X-Frame-Options", "DENY")
+                .header("Referrer-Policy", "no-referrer");
     }
 
     @PostMapping("/{callbackToken}")

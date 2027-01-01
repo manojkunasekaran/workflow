@@ -1,10 +1,19 @@
 package com.app.api.config.properties;
 
+import com.app.api.config.AuthProperties;
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
+import lombok.Getter;
+import lombok.Setter;
+import lombok.ToString;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Configuration;
 
 import java.time.Duration;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 @Data
 @Configuration
@@ -46,6 +55,12 @@ public class WorkflowApiProperties {
      */
     private final Execution execution = new Execution();
 
+    /** Required runtime wiring. A standalone or unbound property object must deny roots too. */
+    @Autowired
+    void bindRootAdmissionAuthentication(AuthProperties authProperties) {
+        execution.explicitDemo = Objects.requireNonNull(authProperties)::isDemoSignInAvailable;
+    }
+
     /**
      * Cutover interlock for caller-initiated legacy execution ingress.
      * No value enables durable admission in this version.
@@ -63,15 +78,23 @@ public class WorkflowApiProperties {
 
     @Data
     public static class Execution {
-        /** LEGACY preserves existing behavior. DURABLE_REQUIRED rejects new API roots. */
+        /** LEGACY is a development-only selection; OAuth never admits unmetered roots. */
         private RootAdmissionMode rootAdmissionMode = RootAdmissionMode.LEGACY;
 
+        // Server-injected mode authority, not a bindable or request-controlled setting.
+        // Fail closed before injection; re-evaluate the actual authentication configuration.
+        @Getter(AccessLevel.NONE)
+        @Setter(AccessLevel.NONE)
+        @ToString.Exclude
+        @EqualsAndHashCode.Exclude
+        private BooleanSupplier explicitDemo = () -> false;
+
         public boolean legacyRootIngressAvailable() {
-            return rootAdmissionMode == RootAdmissionMode.LEGACY;
+            return rootAdmissionMode == RootAdmissionMode.LEGACY && explicitDemo.getAsBoolean();
         }
 
         /**
-         * LEGACY preserves the current manual path (not durable quota admission).
+         * LEGACY preserves the current manual path only in explicit DEMO (not durable quota admission).
          * DURABLE_REQUIRED refuses legacy manual creation until a complete,
          * independently verified durable ingress is installed.
          */
@@ -135,7 +158,7 @@ public class WorkflowApiProperties {
 
         /**
          * Accept {@code /webhook-events/{workflowId}} for registrations that were created before
-         * tokenized URLs and have not been re-synced yet. Never applies to open (NONE) webhooks.
+         * tokenized URLs and have not been re-synced yet. Never applies to open (NONE) or challenge-only webhooks.
          * Keep false once every workflow has been re-saved.
          */
         private boolean allowLegacyWorkflowIdUrls = false;

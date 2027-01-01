@@ -1,6 +1,7 @@
 package com.app.api.controller;
 
 import com.app.api.config.GlobalExceptionHandler;
+import com.app.api.config.AuthProperties;
 import com.app.api.config.properties.WorkflowApiProperties;
 import com.app.api.context.AuthContext;
 import com.app.api.context.OrganizationContext;
@@ -101,7 +102,7 @@ class OrganizationMemberWriterInterlockTest {
     @Test
     void explicitBindingHasNoEnabledModeAndDoesNotChangeRootMode() {
         var runner=new ApplicationContextRunner().withUserConfiguration(Binding.class);
-        runner.withPropertyValues("workflow.api.source-writer-mode=DURABLE_REQUIRED").run(context->{
+        runner.withPropertyValues("workflow.auth.mode=demo", "workflow.api.source-writer-mode=DURABLE_REQUIRED").run(context->{
             assertThat(context).hasNotFailed();
             var configured=context.getBean(WorkflowApiProperties.class);
             assertThat(configured.legacySourceWritesAvailable()).isFalse();
@@ -112,6 +113,6 @@ class OrganizationMemberWriterInterlockTest {
     }
 
     @Configuration(proxyBeanMethods=false)
-    @EnableConfigurationProperties(WorkflowApiProperties.class)
+    @EnableConfigurationProperties({WorkflowApiProperties.class, AuthProperties.class})
     static class Binding {}
 }

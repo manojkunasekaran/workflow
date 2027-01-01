@@ -1,6 +1,6 @@
 package com.app.api.service;
 
-import com.app.api.config.properties.WorkflowApiProperties;
+import com.app.api.config.properties.DemoRootAdmissionFixture;
 import com.app.api.service.organization.OrganizationAccess;
 import com.app.common.constant.ExecutionType;
 import com.app.common.entity.WorkflowDefinition;
@@ -70,7 +70,7 @@ class WorkflowExecutionServiceTest {
                 messageDispatcherRegistry,
                 syncWaiter,
                 humanTaskResponseService,
-                new WorkflowApiProperties(),
+                DemoRootAdmissionFixture.properties(),
                 organizationAccess);
     }
 

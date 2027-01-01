@@ -28,7 +28,7 @@ import java.util.Optional;
  *
  * <p>The token is the only addressing key on the public path. A workflow id is accepted only when
  * {@code workflow.api.webhook.allow-legacy-workflow-id-urls} is enabled, for a registration that has
- * no token yet, and never for open (NONE) webhooks. Unsigned execution is unavailable regardless of stored preference.
+ * no token yet, and never for open (NONE) or challenge-only webhooks. Unsigned execution is unavailable regardless of stored preference.
  * Every miss returns the same generic 404.
  */
 @Component
@@ -45,14 +45,31 @@ public class WebhookInboundResolver {
     private final WorkflowApiProperties apiProperties;
 
     public ResolvedWebhookInbound resolve(String presentedToken) {
+        return resolveInternal(presentedToken, true);
+    }
+
+    /** GET is bearer-only: never even look up a legacy workflow identifier. */
+    public ResolvedWebhookInbound resolveChallenge(String presentedToken) {
+        return resolveInternal(presentedToken, false);
+    }
+
+    private ResolvedWebhookInbound resolveInternal(String presentedToken, boolean allowLegacy) {
         if (presentedToken == null || presentedToken.isBlank()) {
             throw notFound();
         }
 
-        Optional<TriggerRegistration> byToken =
-                registrationRepository.findByCallbackTokenHash(callbackTokens.hash(presentedToken));
-        TriggerRegistration registration = byToken.orElseGet(() -> resolveLegacy(presentedToken));
+        String presentedHash = callbackTokens.hash(presentedToken);
+        Optional<TriggerRegistration> byToken = registrationRepository.findByCallbackTokenHash(presentedHash);
+        TriggerRegistration registration = byToken.orElseGet(() -> {
+            if (!allowLegacy) {
+                throw notFound();
+            }
+            return resolveLegacy(presentedToken);
+        });
 
+        if (!allowLegacy && !presentedHash.equals(registration.getCallbackTokenHash())) {
+            throw notFound();
+        }
         if (registration.getStatus() == TriggerRegistrationStatus.ERROR) {
             throw new WebhookInboundException(
                     HttpStatus.SERVICE_UNAVAILABLE, "Webhook registration is in error state");
@@ -83,6 +100,13 @@ public class WebhookInboundResolver {
         // admission, quota or replay authority. Reject before reading a body
         // or writing verification-failure lifecycle state.
         if (effective.effectiveVerificationMode() == WebhookVerificationMode.NONE) {
+            throw notFound();
+        }
+        // Challenge GET has no header-signature check. Its only capability is
+        // the randomly issued callback URL; a legacy workflow identifier is
+        // not a bearer credential, even when legacy signed callbacks are enabled.
+        if (effective.effectiveVerificationMode() == WebhookVerificationMode.CHALLENGE
+                && (byToken.isEmpty() || !presentedHash.equals(registration.getCallbackTokenHash()))) {
             throw notFound();
         }
 

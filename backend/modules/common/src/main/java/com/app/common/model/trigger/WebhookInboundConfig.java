@@ -43,10 +43,10 @@ public class WebhookInboundConfig {
     @Builder.Default
     private boolean ignoreDuplicates = true;
 
-    /** Query parameter name used for challenge handshake echo (CHALLENGE mode). */
+    /** Exact query parameter name for GET-only challenge handshake (maximum 256 UTF-8 bytes). */
     private String challengeQueryParam;
 
-    /** Response field or body template for challenge echo (CHALLENGE mode). */
+    /** Optional JSON response field (maximum 256 UTF-8 bytes); blank uses plain text. Not a body template. */
     private String challengeResponseField;
 
     /** User id (hex) who accepted open (NONE) delivery. Set server-side only. */

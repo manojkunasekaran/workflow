@@ -44,6 +44,9 @@ public class WebhookEventVerifier {
 
     private static final String HMAC_PREFIX = "sha256=";
     private static final int MAX_TIMESTAMP_LENGTH = 32;
+    // Challenge is opaque provider data, not an arbitrary document channel.
+    static final int MAX_CHALLENGE_BYTES = 4096;
+    private static final int MAX_CHALLENGE_FIELD_BYTES = 256;
 
     private final EncryptionService encryptionService;
     private final WorkflowApiProperties apiProperties;
@@ -123,16 +126,24 @@ public class WebhookEventVerifier {
         }
 
         String queryParam = inbound.getChallengeQueryParam();
-        if (queryParam == null || queryParam.isBlank()) {
+        if (queryParam == null || queryParam.isBlank()
+                || !boundedUtf8(queryParam, MAX_CHALLENGE_FIELD_BYTES)) {
             throw new WebhookInboundException(HttpStatus.BAD_REQUEST, "Challenge query parameter is not configured");
         }
 
-        String challengeValue = request.getParameter(queryParam);
-        if (challengeValue == null || challengeValue.isBlank()) {
-            throw new WebhookInboundException(HttpStatus.BAD_REQUEST, "Challenge query parameter is missing");
+        String[] values = request.getParameterValues(queryParam);
+        if (values == null || values.length != 1 || values[0] == null || values[0].isBlank()
+                || !boundedUtf8(values[0], MAX_CHALLENGE_BYTES)) {
+            // Do not choose the first of multiple values, or log/reproduce an
+            // oversized/invalid provider token in a browser-visible error.
+            throw new WebhookInboundException(HttpStatus.BAD_REQUEST, "Challenge query parameter is invalid");
         }
+        String challengeValue = values[0];
 
         String responseField = inbound.getChallengeResponseField();
+        if (responseField != null && !boundedUtf8(responseField, MAX_CHALLENGE_FIELD_BYTES)) {
+            throw new WebhookInboundException(HttpStatus.BAD_REQUEST, "Challenge response field is invalid");
+        }
         if (responseField == null || responseField.isBlank()) {
             // A challenge is untrusted reflected text, never browser-interpretable HTML.
             return ResponseEntity.ok()
@@ -152,6 +163,14 @@ public class WebhookEventVerifier {
                 .cacheControl(CacheControl.noStore())
                 .header("X-Content-Type-Options", "nosniff")
                 .body(json);
+    }
+
+    private static boolean boundedUtf8(String value, int maximumBytes) {
+        // Check the cheap UTF-16 size first, then cap the exact UTF-8 encoding
+        // and reject malformed surrogate sequences instead of changing their bytes.
+        return value.length() <= maximumBytes
+                && StandardCharsets.UTF_8.newEncoder().canEncode(value)
+                && value.getBytes(StandardCharsets.UTF_8).length <= maximumBytes;
     }
 
     private byte[] buildSignedPayload(HttpServletRequest request, byte[] body, WebhookInboundConfig inbound) {
